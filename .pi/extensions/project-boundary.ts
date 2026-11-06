@@ -380,7 +380,7 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		signal?.throwIfAborted();
 		if (leaderHasFullAccess(ctx)) return await createCapabilityGrant(approvalContext, request, "once");
 		const owner = getHostCapabilityRequestAdapter();
-		if (owner) {
+		if (owner && !(ctx.hasUI && owner.preferLocalUi?.())) {
 			const decision = await owner.request({ kind: "host_capability", capability: {
 				context: approvalContext,
 				input: operation ?? { kind: "external-read", path: request.target },

@@ -1,6 +1,6 @@
 import { redactSensitiveText } from "./sensitive-text.mjs";
 
-export const SUBAGENT_WORKSPACE_POLICY = "Use the Leader-assigned branch, workspace, directory layout and write scope. Do not create, switch, merge or delete branches or worktrees. Ordinary files within scope need no approval. Preserve others' work and active runs. Commit only assigned changes. Remove only paths this task clearly supersedes or disposable files it created; preserve meaningful evidence.";
+export const SUBAGENT_WORKSPACE_POLICY = "Follow the current User-authorized scope; Leader assignments provide the initial branch, workspace, directory layout and write scope. Direct User instructions in this conversation can authorize work or revise that scope without a second Leader approval. Do not create, switch, merge or delete branches or worktrees unless explicitly authorized by the User. This does not bypass host capability checks. Ordinary files within scope need no approval. Preserve others' work and active runs. Commit only assigned changes. Remove only paths this task clearly supersedes or disposable files it created; preserve meaningful evidence.";
 
 export const SUBAGENT_RESULT_SECTIONS = [
 	"summary",
@@ -289,7 +289,8 @@ export function runtimeDirectedMessageCard(message, actors = []) {
 }
 
 export function legacyRuntimeMessageCard(message) {
-	const jobId = line(message?.metadata?.jobId) || "unknown";
+	if (message?.metadata?.kind === "research_discussion" || !line(message?.metadata?.jobId)) return runtimeDirectedMessageCard(message);
+	const jobId = line(message.metadata.jobId);
 	const messageId = line(message?.id) || "unknown";
 	if (message?.type === "ask") {
 		return [
@@ -298,6 +299,8 @@ export function legacyRuntimeMessageCard(message) {
 			`Job: ${jobId}.`,
 			`Request: ${line(message?.metadata?.requestId ?? message?.relatesTo) || "unknown"}.`,
 			"This legacy request has no structured model card.",
+			"Content:",
+			block(message?.body),
 			`Required action: Call subagent with action=status and jobId=${jobId}. Read the current request before you respond.`,
 		].join("\n");
 	}

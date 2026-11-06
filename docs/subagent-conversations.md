@@ -71,3 +71,14 @@ The IDE bridge registers terminal PIDs so existing IDE terminals can discover it
 On macOS Ghostty, the watch view opens beside the requesting pane, matching the default `Command+D` layout. Pi calls the native split API and locates the source by TTY, so a change of window focus cannot move the split elsewhere. If the source pane cannot be identified, Pi reports the problem instead of splitting an arbitrary front window. This requires a Ghostty scripting dictionary exposing terminal TTYs, as in Ghostty 1.4; no keyboard event is generated.
 
 An SSH shell needs an IDE bridge in the remote extension host or a tmux session to open another terminal on the same remote host. Pi otherwise supplies a manual command. Same-terminal switching needs no application automation. To load new client launch code, detach with `Ctrl+]` and run `pi` again in the intended terminal; the resident Host and its agents continue. The Host-side action binding loads at the next normal Host restart.
+
+Direct User instructions in a subagent conversation can authorize work and
+revise the Leader assignment without a second Leader approval. Host capability
+checks still apply. New capability requests use the subagent's local approval
+UI when its terminal is attached; otherwise they use the owning Leader's UI.
+Requests already displayed stay in their original UI.
+
+Explicit `/leader` and `message_leader` messages retain their body and include
+the source job identity. They are directed discussion, not legacy job-status
+requests. Busy Leaders receive them as follow-ups without aborting active work.
+Unsolicited private user discussion is still not forwarded automatically.

@@ -11,7 +11,7 @@ export function subagentConversationExtension(pi, options) {
  const identity = `Subagent · ${options.mission ?? options.role} · User → this agent`;
  const send = async (body, from, type = "ask") => createRuntimeMessage(runtime, {
   from, to: RESEARCH_LEADER_ACTOR_ID, type, body,
-  metadata: { workspaceKey: runtime.workspaceKey, sourceActorId: options.actorId },
+  metadata: { kind: "research_discussion", audience: "leader", jobId: options.id, workspaceKey: runtime.workspaceKey, sourceActorId: options.actorId },
  });
  pi.registerCommand("leader", { description: "Return to Leader, or /leader <message> to ask it", handler: async (body, ctx) => {
   if (!body.trim()) return options.navigate("leader");
@@ -24,7 +24,7 @@ export function subagentConversationExtension(pi, options) {
   async execute(_id, args) { const receipt = await send(args.message, options.actorId, args.type ?? "ask"); return { content: [{ type: "text", text: `Queued to Leader: ${receipt.id}` }], details: { messageId: receipt.id } }; }
  });
  pi.on("before_agent_start", async event => {
-  if (options.isUserDiscussion?.()) return { systemPrompt: event.systemPrompt + "\nThis turn is a direct discussion with the User. Answer the User here. Do not automatically notify, ask, or report to the Leader unless the User explicitly requests it. The User can also use /leader <message> to contact the Leader." };
+  if (options.isUserDiscussion?.()) return { systemPrompt: event.systemPrompt + "\nThis turn is a direct discussion with the User. Answer the User here. Direct User instructions can authorize work and update the Leader-assigned scope without a second Leader approval; continue to respect host capability checks. Do not automatically notify, ask, or report to the Leader unless the User explicitly requests it. The User can also use /leader <message> to contact the Leader." };
  });
  pi.on("session_start", async (_event, ctx) => {
   runtime = await resolveResearchRuntime(ctx.cwd, { runtimeRoot: join(options.stateRoot, "runtime", "projects") });

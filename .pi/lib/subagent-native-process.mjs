@@ -24,7 +24,7 @@ const output = event => {
 };
 const ownerEvents = createOwnerEventWriter(output);
 const approvals = new Map();
-registerHostCapabilityRequestAdapter({ request: (pendingRequest, { signal } = {}) => {
+registerHostCapabilityRequestAdapter({ preferLocalUi: () => host?.observed === true, request: (pendingRequest, { signal } = {}) => {
  signal?.throwIfAborted();
  return new Promise((resolve, reject) => {
   const id = randomUUID();

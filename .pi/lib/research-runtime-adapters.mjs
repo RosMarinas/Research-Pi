@@ -33,8 +33,9 @@ export function getHostCapabilityUiAdapter() {
 	return hostCapabilityUiAdapter;
 }
 
-// Native subagents ask their owning Leader to review a capability. The grant
-// still comes from the project-boundary policy and its existing ledger.
+// Unobserved native subagents ask their owning Leader to review a capability.
+// An attached conversation can prefer its own User-facing UI. Both routes use
+// the project-boundary policy and its existing grant ledger.
 export function registerHostCapabilityRequestAdapter(adapter) {
 	hostCapabilityRequestAdapter = adapter;
 }
