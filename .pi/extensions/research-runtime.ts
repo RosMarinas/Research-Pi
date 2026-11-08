@@ -123,6 +123,7 @@ const ANALYSIS_SAFE_TOOLS = new Set([
 	"ls",
 	"research_memory_search",
 	"research_memory_read",
+	"research_branch_history",
 	"web_search",
 	"host_capability",
 	"analysis_send_to_leader",
@@ -136,6 +137,7 @@ const PROJECT_VIEW_MUTATING_TOOLS = new Set([
 	"record_research_transition",
 	"amend_project_state",
 	"research_checkpoint",
+	"import_research_evidence",
 ]);
 const PROJECT_VIEW_READ_ONLY_SUBAGENT_ACTIONS = new Set(["status", "result", "missions", "messages"]);
 
@@ -469,6 +471,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	let runtime: RuntimeContext | undefined;
 	let runtimeInputCwd: string | undefined;
 	let localSessionId: string | undefined;
+	let localResearchGeneration = 0;
 	let localAttachmentEpoch: string | undefined;
 	let activeActivationId: string | undefined;
 	const supersededMessageIds = new Set<string>();
@@ -529,12 +532,15 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	): Promise<RuntimeContext> => {
 		const sessionId = ctx.sessionManager.getSessionId();
 		if (runtime && runtimeInputCwd === ctx.cwd && localSessionId === sessionId) {
+			if ((await readRuntimeSnapshot(runtime)).generation !== localResearchGeneration) throw new Error("This branch was rewound. Open a new Session to avoid resuming superseded research context.");
 			if (!options.claim || await isRuntimeActorAttached(runtime, RESEARCH_LEADER_ACTOR_ID, sessionId)) return runtime;
 		} else {
 			const resolved = await resolveResearchRuntime(ctx.cwd);
 			const entries = ctx.sessionManager.getBranch();
+			const resolvedSnapshot = await readRuntimeSnapshot(resolved);
 			const historical = entries.some((entry: any) => entry.type === "message" || entry.type === "compaction");
 			const binding = entries.find((entry: any) => entry.type === "custom" && entry.customType === "research-runtime-branch")?.data;
+			if (binding && (binding.generation ?? 0) !== resolvedSnapshot.generation) throw new Error("This branch was rewound. Open a new Session for its restored research state.");
 			if (binding && (binding.projectKey !== resolved.projectKey || (binding.branchId ?? null) !== resolved.branchId
 				|| (binding.workspaceKey && binding.workspaceKey !== resolved.workspaceKey))) {
 				throw new Error("This Session belongs to another research branch. Open a new Session in this workspace; historical Sessions cannot silently switch ownership.");
@@ -548,10 +554,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}, { attach: false, ...(binding ? { scope: { projectKey: binding.projectKey, branchId: binding.branchId ?? null } }
 				: historical ? { scope: { projectKey: resolved.projectKey, branchId: null } } : {}) });
 			if (!binding) pi.appendEntry("research-runtime-branch", {
-				projectKey: runtime.projectKey, branchId: runtime.branchId, workspaceKey: runtime.workspaceKey,
+				projectKey: runtime.projectKey, branchId: runtime.branchId, workspaceKey: runtime.workspaceKey, generation: resolvedSnapshot.generation,
 			});
 			runtimeInputCwd = ctx.cwd;
 			localSessionId = sessionId;
+			localResearchGeneration = resolvedSnapshot.generation;
 			const snapshot = await readRuntimeSnapshot(runtime);
 			const existingAttachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID);
 			if (existingAttachment?.sessionId === sessionId) localAttachmentEpoch = existingAttachment.epoch ?? undefined;

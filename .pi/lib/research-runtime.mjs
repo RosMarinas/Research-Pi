@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveCodexWorkspaceBoundary, resolveCodexWorkspaceIdentity } from "./codex-jobs.mjs";
 import { createRuntimeLedgerCache, freezeRuntimeValue } from "./runtime-ledger-cache.mjs";
+import { readResearchLedgerText } from "./research-ledger-storage.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import { applyResearchStatePatch } from "./research-compact.mjs";
 import { researchPiStateRoot } from "./runtime-paths.mjs";
@@ -48,6 +49,9 @@ const PROJECT_REVISION_EVENT_TYPES = new Set([
 	"project.state.amended",
 	"research.transition.recorded",
 	"evidence.recorded",
+	"evidence.imported",
+	"branch.forked",
+	"branch.rewound",
 ]);
 
 function now() {
@@ -80,8 +84,13 @@ export function analysisSessionActorId(sessionId) {
 	return `analysis:${shortHash(String(sessionId ?? "unknown"), 24)}`;
 }
 
-async function withRuntimeLedgerLock(runtime, operation) {
-	return await withOwnerFileLock(`${runtime.ledgerPath}.lock`, operation, {
+async function withRuntimeLedgerLock(runtime, operation, options = {}) {
+	return await withOwnerFileLock(`${runtime.ledgerPath}.lock`, async () => {
+		if (runtime.branchId && !options.allowArchived && (await readRuntimeSnapshot(runtime)).lifecycle === "archived") {
+			throw new Error("This research branch is archived and read-only. Use pi branch restore before writing.");
+		}
+		return await operation();
+	}, {
 		attempts: LEDGER_LOCK_ATTEMPTS,
 		waitMs: LEDGER_LOCK_WAIT_MS,
 		staleMs: LEDGER_LOCK_STALE_MS,
@@ -239,8 +248,13 @@ export async function appendRuntimeEvent(runtime, eventType, data = {}, options 
 	});
 }
 
+function nextRuntimeRevision(revision, event) {
+	if (!PROJECT_REVISION_EVENT_TYPES.has(event.type)) return revision;
+	return event.type === "branch.forked" ? Math.max(revision, event.data?.research?.revision ?? 0) + 1 : revision + 1;
+}
+
 export function runtimeRevisionFromEvents(events) {
-	return events.reduce((revision, event) => revision + (PROJECT_REVISION_EVENT_TYPES.has(event.type) ? 1 : 0), 0);
+	return events.reduce(nextRuntimeRevision, 0);
 }
 
 function runtimeActorAttachmentFromEvents(events, actorId) {
@@ -282,7 +296,7 @@ export async function appendRuntimeEventAtRevision(runtime, eventType, data, exp
 		return {
 			status: "appended",
 			event,
-			revision: revision + (PROJECT_REVISION_EVENT_TYPES.has(eventType) ? 1 : 0),
+			revision: nextRuntimeRevision(revision, event),
 		};
 	});
 }
@@ -295,13 +309,8 @@ export async function readRuntimeEvents(runtime) {
 }
 
 async function loadRuntimeEvents(runtime) {
-	let text;
-	try {
-		text = await readFile(runtime.ledgerPath, "utf8");
-	} catch (error) {
-		if (error?.code === "ENOENT") return [];
-		throw error;
-	}
+	const storage = await readResearchLedgerText(runtime, { metadata: true });
+	const text = storage.text;
 	const events = [];
 	const seen = new Set();
 	const lines = text.split(/\r?\n/);
@@ -318,6 +327,7 @@ async function loadRuntimeEvents(runtime) {
 		seen.add(event.id);
 		events.push(event);
 	}
+	if (storage.archivePath) Object.defineProperty(events, "archivePath", { value: storage.archivePath });
 	return events;
 }
 
@@ -331,7 +341,7 @@ export async function readRuntimeSnapshot(runtime) {
 	return views.get(key);
 }
 
-function projectRuntimeEvents(runtime, events) {
+export function projectRuntimeEvents(runtime, events) {
 	const actors = new Map();
 	const attachments = new Map();
 	const messages = new Map();
@@ -345,11 +355,33 @@ function projectRuntimeEvents(runtime, events) {
 	const rejectedStates = [];
 	let projectState = null;
 	let projectBrief = null;
-	let revision = 0;
+	let revision = 0, generation = 0, lifecycle = "active", headCheckpoint = null, forkedFrom = null;
+	const checkpoints = [];
 	for (const event of events) {
 		const data = event.data ?? {};
-		if (PROJECT_REVISION_EVENT_TYPES.has(event.type)) revision += 1;
+		revision = nextRuntimeRevision(revision, event);
 		switch (event.type) {
+			case "branch.archived": lifecycle = "archived"; break;
+			case "branch.restored": lifecycle = "active"; break;
+			case "branch.checkpoint":
+				checkpoints.push({ ...data, eventId: event.id, at: event.at });
+				headCheckpoint = { branchId: runtime.branchId, checkpointId: data.id };
+				break;
+			case "branch.forked":
+			case "branch.rewound": {
+				const research = data.research;
+				projectState = research.projectState;
+				projectBrief = research.projectBrief;
+				evidence.clear();
+				for (const item of research.evidence) evidence.set(item.id, event.type === "branch.forked" ? {
+					...item, inheritedFrom: { ...data.checkpoint, evidenceId: item.id, eventId: item.eventId ?? null }, eventId: event.id,
+				} : item);
+				transitions.splice(0, transitions.length, ...research.transitions);
+				headCheckpoint = data.checkpoint;
+				if (event.type === "branch.forked") forkedFrom = data.checkpoint;
+				else generation += 1;
+				break;
+			}
 			case "actor.registered": {
 				const current = actors.get(data.id) ?? {};
 				actors.set(data.id, { ...current, ...data, createdAt: current.createdAt ?? data.createdAt ?? event.at, updatedAt: event.at });
@@ -431,9 +463,10 @@ function projectRuntimeEvents(runtime, events) {
 			case "research.transition.recorded":
 				transitions.push({ ...data, recordedAt: event.at, revision });
 				break;
+			case "evidence.imported":
 			case "evidence.recorded": {
 				const current = evidence.get(data.id) ?? {};
-				evidence.set(data.id, { ...current, ...data, recordedAt: event.at, revision });
+				evidence.set(data.id, { ...current, ...data, recordedAt: event.at, revision, eventId: event.id });
 				break;
 			}
 			case "work.handoff.recorded":
@@ -479,6 +512,7 @@ function projectRuntimeEvents(runtime, events) {
 		projectKey: runtime.projectKey,
 		branchId: runtime.branchId ?? null,
 		branchName: runtime.branchName ?? null,
+		lifecycle, generation, checkpoints, headCheckpoint, forkedFrom,
 		workspaceKey: runtime.workspaceKey,
 		workspaceRoot: runtime.workspaceRoot,
 		actors: [...actors.values()],
@@ -1033,6 +1067,7 @@ export async function createRuntimeMessage(runtime, input) {
 	const snapshot = await readRuntimeSnapshot(runtime);
 	if (runtimeActorRetired(snapshot.actors.find((actor) => actor.id === to))) throw new Error("Actor is retired; start a new Actor");
 	const message = {
+		generation: snapshot.generation,
 		id,
 		type,
 		from,
@@ -1248,7 +1283,7 @@ export async function upsertRuntimeAction(runtime, action) {
 		status: action.status ?? "queued",
 		label: action.label ? boundedRuntimeText(action.label, 240) : null,
 		externalId: action.externalId ?? null,
-		metadata: action.metadata ?? {},
+		metadata: { ...action.metadata, generation: snapshot.actions.find(item => item.id === action.id)?.metadata?.generation ?? snapshot.generation },
 		projectRevision: Number.isInteger(action.projectRevision) ? action.projectRevision : snapshot.revision,
 		trackRef: action.trackRef ?? track.ref,
 		trackLabel: action.trackLabel ?? track.label,
@@ -1415,4 +1450,34 @@ export async function recordCodexRuntimeEvent(runtime, job) {
 		role: job.role ?? job.mode,
 		thinking: job.thinking ?? job.reasoningEffort,
 	});
+}
+
+export async function withResearchBranchMutation(runtime, options, operation) {
+	if (!runtime.branchId) throw new Error("This operation requires an independent research branch; legacy Runtime is unchanged");
+	await mkdir(runtime.scopeDir, { recursive: true, mode: 0o700 });
+	return await withRuntimeLedgerLock(runtime, async () => {
+		if ((await readRuntimeSnapshot(runtime)).lifecycle !== "archived") await repairRuntimeLedgerTail(runtime);
+		const events = await readRuntimeEvents(runtime);
+		const snapshot = await readRuntimeSnapshot(runtime);
+		if (options.sessionId) {
+			const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, options.sessionId);
+			if (!attachment || (options.attachmentEpoch && options.attachmentEpoch !== attachment.epoch)) throw new RuntimeAttachmentChangedError(RESEARCH_LEADER_ACTOR_ID);
+		} else if (options.authority !== "user") throw new Error("Explicit user authority or the current Leader attachment is required");
+		if (options.expectedRevision !== undefined && options.expectedRevision !== snapshot.revision) throw new Error("Research branch revision changed; refresh before applying the operation");
+		if (options.quiescent || !options.sessionId) assertResearchBranchQuiescent(snapshot, { detached: options.detached });
+		return await operation({ snapshot, events, append: async (type, data, id) => {
+			const event = prepareRuntimeEvent(runtime, type, data, { id });
+			await writeRuntimeEvent(runtime, event);
+			return event;
+		} });
+	}, options);
+}
+
+export function assertResearchBranchQuiescent(snapshot, { detached = false } = {}) {
+	const live = new Set(["queued", "starting", "running", "input_required", "cancelling", "outcome_unknown"]);
+	if (snapshot.activeActivations.length || snapshot.actions.some(action => live.has(action.status)
+		|| (action.metadata?.externalRuns ?? []).some(run => !["completed", "failed", "cancelled"].includes(run.status)))) {
+		throw new Error("Research branch has active or unresolved work; settle it before this operation");
+	}
+	if (detached && snapshot.attachments.length) throw new Error("Research branch still has attached Sessions; close or detach them first");
 }

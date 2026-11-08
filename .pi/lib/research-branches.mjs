@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 
@@ -26,6 +26,12 @@ export async function readResearchBranchBinding(identity, runtimeRoot) {
 		|| resolve(binding.workspaceRoot) !== resolve(identity.workspaceRoot)) {
 		throw new Error("Research branch binding does not match this workspace");
 	}
+	if (binding.workspaceIdentity) {
+		try {
+			const actual = await stat(binding.workspaceRoot, { bigint: true });
+			if (String(actual.dev) !== binding.workspaceIdentity.dev || String(actual.ino) !== binding.workspaceIdentity.ino) throw new Error("Workspace directory was replaced; its persisted branch binding requires inspection with pi branch doctor");
+		} catch (error) { if (error.code !== "ENOENT") throw error; }
+	}
 	return binding;
 }
 
@@ -39,7 +45,7 @@ export function researchBranchContext(identity, runtimeRoot, binding = null) {
 		ledgerPath: join(scopeDir, "events.jsonl"), legacy: !branchId };
 }
 
-export async function createResearchBranchBinding(identity, runtimeRoot, { name } = {}) {
+export async function createResearchBranchBinding(identity, runtimeRoot, { name, initialize } = {}) {
 	name = String(name ?? "").trim();
 	if (!name || name.length > 120 || /\p{Cc}/u.test(name)) throw new Error("A branch name of 1–120 characters is required");
 	const path = bindingPath(runtimeRoot, identity.workspaceKey);
@@ -50,13 +56,16 @@ export async function createResearchBranchBinding(identity, runtimeRoot, { name 
 			if (existing.name !== name) throw new Error(`Workspace is already bound to research branch ${existing.name}; bindings cannot be switched implicitly`);
 			return existing;
 		}
-		const binding = { version: 1, projectKey: identity.projectKey,
+		const directory = await stat(identity.workspaceRoot, { bigint: true });
+		const binding = { version: 1, workspaceIdentity: { dev: String(directory.dev), ino: String(directory.ino) }, projectKey: identity.projectKey,
 			branchId: `branch-${randomUUID()}`, name, workspaceKey: identity.workspaceKey,
 			workspaceRoot: identity.workspaceRoot, createdAt: new Date().toISOString() };
 		const context = researchBranchContext(identity, runtimeRoot, binding);
 		await mkdir(context.scopeDir, { recursive: true, mode: 0o700 });
 		// This is a derived project index. Publish the authoritative binding last.
 		await writeFile(join(context.scopeDir, "branch.json"), `${JSON.stringify(binding)}\n`, { mode: 0o600, flag: "wx" });
+		// A fork's baseline must exist before its workspace binding is visible.
+		if (initialize) await initialize(context, binding);
 		const temporary = `${path}.${randomUUID()}.tmp`;
 		await writeFile(temporary, `${JSON.stringify(binding)}\n`, { mode: 0o600, flag: "wx" });
 		await rename(temporary, path);
@@ -64,17 +73,33 @@ export async function createResearchBranchBinding(identity, runtimeRoot, { name 
 	});
 }
 
-export async function listResearchBranches(runtime) {
+export async function listResearchBranches(runtime, { onError } = {}) {
 	let entries;
 	try { entries = await readdir(join(runtime.projectDir, "branches"), { withFileTypes: true }); }
 	catch (error) { if (error.code === "ENOENT") return []; throw error; }
 	const branches = [];
 	for (const entry of entries) {
 		if (!entry.isDirectory() || !KEY.test(entry.name)) continue;
-		const candidate = await json(join(runtime.projectDir, "branches", entry.name, "branch.json"));
+		let candidate;
+		try { candidate = await json(join(runtime.projectDir, "branches", entry.name, "branch.json")); }
+		catch (error) { onError?.({ code: "invalid_branch_metadata", branchId: entry.name,
+			path: join(runtime.projectDir, "branches", entry.name, "branch.json"), detail: error.message, repairable: false }); continue; }
 		if (!candidate || candidate.projectKey !== runtime.projectKey || candidate.branchId !== entry.name) continue;
-		const binding = await readResearchBranchBinding(candidate, runtime.runtimeRoot);
-		if (binding?.branchId === candidate.branchId && binding.projectKey === runtime.projectKey) branches.push(binding);
+		let binding, bindingError;
+		try { binding = await readResearchBranchBinding(candidate, runtime.runtimeRoot); }
+		catch (error) { bindingError = error.message; }
+		branches.push({ ...candidate, bindingStatus: bindingError ? "corrupt"
+			: !binding ? "missing" : binding.branchId === candidate.branchId && binding.projectKey === runtime.projectKey ? "bound" : "mismatch",
+			...(bindingError ? { bindingError } : {}) });
 	}
 	return branches.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
+
+export async function selectResearchBranch(runtime, selector) {
+	const branches = await listResearchBranches(runtime);
+	const matches = branches.filter(branch => branch.branchId === selector || branch.name === selector);
+	if (matches.length !== 1) throw new Error(matches.length ? "Branch name is ambiguous; use its exact branch ID" : `Unknown research branch: ${selector}`);
+	return researchBranchContext({ ...matches[0], cwd: matches[0].workspaceRoot }, runtime.runtimeRoot, matches[0]);
+}
+
+export { bindingPath as researchBranchBindingPath };

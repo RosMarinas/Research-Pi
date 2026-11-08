@@ -10,7 +10,7 @@ import { researchPiStateRoot } from "../lib/runtime-paths.mjs";
 const harnessRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const stateRoot = researchPiStateRoot(harnessRoot);
 const memoryDir = join(stateRoot, "memory");
-const databasePath = join(memoryDir, "memory-v4.sqlite");
+const databasePath = join(memoryDir, "memory-v5.sqlite");
 const sessionDir = join(stateRoot, "sessions");
 
 async function projectMemorySources(cwd: string) {
@@ -29,8 +29,8 @@ async function projectMemorySources(cwd: string) {
 		if (candidateRuntime?.projectKey === runtime.projectKey && candidateRuntime?.branchId === runtime.branchId) candidates.set(workspace, expected);
 	}
 	const actorCwds = new Map(snapshot.actors.map((actor: any) => [actor.id, actor.metadata?.cwd]));
-	const recordSources: Array<{ path: string; kind: string; id: string; sessionId: string; cwd: string; timestamp: string; label: string; text?: string; format?: string }> = snapshot.messages.map((message: any) => ({
-		path: `${runtime.ledgerPath}#${message.id}`, kind: "discussion", id: message.id,
+	const recordSources: Array<{ generation?: number; path: string; kind: string; id: string; sessionId: string; cwd: string; timestamp: string; label: string; text?: string; format?: string }> = snapshot.messages.map((message: any) => ({
+		path: `${runtime.ledgerPath}#${message.id}`, kind: "discussion", id: message.id, generation: message.generation ?? 0,
 		sessionId: `runtime:${runtime.projectKey}:${runtime.branchId ?? "legacy"}`, cwd: message.metadata?.cwd ?? actorCwds.get(message.from) ?? actorCwds.get(message.to) ?? cwd,
 		timestamp: message.queuedAt, label: `${message.from} -> ${message.to}`,
 		text: `Source: ${runtime.ledgerPath}#${message.id}\nFrom: ${message.from} To: ${message.to}\nTrack: ${message.trackRef}\n${message.body}`,
@@ -42,7 +42,7 @@ async function projectMemorySources(cwd: string) {
 		if (!path) continue;
 		recordSources.push({ path, kind: "job-result", id: action.externalId,
 			sessionId: `job:${action.externalId}`, cwd: action.metadata?.cwd ?? cwd,
-			timestamp: action.updatedAt, label: action.label, format: path.endsWith(".jsonl") ? "activity" : "json" });
+			timestamp: action.updatedAt, label: action.label, generation: action.metadata?.generation ?? 0, format: path.endsWith(".jsonl") ? "activity" : "json" });
 	}
 	if (runtime.branchId) {
 		candidates.clear();
@@ -52,10 +52,10 @@ async function projectMemorySources(cwd: string) {
 			timestamp: evidence.timestamp, label: evidence.question, text: JSON.stringify(evidence),
 		});
 	}
-	return { experimentLedgerPaths: [...candidates.values()], recordSources: recordSources.map(source => ({ ...source, projectKey: runtime.projectKey, branchId: runtime.branchId })) };
+	return { experimentLedgerPaths: [...candidates.values()], recordSources: recordSources.map(source => ({ ...source, projectKey: runtime.projectKey, branchId: runtime.branchId, generation: source.generation ?? snapshot.generation })) };
 }
 
-async function withIndex<T>(cwd: string, operation: (db: ReturnType<typeof openMemoryIndex>, sync: unknown, runtime: Awaited<ReturnType<typeof resolveResearchRuntime>>) => T): Promise<T> {
+async function withIndex<T>(cwd: string, operation: (db: ReturnType<typeof openMemoryIndex>, sync: unknown, runtime: Awaited<ReturnType<typeof resolveResearchRuntime>> & { generation: number }) => T): Promise<T> {
 	mkdirSync(memoryDir, { recursive: true });
 	const db = openMemoryIndex(databasePath);
 	try {
@@ -63,7 +63,8 @@ async function withIndex<T>(cwd: string, operation: (db: ReturnType<typeof openM
 			sessionDir,
 			...await projectMemorySources(cwd),
 		});
-		return operation(db, sync, await resolveResearchRuntime(cwd));
+		const runtime = await resolveResearchRuntime(cwd);
+		return operation(db, sync, { ...runtime, generation: (await readRuntimeSnapshot(runtime)).generation });
 	} finally {
 		db.close();
 	}
@@ -75,9 +76,9 @@ function formatSearchResults(results: ReturnType<typeof searchMemory>, sync: unk
 	}
 	const lines = results.map(
 			(result, index) =>
-				`[${index + 1}] ${result.ref} | ${result.kind}/${result.reliability} | ${result.timestamp || "unknown time"}\n${result.snippet}`,
+				`[${index + 1}] ${result.ref} | ${result.kind}/${result.reliability} | generation ${result.generation} | ${result.timestamp || "unknown time"}\n${result.snippet}`,
 	);
-	return `${lines.join("\n\n")}\n\nUse research_memory_read with projectKey, branchId, sessionId, and entryId to inspect exact surrounding entries before relying on a hit.`;
+	return `${lines.join("\n\n")}\n\nUse research_memory_read with projectKey, branchId, generation, sessionId, and entryId to inspect exact surrounding entries before relying on a hit.`;
 }
 
 async function resolveProjectRoot(pi: ExtensionAPI, cwd: string, signal?: AbortSignal): Promise<string> {
@@ -138,7 +139,7 @@ export default function (pi: ExtensionAPI) {
 				const results = searchMemory(db, {
 					query: params.query,
 					scope: params.scope === "all_projects" ? "all" : params.scope === "current_project" ? "project" : "current",
-					currentProjectKey: runtime.projectKey, currentBranchId: runtime.branchId,
+					currentProjectKey: runtime.projectKey, currentBranchId: runtime.branchId, currentGeneration: runtime.generation,
 					currentCwd: ctx.cwd,
 					currentProjectRoot,
 					currentSessionId: ctx.sessionManager.getSessionId(),
@@ -171,6 +172,7 @@ export default function (pi: ExtensionAPI) {
 		parameters: Type.Object({
 			projectKey: Type.Optional(Type.String({ description: "Project key from a search result" })),
 			branchId: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "Explicit research branch from a search hit; null selects legacy records; defaults to the current branch" })),
+			generation: Type.Optional(Type.Integer({ minimum: 0, description: "Research generation from a search hit; current branch defaults to its current generation" })),
 			sessionId: Type.String({ description: "Session identifier from a search result" }),
 			entryId: Type.String({ description: "Entry identifier from a search result" }),
 			radius: Type.Optional(Type.Integer({ minimum: 0, maximum: 10, description: "Indexed entries before/after; default 1" })),
@@ -184,6 +186,7 @@ export default function (pi: ExtensionAPI) {
 				result: readMemory(db, {
 					projectKey: params.projectKey ?? (runtime.branchId ? runtime.projectKey : undefined),
 					branchId: params.branchId === undefined ? runtime.branchId : params.branchId,
+					generation: params.generation ?? (params.branchId === undefined ? runtime.generation : undefined),
 					sessionId: params.sessionId,
 					entryId: params.entryId,
 					radius: params.radius,
@@ -220,7 +223,7 @@ export default function (pi: ExtensionAPI) {
 					searchMemory(db, {
 						query,
 						scope: "current",
-						currentProjectKey: runtime.projectKey, currentBranchId: runtime.branchId,
+						currentProjectKey: runtime.projectKey, currentBranchId: runtime.branchId, currentGeneration: runtime.generation,
 						currentCwd: ctx.cwd,
 						currentProjectRoot,
 						currentSessionId: ctx.sessionManager.getSessionId(),

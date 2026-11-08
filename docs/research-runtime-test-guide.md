@@ -522,7 +522,7 @@ Relevant /actors and /inbox all output:
 
 ## 独立研究分支：第一阶段
 
-新 workspace 首次初始化时建立持久的 `projectKey + branchId + workspaceKey` 绑定。同一 Git common directory 的不同 worktree 属于同一 Project，但默认创建不同研究分支。身份建立后优先读取持久绑定，Git branch 改名或 `.git` 修复不会重新选择 Runtime。第一阶段不提供绑定切换、目录重定位、研究 fork、回退或自动合并。
+新 workspace 首次初始化时建立持久的 `projectKey + branchId + workspaceKey` 绑定。同一 Git common directory 的不同 worktree 属于同一 Project，但默认创建不同研究分支。身份建立后优先读取持久绑定，Git branch 改名或 `.git` 修复不会重新选择 Runtime。绑定不会因浏览、Git 改名或元数据修复而切换。Checkpoint、fork、研究回溯和归档见下节；目录重定位与研究状态自动合并尚未提供。
 
 每分支使用 `runtime/projects/<projectKey>/branches/<branchId>/events.jsonl`，日志、版本、Leader attachment、派发锁、消息、证据和研究状态各自独立。`projectDir` 保留项目目录含义，`scopeDir` 是实际控制和锁的范围。后台 Codex request/job 保存分支与项目身份；恢复和消息回执使用原归属，不从当前 Git 状态重新猜测。
 
@@ -543,3 +543,47 @@ pi branch list --workspace /path/to/project
 Memory 使用独立的可重建 `memory/memory-v4.sqlite`，避免与仍运行的旧版索引互相重建。Session 记录中的分支身份与 Runtime 记录一起进入索引；默认在 SQL 检索候选阶段限定当前分支。`scope=current_project` 显式读取同项目其他分支，`all_projects` 显式扩大到所有项目；精确读取跨分支结果时携带返回的 `projectKey` 与 `branchId`。Pi Session 自身的对话树分叉与 Research Branch 是不同概念。
 
 本地验收使用临时 Git repository、linked worktrees 和独立 state：双 Leader 并行、独立 revision/evidence/mailbox、跨分支任务拒绝、Session 恢复拒绝、元数据修复、并发初始化、旧日志保留、Memory SQL 隔离，以及真实 `record_experiment` 入口的幂等重试。不使用模型、网络或 GPU。
+
+## 研究历史、成果采纳与生命周期
+
+独立 Research Branch 的 `research_checkpoint` 现在同时记录研究状态的事件游标、证据边界、代码快照与 Session/entry 上下文引用。Checkpoint 只保存游标和父节点，查看时重放截至该游标的研究投影；不重复保存整段对话或大文件。Git snapshot 保存已跟踪文件，包括尚未提交的改动，且不改变当前 branch、index、working tree；未跟踪文件只报告，不自动纳入。捕获期间发现代码变化或存在活动 writer 时拒绝保存。
+
+```sh
+pi branch checkpoint baseline --reason "before a contrasting intervention"
+pi branch history
+pi branch inspect <checkpoint-id>
+pi branch fork alternative --at <checkpoint-id> --to /path/to/new-worktree
+pi branch fork followup --from <branch-name-or-id> --at <checkpoint-id> --to /path/to/new-worktree
+```
+
+Fork 创建新的 Git worktree 和 `pi/<name>-<suffix>` Git branch，代码来自所选 checkpoint 的冻结 commit。新研究分支仅物化一次冻结的结构化状态和证据元数据，并保留来源；原始日志、transcript、checkpoint 二进制和其他产物按引用共享。父分支后来的事件不会进入子分支；Leader attachment、Actor、Action、消息队列与运行租约均不继承。子分支有自己的初始 checkpoint，其 parent 指向来源 checkpoint，从而形成可遍历的历史 DAG。若 Runtime 发布失败，已创建的 worktree 保留供检查，不自动删除。
+
+```sh
+pi branch rewind <checkpoint-id> --reason "revisit the earlier hypothesis"
+```
+
+Rewind 追加事件、递增 research generation，恢复研究投影，不删除原历史。它保留真实 Job 终态、外部运行事实和当前代码；恢复历史代码优先使用 fork。回溯要求任务、外部运行、activation 均已收束，Leader 已关闭或 detached。旧 Session generation 不能再次取得执行上下文，需新开 Session。Memory 的默认 SQL 范围同时限定 branch 与 generation；旧会话、后来的讨论与 Job 结果仍可显式按历史查询，但不会自动进入恢复后的当前记忆。索引升级到独立的 `memory/memory-v5.sqlite`，不会重建仍运行的 v4 数据库。
+
+```sh
+pi branch import <source-branch> <evidence-id> --reason "why this result applies here"
+pi branch import <source-branch> <evidence-id> --at <checkpoint-id> --reason "adopt the frozen result"
+```
+
+当前 Leader 也可调用 `import_research_evidence`。导入仅接受同项目其他分支的具体 evidence，保留 source branch、evidence/event ID、内容哈希、执行代码身份和原有局限；可增加采纳理由与当前解释。导入幂等，只让 evidence 成为当前分支待综合的输入，不覆盖 Project State、自动承认结论或复制 artifacts。Analysis 只能使用只读 `research_branch_history`，不能调用采纳工具。研究状态自动 merge 暂不提供，代码合并继续使用 Git。
+
+```sh
+pi branch archive <branch-name-or-id>
+pi branch restore <branch-name-or-id>
+pi branch list
+pi branch doctor
+pi branch prune             # preview
+pi branch prune --apply     # repair confirmed stale indexes/locks/cache rows
+```
+
+Archive 要求不存在 attached Leader、活动/未知结果 Action、activation 或未收束外部运行。它追加归档事件，将 JSONL 压缩为同目录中不可变的 gzip，并以带 SHA-256 的只读小型 ledger pointer 原子替换原文件；文件权限也会阻止仍缓存旧版 append 实现的进程继续写入。所有 Runtime 写入口在同一 ledger lock 内检查归档状态，因此缓存旧 Runtime 的调用也不能绕过。历史、inspect、fork 与 evidence import 继续可读；restore 校验并展开日志后追加恢复事件。永久删除未提供，以免破坏其他分支引用的 checkpoint 与 evidence。
+
+`doctor` 只读报告失效目录、损坏/缺失绑定、缺失 catalog、损坏 ledger 和死进程遗留锁。新绑定额外保存目录的 device/inode；相同路径被另一目录替换时不会静默复用旧分支身份。`prune` 默认只预览，`--apply` 在对应锁内复查，跳过重现的目录、活进程锁与未收束所有权；只移除失效 workspace binding 和确认死亡的 Runtime 锁，不删除 worktree、Git refs 或研究日志。已丢失 catalog 的有效历史先恢复派生 catalog，仍保留在项目分支列表中；损坏元数据保留人工检查。清理仅针对当前 Project，不运行 `git worktree prune`，也不删除 Git 自身的锁。
+
+SQLite 是共享、可重建的索引，并非每个分支一份数据库。`prune --apply` 只删除 v5 索引中底层文件确实已消失的 source/FTS 行，保留共享数据库和仍有原始记录的归档分支记忆。不会按一个废弃分支的名称删除数据库，也不删除可能仍被旧进程使用的旧版索引。
+
+CLI 支持 `--json` 与 `--workspace <path>`。Checkpoint/import 的 CLI 路径代表显式用户操作，要求无活动或未收束工作；工具路径则在事务内验证当前 Leader attachment。Legacy workspace 与正在运行的旧项目不自动迁移。上述命令应先在隔离 fixture 验证；本轮自动验收不启动真实模型、GPU 或现有 Native Host。

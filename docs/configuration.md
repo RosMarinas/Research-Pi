@@ -404,3 +404,13 @@ A new workspace receives an immutable research branch binding on Runtime initial
 Bindings live under `runtime/projects/workspaces/<workspaceKey>.json`; branch ledgers live under `runtime/projects/<projectKey>/branches/<branchId>/events.jsonl`. `RESEARCH_PI_RUNTIME_DIR` overrides the `runtime/projects` root. Branch IDs persist independently of Git branch names and repaired Git metadata. Existing workspaces with legacy Runtime history keep their original ledger and running jobs; live migration and branch switching are not part of this phase.
 
 Memory defaults to the current research branch. Explicit `current_project` or `all_projects` scopes broaden retrieval without changing ownership. The new derived index is `memory/memory-v4.sqlite`, separate from a running older version's index. See [the Runtime guide](research-runtime-test-guide.md#独立研究分支第一阶段) for compatibility and local acceptance checks.
+
+### Checkpoints, forks, archive and maintenance
+
+`pi branch checkpoint <label>` freezes a research event boundary and tracked code. `history` and `inspect <checkpoint>` read it; `fork <name> --at <checkpoint> --to <new-worktree>` creates an independent research branch and Git worktree without inheriting live tasks or Leader leases. `rewind <checkpoint>` restores only research state after work is settled and Sessions are detached; code and actual execution outcomes stay intact.
+
+`pi branch import <source-branch> <evidence-id> --reason <reason>` explicitly adopts evidence with provenance, without replacing current claims. The Leader tool is `import_research_evidence`; `research_branch_history` is read-only and available to Analysis Sessions.
+
+`archive [branch]` compresses an inactive branch's history and makes every Runtime write entry read-only. `restore [branch]` expands it; archived evidence and checkpoints remain readable and usable by forks. `doctor` diagnoses stale bindings and locks. `prune` previews repairs; `prune --apply` rechecks and repairs only confirmed stale indexes and dead-owner Runtime locks, retaining research history and Git worktrees. It also prunes shared Memory cache rows whose original backing files disappeared, never the shared SQLite database itself.
+
+Generation-aware Memory now uses `memory/memory-v5.sqlite`, separate from v4 indexes used by older processes. Default retrieval is limited to the current branch generation; explicit project/history retrieval preserves access to older material. Permanent history deletion, automatic research-state merging, workspace relocation and live legacy migration remain outside these commands.
