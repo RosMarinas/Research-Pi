@@ -396,3 +396,11 @@ Retired Actors cannot receive new messages, resume or be selected for mission re
 The packaged resources include Inter, a renamed Source Han Sans CN derivative, JetBrains Mono, and KaTeX with their licenses. Ordinary builds require only Node. The packer embeds only Chinese font shards used by the source document; maintaining or regenerating those shards is separate from authoring. The result is a standalone HTML file, opened in a browser; there is no additional viewer service or automatic feedback transport.
 
 When delegating HTML creation, provide the skill path and the required resources within the worker's existing filesystem permissions. Leader skill discovery does not automatically inject the full instructions into every worker.
+
+### Research branch identity and history
+
+A new workspace receives an immutable research branch binding on Runtime initialization. Linked worktrees share a Project while keeping separate Leaders, state, evidence, mailboxes and task ownership. Use `pi branch init <name> --workspace <path>` before startup to choose a name; `pi branch status`, `pi branch list` and TUI `/runtime branches` inspect existing bindings without taking over a Leader. CLI commands support `--json`.
+
+Bindings live under `runtime/projects/workspaces/<workspaceKey>.json`; branch ledgers live under `runtime/projects/<projectKey>/branches/<branchId>/events.jsonl`. `RESEARCH_PI_RUNTIME_DIR` overrides the `runtime/projects` root. Branch IDs persist independently of Git branch names and repaired Git metadata. Existing workspaces with legacy Runtime history keep their original ledger and running jobs; live migration and branch switching are not part of this phase.
+
+Memory defaults to the current research branch. Explicit `current_project` or `all_projects` scopes broaden retrieval without changing ownership. The new derived index is `memory/memory-v4.sqlite`, separate from a running older version's index. See [the Runtime guide](research-runtime-test-guide.md#独立研究分支第一阶段) for compatibility and local acceptance checks.

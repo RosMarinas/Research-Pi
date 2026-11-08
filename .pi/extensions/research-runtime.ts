@@ -58,6 +58,8 @@ import {
 	detachRuntimeActor,
 	ensureRuntimeActor,
 	initializeResearchRuntime,
+	listResearchBranches,
+	resolveResearchRuntime,
 	isRuntimeActorAttached,
 	pendingRuntimeMessages,
 	readRuntimeSnapshot,
@@ -95,9 +97,9 @@ type ProjectViewReceipt = {
 };
 
 class RuntimeLeaderBusyError extends Error {
-	readonly activation: RuntimeActivation;
-	constructor(activation: RuntimeActivation) {
-		super(`The Leader Session is active in Session ${String(activation.sessionId).slice(-8)}. Wait for it to settle or use /runtime takeover <reason>.`);
+	readonly activation: RuntimeActivation | null;
+	constructor(activation: RuntimeActivation | null, sessionId?: string) {
+		super(`This research branch is owned by Leader Session ${String(activation?.sessionId ?? sessionId).slice(-8)}. Use /runtime takeover <reason> explicitly to change its Leader.`);
 		this.name = "RuntimeLeaderBusyError";
 		this.activation = activation;
 	}
@@ -178,6 +180,7 @@ export async function reconcileStaleCodexMailbox(
 		try {
 			job = await readJob(jobId, {
 				expectedProjectKey: runtime.projectKey,
+				expectedResearchBranchId: runtime.branchId,
 				expectedLeaderActorId: RESEARCH_LEADER_ACTOR_ID,
 			});
 		} catch {
@@ -528,10 +531,25 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		if (runtime && runtimeInputCwd === ctx.cwd && localSessionId === sessionId) {
 			if (!options.claim || await isRuntimeActorAttached(runtime, RESEARCH_LEADER_ACTOR_ID, sessionId)) return runtime;
 		} else {
+			const resolved = await resolveResearchRuntime(ctx.cwd);
+			const entries = ctx.sessionManager.getBranch();
+			const historical = entries.some((entry: any) => entry.type === "message" || entry.type === "compaction");
+			const binding = entries.find((entry: any) => entry.type === "custom" && entry.customType === "research-runtime-branch")?.data;
+			if (binding && (binding.projectKey !== resolved.projectKey || (binding.branchId ?? null) !== resolved.branchId
+				|| (binding.workspaceKey && binding.workspaceKey !== resolved.workspaceKey))) {
+				throw new Error("This Session belongs to another research branch. Open a new Session in this workspace; historical Sessions cannot silently switch ownership.");
+			}
+			if (!binding && resolved.branchId && historical) {
+				throw new Error("This historical Session has no research branch binding. Start a new Session to work on this branch.");
+			}
 			runtime = await initializeResearchRuntime(ctx.cwd, {
 				sessionId,
 				branchAnchorId: ctx.sessionManager.getLeafId(),
-			}, { attach: false });
+			}, { attach: false, ...(binding ? { scope: { projectKey: binding.projectKey, branchId: binding.branchId ?? null } }
+				: historical ? { scope: { projectKey: resolved.projectKey, branchId: null } } : {}) });
+			if (!binding) pi.appendEntry("research-runtime-branch", {
+				projectKey: runtime.projectKey, branchId: runtime.branchId, workspaceKey: runtime.workspaceKey,
+			});
 			runtimeInputCwd = ctx.cwd;
 			localSessionId = sessionId;
 			const snapshot = await readRuntimeSnapshot(runtime);
@@ -544,6 +562,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				branchAnchorId: ctx.sessionManager.getLeafId(),
 				reason: options.reason ?? (options.force ? "explicit takeover" : "user activity"),
 			}, { force: options.force === true, onlyIfUnattached: options.onlyIfUnattached === true });
+			if (claim.status === "occupied" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(null, claim.attachment?.sessionId);
 			if (claim.status === "busy" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(claim.activation);
 			if (claim.attachment?.sessionId === sessionId) localAttachmentEpoch = claim.attachment.epoch ?? undefined;
 		}
@@ -1484,8 +1503,14 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			try {
 				const [mode = "board", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-				if (!["board", "health", "recommend", "view", "rotate", "takeover", "analysis", "context", "promote", "new", "inherit"].includes(mode)) {
-					throw new Error("Usage: /runtime [board|health|recommend|view|analysis [reason]|context <on|off>|promote <reason>|rotate [reason]|takeover <reason>|new <clean|analysis> [reason]|inherit [reason]]");
+				if (!["branches", "board", "health", "recommend", "view", "rotate", "takeover", "analysis", "context", "promote", "new", "inherit"].includes(mode)) {
+					throw new Error("Usage: /runtime [branches|board|health|recommend|view|analysis [reason]|context <on|off>|promote <reason>|rotate [reason]|takeover <reason>|new <clean|analysis> [reason]|inherit [reason]]");
+				}
+				if (mode === "branches") {
+					const activeRuntime = await getRuntime(ctx);
+					const branches = await listResearchBranches(activeRuntime);
+					ctx.ui.notify(branches.length ? branches.map(branch => `${branch.branchId === activeRuntime.branchId ? "* " : "  "}${branch.name} · ${branch.branchId} · ${branch.workspaceRoot}`).join("\n") : "This project uses the legacy shared Runtime; no independent research branches are registered.", "info");
+					return;
 				}
 				if (mode === "board") {
 					await showRuntimeBoard(ctx);

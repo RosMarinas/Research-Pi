@@ -10,9 +10,10 @@ Codex 不属于某个 Pi 对话。它在 Project 中承担一个有界、可续�
 
 | 对象 | 含义 | 生命周期 |
 |---|---|---|
-| Project | 长期科研边界与 Runtime 状态所有者 | 跨 Session、跨模型长期存在 |
-| Leader Actor | 项目中稳定的研究领导身份，由 Pi 当前选择的模型承载 | 身份稳定，可更换 Leader Session |
-| Leader Session | 当前拥有执行、Project State 写入、subagent 调度和 Leader mailbox 的 Pi Session | 同一 Project 同时只有一个 |
+| Project | 长期科研边界、研究分支目录与按需总览 | 跨 Session、跨模型长期存在 |
+| Research Branch | 独立研究状态、记录、Leader、任务和 mailbox 的归属 | 稳定 ID，关联一个可写 workspace |
+| Leader Actor | 分支中稳定的研究领导身份，由 Pi 当前选择的模型承载 | 身份稳定，可更换 Leader Session |
+| Leader Session | 当前拥有执行、Project State 写入、subagent 调度和 Leader mailbox 的 Pi Session | 同一 Research Branch 同时只有一个；旧 workspace 保留 legacy Project 范围 |
 | Analysis Session | 继承 ProjectView 的只读讨论入口；可查本地/远端证据，但不执行 | 可与 Leader Session 并存 |
 | Codex Actor | 一个稳定的 Codex 子职责，当前由 `mission + mode` 定义 | 跨 Pi Session 存在，可反复激活 |
 | Action/job | Codex Actor 接受的一次具体委派或续接 | 有明确开始与终态 |
@@ -24,13 +25,13 @@ Codex 不属于某个 Pi 对话。它在 Project 中承担一个有界、可续�
 
 ```text
 Project
-├── Leader Actor
-│   └── 当前 attached Leader Session
-├── Analysis Session 1..N (read-only, no Leader mailbox)
-└── Codex Actor: mission + mode
-    ├── stable Codex thread
-    ├── Action/job 1 -> completed
-    └── Action/job 2 -> running
+├── Research Branch A / workspace A
+│   ├── Leader Actor -> attached Leader Session
+│   ├── Analysis Session 1..N
+│   └── Subagent Actors / Actions / mailbox / evidence / state
+└── Research Branch B / workspace B
+    ├── independent Leader Actor -> attached Leader Session
+    └── independent Actors / Actions / mailbox / evidence / state
 ```
 
 “跨 Session 续接”不是把 Session A 的完整对话交给 Session B，也不是让 Session B 拥有 Session A。它表示 Session B 成为 Leader Session、attach 到同一个 Leader Actor 后，可以依据 Project Runtime 状态继续管理原 Codex Actor 和 thread。Analysis Session 只读取同一 ProjectView，不发生这次 attachment 转移。
@@ -195,12 +196,12 @@ Host capability 不走上述自由文本咨询路径。Codex 调用 `research_pi
 新 Codex job 使用三层检查：
 
 ```text
-projectKey + research-leader Actor    逻辑所有权，可跨 Pi Session
+projectKey + branchId + research-leader Actor  分支内逻辑所有权，可跨 Pi Session
 Leader session + attachment epoch     当前控制权；状态写入期间持有短 lease
 exact workspaceKey/root               文件与副作用边界，不可跨 worktree
 ```
 
-错误 Project、错误 Leader Actor 或另一 workspace 都会被拒绝。旧版本创建、没有 `leaderActorId` 的 job 不会自动迁移，仍只能由原 Pi Session/branch 管理。
+错误 Project、Research Branch、Leader Actor 或另一 workspace 都会被拒绝。旧版本创建、没有 `leaderActorId` 的 job 不会自动迁移，仍只能由原 Pi Session/branch 管理。
 
 ## 6. 常用命令
 
@@ -216,6 +217,7 @@ exact workspaceKey/root               文件与副作用边界，不可跨 workt
 /subagents missions
 /watch [job后缀|mission|@codex:<Actor短码>]
 /runtime
+/runtime branches
 /runtime health
 /runtime recommend
 /runtime view
@@ -517,3 +519,27 @@ Relevant /actors and /inbox all output:
 ```
 
 不要附上 `.env`、凭据、完整敏感 prompt 或整个 Runtime ledger；截取与路由状态有关的最小片段即可。
+
+## 独立研究分支：第一阶段
+
+新 workspace 首次初始化时建立持久的 `projectKey + branchId + workspaceKey` 绑定。同一 Git common directory 的不同 worktree 属于同一 Project，但默认创建不同研究分支。身份建立后优先读取持久绑定，Git branch 改名或 `.git` 修复不会重新选择 Runtime。第一阶段不提供绑定切换、目录重定位、研究 fork、回退或自动合并。
+
+每分支使用 `runtime/projects/<projectKey>/branches/<branchId>/events.jsonl`，日志、版本、Leader attachment、派发锁、消息、证据和研究状态各自独立。`projectDir` 保留项目目录含义，`scopeDir` 是实际控制和锁的范围。后台 Codex request/job 保存分支与项目身份；恢复和消息回执使用原归属，不从当前 Git 状态重新猜测。
+
+普通用户输入不会抢占另一个 Session 的 Leader，包括其空闲时；显式 `/runtime takeover <reason>` 或 Analysis Session 的 `/runtime promote <reason>` 才转移控制权。Session 保存分支 provenance，带着其他分支历史恢复时拒绝写入并提示新开 Session。项目总览与跨分支检索均不转移 attachment。
+
+已有 workspace 若在旧 Project ledger 中有历史，继续使用 legacy Runtime，不自动拆分、迁移或接管运行任务。无法确定归属的旧事件也保持原状。现阶段在新的 worktree 上开始独立研究；旧 workspace 的离线迁移另行实施。
+
+```sh
+pi branch status --workspace /path/to/worktree
+pi branch init experiment-a --workspace /path/to/fresh-worktree
+pi branch list --workspace /path/to/project
+```
+
+`init` 可在启动前指定名称；重复同名初始化幂等，不能借此改绑已有 workspace。`status` 和 `list` 只读，支持 `--json`。TUI 中 `/runtime branches` 按需列出本项目的研究分支。
+
+独立分支的 `record_experiment` 以分支 Runtime 事件为唯一权威记录，Session entry 是展示副本；不再写工作目录下的第二份实验 ledger，也不自动导入 worktree 复制来的旧 ledger 或历史 compact。legacy 记录协议保持兼容。
+
+Memory 使用独立的可重建 `memory/memory-v4.sqlite`，避免与仍运行的旧版索引互相重建。Session 记录中的分支身份与 Runtime 记录一起进入索引；默认在 SQL 检索候选阶段限定当前分支。`scope=current_project` 显式读取同项目其他分支，`all_projects` 显式扩大到所有项目；精确读取跨分支结果时携带返回的 `projectKey` 与 `branchId`。Pi Session 自身的对话树分叉与 Research Branch 是不同概念。
+
+本地验收使用临时 Git repository、linked worktrees 和独立 state：双 Leader 并行、独立 revision/evidence/mailbox、跨分支任务拒绝、Session 恢复拒绝、元数据修复、并发初始化、旧日志保留、Memory SQL 隔离，以及真实 `record_experiment` 入口的幂等重试。不使用模型、网络或 GPU。

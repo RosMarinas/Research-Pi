@@ -362,6 +362,45 @@ async function webCommand(argv) {
 	else process.stdout.write("No resident Pi for " + workspace + "\n");
 }
 
+async function branchCommand(argv) {
+	const args = [...argv];
+	let workspace = process.cwd();
+	const index = args.indexOf("--workspace");
+	if (index >= 0) {
+		if (!args[index + 1]) throw new Error("--workspace requires a path");
+		workspace = resolve(args[index + 1]); args.splice(index, 2);
+	}
+	const asJson = args.includes("--json");
+	if (asJson) args.splice(args.indexOf("--json"), 1);
+	const [action = "list", ...rest] = args;
+	if (!["init", "list", "status"].includes(action) || (action !== "init" && rest.length)) {
+		throw new Error("Usage: pi branch [init <name>|list|status] [--workspace <path>] [--json]");
+	}
+	const { createRuntimeResearchBranch, listResearchBranches, readRuntimeSnapshot, resolveResearchRuntime } = await import("../.pi/lib/research-runtime.mjs");
+	const options = { runtimeRoot: process.env.RESEARCH_PI_RUNTIME_DIR ?? join(paths.stateRoot, "runtime", "projects") };
+	const runtime = action === "init"
+		? await createRuntimeResearchBranch(workspace, { ...options, name: rest.join(" ") })
+		: await resolveResearchRuntime(workspace, options);
+	if (action !== "list") {
+		const output = { projectKey: runtime.projectKey, branchId: runtime.branchId, name: runtime.branchName,
+			workspace: runtime.workspaceRoot, legacy: runtime.legacy };
+		process.stdout.write(asJson ? JSON.stringify(output, null, 2) + "\n"
+			: `${output.name ?? "Legacy shared Runtime"} · ${output.branchId ?? output.projectKey}\nWorkspace: ${output.workspace}\n`);
+		return;
+	}
+	const branches = await listResearchBranches(runtime);
+	const rows = await Promise.all(branches.map(async branch => {
+		const scopeDir = join(runtime.projectDir, "branches", branch.branchId);
+		const snapshot = await readRuntimeSnapshot({ ...runtime, ...branch, scopeDir, ledgerPath: join(scopeDir, "events.jsonl") });
+		return { ...branch, current: branch.branchId === runtime.branchId, revision: snapshot.revision,
+			leaderSessionId: snapshot.attachments.find(item => item.actorId === "research-leader")?.sessionId ?? null,
+			activeActions: snapshot.actions.filter(item => ["starting", "running", "input_required", "cancelling", "outcome_unknown"].includes(item.status)).length };
+	}));
+	process.stdout.write(asJson ? JSON.stringify({ projectKey: runtime.projectKey, legacy: runtime.legacy, branches: rows }, null, 2) + "\n"
+		: rows.length ? rows.map(row => `${row.current ? "*" : " "} ${row.name} · ${row.branchId} · revision ${row.revision} · ${row.activeActions} active\n  ${row.workspaceRoot}`).join("\n") + "\n"
+			: "No independent research branches are registered. Existing workspaces retain their legacy Runtime.\n");
+}
+
 async function main() {
 	const argv = process.argv.slice(2);
 	if (argv[0] === "restart" || argv[0] === "stop") {
@@ -380,6 +419,7 @@ async function main() {
 		if (argv[0] === "stop") { process.stdout.write(`Stopped Research Pi for ${workspace}\n`); return; }
 		return spawnCore([...restartSessionArgs(args, sessionId, { emptyUnpersistedSession: record?.state?.emptyUnpersistedSession === true }), "--resident-runtime"], { background: argv.includes("--background") || !(process.stdin.isTTY && process.stdout.isTTY) });
 	}
+	if (argv[0] === "branch") return await branchCommand(argv.slice(1));
 	if (argv[0] === "web") return await webCommand(argv.slice(1));
 	if (argv[0] === "watch") {
 		const { runSubagentWatch } = await import("../.pi/lib/subagent-watch-ui.mjs");

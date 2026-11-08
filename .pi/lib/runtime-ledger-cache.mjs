@@ -24,7 +24,7 @@ async function ledgerVersion(path) {
 export function createRuntimeLedgerCache(load, { version = ledgerVersion, limit = 8 } = {}) {
 	const entries = new Map();
 	return async (runtime) => {
-		const key = JSON.stringify([resolve(runtime.ledgerPath), runtime.projectKey]);
+		const key = JSON.stringify([resolve(runtime.ledgerPath), runtime.projectKey, runtime.branchId ?? null]);
 		let entry = entries.get(key);
 		if (!entry) {
 			entry = {};

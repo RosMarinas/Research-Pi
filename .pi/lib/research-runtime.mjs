@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveCodexWorkspaceIdentity } from "./codex-jobs.mjs";
+import { resolveCodexWorkspaceBoundary, resolveCodexWorkspaceIdentity } from "./codex-jobs.mjs";
 import { createRuntimeLedgerCache, freezeRuntimeValue } from "./runtime-ledger-cache.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import { applyResearchStatePatch } from "./research-compact.mjs";
 import { researchPiStateRoot } from "./runtime-paths.mjs";
+import { createResearchBranchBinding, readResearchBranchBinding, researchBranchContext } from "./research-branches.mjs";
+export { listResearchBranches } from "./research-branches.mjs";
 import { runtimeDirectedMessageCard, subagentModelCard } from "./subagent-message.mjs";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
@@ -161,15 +163,47 @@ export function runtimeActorTarget(actor) {
 }
 
 export async function resolveResearchRuntime(cwd, options = {}) {
-	const identity = await resolveCodexWorkspaceIdentity(cwd);
+	const boundary = await resolveCodexWorkspaceBoundary(cwd);
 	const runtimeRoot = resolve(options.runtimeRoot ?? process.env.RESEARCH_PI_RUNTIME_DIR ?? DEFAULT_RESEARCH_RUNTIME_ROOT);
-	const projectDir = join(runtimeRoot, identity.projectKey);
-	return {
-		...identity,
-		runtimeRoot,
-		projectDir,
-		ledgerPath: join(projectDir, "events.jsonl"),
-	};
+	if (options.scope && !options.scope.branchId) {
+		const projectKey = options.scope.projectKey ?? (await resolveCodexWorkspaceIdentity(cwd)).projectKey;
+		return researchBranchContext({ ...boundary, projectKey }, runtimeRoot);
+	}
+	const binding = await readResearchBranchBinding(boundary, runtimeRoot);
+	if (options.scope && (binding?.branchId !== options.scope.branchId || binding?.projectKey !== options.scope.projectKey)) {
+		throw new Error("Stored job belongs to a different research branch binding");
+	}
+	const identity = binding ? { ...boundary, projectKey: binding.projectKey } : await resolveCodexWorkspaceIdentity(cwd);
+	return researchBranchContext(identity, runtimeRoot, binding);
+}
+
+// Persisted jobs must never rediscover their owner from current Git metadata.
+export function runtimeScopeOptions(job) {
+	return { runtimeRoot: job.runtimeRoot ?? undefined,
+		scope: { projectKey: job.projectKey, branchId: job.branchId ?? null } };
+}
+
+function legacyWorkspaceHasHistory(events, runtime) {
+	const roots = event => [event.data?.workspaceKey, event.data?.metadata?.workspaceKey,
+		event.data?.workspaceRoot, event.data?.source?.workspaceRoot];
+	return events.some(event => roots(event).some(value => value === runtime.workspaceKey || value === runtime.workspaceRoot))
+		|| (events.length > 0 && !events.some(event => roots(event).some(Boolean)));
+}
+
+export async function createRuntimeResearchBranch(cwd, options = {}) {
+	const runtime = await resolveResearchRuntime(cwd, options);
+	if (runtime.branchId) {
+		if (options.name && options.name !== runtime.branchName) throw new Error(`Workspace is already bound to ${runtime.branchName}`);
+		return runtime;
+	}
+	const events = await readRuntimeEvents(runtime);
+	// Never reassign an existing workspace's historical jobs or Sessions. Legacy
+	// migration is a separate, explicit operation after work has settled.
+	if (legacyWorkspaceHasHistory(events, runtime)) {
+		throw new Error("This workspace has legacy Runtime history; leave its sessions and jobs attached until an explicit offline migration. Initialize a fresh worktree to start an independent branch.");
+	}
+	const binding = await createResearchBranchBinding(runtime, runtime.runtimeRoot, { name: options.name ?? basename(runtime.workspaceRoot) });
+	return researchBranchContext(runtime, runtime.runtimeRoot, binding);
 }
 
 function prepareRuntimeEvent(runtime, eventType, data = {}, options = {}) {
@@ -180,6 +214,7 @@ function prepareRuntimeEvent(runtime, eventType, data = {}, options = {}) {
 		type: eventType,
 		at: options.at ?? now(),
 		projectKey: runtime.projectKey,
+		...(runtime.branchId ? { branchId: runtime.branchId } : {}),
 		data,
 	};
 	validateMessageId(event.id);
@@ -192,7 +227,7 @@ async function writeRuntimeEvent(runtime, event) {
 
 export async function appendRuntimeEvent(runtime, eventType, data = {}, options = {}) {
 	const event = prepareRuntimeEvent(runtime, eventType, data, options);
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		if (options.id) {
@@ -226,7 +261,7 @@ function runtimeActorAttachmentFromEvents(events, actorId) {
 export async function appendRuntimeEventAtRevision(runtime, eventType, data, expectedRevision, options = {}) {
 	if (!Number.isInteger(expectedRevision) || expectedRevision < 0) throw new Error("A non-negative expected Project revision is required");
 	const event = prepareRuntimeEvent(runtime, eventType, data, options);
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const events = await readRuntimeEvents(runtime);
@@ -279,7 +314,7 @@ async function loadRuntimeEvents(runtime) {
 			if (index === lines.length - 1 && !text.endsWith("\n")) break;
 			throw new Error(`Research Runtime ledger contains invalid JSON at line ${index + 1}`);
 		}
-		if (event.projectKey !== runtime.projectKey || seen.has(event.id)) continue;
+		if (event.projectKey !== runtime.projectKey || (event.branchId ?? null) !== (runtime.branchId ?? null) || seen.has(event.id)) continue;
 		seen.add(event.id);
 		events.push(event);
 	}
@@ -291,7 +326,7 @@ export async function readRuntimeSnapshot(runtime) {
 	const events = await readRuntimeEvents(runtime);
 	let views = runtimeSnapshots.get(events);
 	if (!views) { views = new Map(); runtimeSnapshots.set(events, views); }
-	const key = JSON.stringify([runtime.workspaceKey, runtime.workspaceRoot]);
+	const key = JSON.stringify([runtime.workspaceKey, runtime.workspaceRoot, runtime.branchId ?? null]);
 	if (!views.has(key)) views.set(key, freezeRuntimeValue(projectRuntimeEvents(runtime, events)));
 	return views.get(key);
 }
@@ -442,6 +477,8 @@ function projectRuntimeEvents(runtime, events) {
 	const activationList = [...activations.values()];
 	return {
 		projectKey: runtime.projectKey,
+		branchId: runtime.branchId ?? null,
+		branchName: runtime.branchName ?? null,
 		workspaceKey: runtime.workspaceKey,
 		workspaceRoot: runtime.workspaceRoot,
 		actors: [...actors.values()],
@@ -585,7 +622,7 @@ export async function attachRuntimeActor(runtime, actorId, session) {
 export async function withRuntimeActorAttachment(runtime, actorId, expected, operation) {
 	validateActorId(actorId);
 	const sessionId = String(expected.sessionId);
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const snapshot = await readRuntimeSnapshot(runtime);
@@ -611,7 +648,7 @@ export async function claimRuntimeActorAttachment(runtime, actorId, session, opt
 		epoch: validateMessageId(session.epoch ?? createEventId("attachment")),
 		reason: boundedRuntimeText(session.reason, 400) || null,
 	};
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const snapshot = await readRuntimeSnapshot(runtime);
@@ -630,6 +667,7 @@ export async function claimRuntimeActorAttachment(runtime, actorId, session, opt
 			&& (!current?.epoch || item.attachmentEpoch === current.epoch),
 		) ?? null;
 		if (activation && !options.force) return { status: "busy", attachment: current ?? null, activation };
+		if (current && !options.force) return { status: "occupied", attachment: current, activation: null };
 		const event = prepareRuntimeEvent(runtime, "actor.attached", data, { id: `actor-attachment:${data.epoch}` });
 		await writeRuntimeEvent(runtime, event);
 		return { status: "attached", attachment: data, activation: null, event };
@@ -639,7 +677,7 @@ export async function claimRuntimeActorAttachment(runtime, actorId, session, opt
 export async function detachRuntimeActor(runtime, actorId, sessionId, attachmentEpoch = null) {
 	validateActorId(actorId);
 	const normalizedSessionId = String(sessionId);
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const current = runtimeActorAttachment(await readRuntimeSnapshot(runtime), actorId);
@@ -673,7 +711,11 @@ export async function isRuntimeActorAttached(runtime, actorId, sessionId) {
 }
 
 export async function initializeResearchRuntime(cwd, session, options = {}) {
-	const runtime = await resolveResearchRuntime(cwd, options);
+	let runtime = await resolveResearchRuntime(cwd, options);
+	if (!runtime.branchId && !options.scope) {
+		const legacyEvents = await readRuntimeEvents(runtime);
+		if (!legacyWorkspaceHasHistory(legacyEvents, runtime)) runtime = await createRuntimeResearchBranch(cwd, options);
+	}
 	await ensureRuntimeActor(runtime, { id: USER_ACTOR_ID, kind: "user", label: "User" });
 	await ensureRuntimeActor(runtime, {
 		id: RESEARCH_LEADER_ACTOR_ID,
@@ -681,14 +723,14 @@ export async function initializeResearchRuntime(cwd, session, options = {}) {
 		label: "Leader Session",
 		provider: "pi",
 	});
-	if (options.attach !== false) await attachRuntimeActor(runtime, RESEARCH_LEADER_ACTOR_ID, session);
+	if (options.attach !== false) await claimRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, session, { onlyIfUnattached: true });
 	return runtime;
 }
 
 export async function startRuntimeActorActivation(runtime, actorId, input) {
 	validateActorId(actorId);
 	const id = validateMessageId(input.id ?? createEventId("activation"));
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const snapshot = await readRuntimeSnapshot(runtime);
@@ -745,7 +787,26 @@ function conciseRuntimeField(value, max) {
 	return text && text.length <= max ? text : null;
 }
 
-export async function recordRuntimeEvidence(runtime, record) {
+export async function recordRuntimeEvidence(runtime, record, options = {}) {
+	if (runtime.branchId) {
+		if (!record?.id || !record.contentFingerprint) throw new Error("Branch evidence requires an id and content fingerprint");
+		return await withRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, {
+			sessionId: options.sessionId ?? record.source?.sessionId ?? record.sessionId,
+		}, async ({ snapshot }) => {
+			const existing = snapshot.evidence.find(item => item.id === record.id);
+			if (existing) {
+				if (existing.contentFingerprint !== record.contentFingerprint) throw new Error(`Experiment idempotency conflict: ${record.id}`);
+				return { duplicate: true, data: existing };
+			}
+			const track = resolveRuntimeResearchTrack(snapshot, record.trackRef);
+			const event = prepareRuntimeEvent(runtime, "evidence.recorded", {
+				...record, projectKey: runtime.projectKey, branchId: runtime.branchId,
+				projectRevision: snapshot.revision, trackRef: track.trackRef, trackLabel: record.trackLabel ?? track.trackLabel,
+			}, { id: `evidence:${record.id}` });
+			await writeRuntimeEvent(runtime, event);
+			return event;
+		});
+	}
 	if (!record?.id) throw new Error("Project evidence id is required");
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const resolvedTrack = resolveRuntimeResearchTrack(snapshot, record.trackRef);
@@ -893,7 +954,7 @@ export async function amendRuntimeProjectState(runtime, input) {
 	if (!authorityRefs.length) throw new Error("Project State amendment requires at least one authority reference");
 	const id = validateMessageId(input.id ?? createEventId("state-amendment"));
 
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, {
 		sessionId,
 		attachmentEpoch: input.attachmentEpoch,
@@ -1001,7 +1062,7 @@ export async function settleRuntimeMessage(runtime, messageId, status, details =
 // Clear the Leader inbox, not history or worker requests. Reuse existing
 // superseded events so older readers also honor dismissal; append once.
 export async function clearRuntimeMailbox(runtime, details) {
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const snapshot = await readRuntimeSnapshot(runtime);
@@ -1024,7 +1085,7 @@ export async function consumeRuntimeMessagesForAttachment(runtime, messageIds, d
 	const ids = [...new Set(messageIds.map((messageId) => validateMessageId(messageId)))];
 	validateActorId(details.actorId);
 	const sessionId = String(details.sessionId);
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const snapshot = await readRuntimeSnapshot(runtime);
@@ -1224,6 +1285,10 @@ export function runtimeMessageText(message, actors = []) {
 }
 
 export async function registerSubagentRuntimeJob(runtime, job) {
+	if ((job.branchId ?? null) !== (runtime.branchId ?? null)
+		|| (job.projectKey && job.projectKey !== runtime.projectKey)) {
+		throw new Error("Subagent job belongs to another research branch");
+	}
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const currentTrack = runtimeResearchTrack(snapshot);
 	const trackRef = job.researchTrackRef ?? currentTrack.ref;
@@ -1245,6 +1310,7 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			backend,
 			cwd: job.cwd ?? null,
 			workspaceKey: job.workspaceKey ?? null,
+			branchId: job.branchId ?? null,
 			activityPath: job.activityPath ?? null,
 			nativeTerminal: job.nativeTerminal ?? null,
 			mission: job.mission ?? null,
@@ -1271,6 +1337,7 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			backend,
 			cwd: job.cwd ?? null,
 			workspaceKey: job.workspaceKey ?? null,
+			branchId: job.branchId ?? null,
 			activityPath: job.activityPath ?? null,
 			nativeTerminal: job.nativeTerminal ?? null,
 			turn: job.turn ?? null,
