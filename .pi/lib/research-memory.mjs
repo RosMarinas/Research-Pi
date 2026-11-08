@@ -260,7 +260,7 @@ export function extractSessionUnits(path) {
 		if (unit) units.push(unit);
 	}
 
-	const binding = entries.find(entry => entry.type === "custom" && entry.customType === "research-runtime-branch")?.data;
+	const binding = entries.findLast(entry => entry.type === "custom" && entry.customType === "research-runtime-branch")?.data;
 	if (binding) for (const unit of units) { unit.projectKey = binding.projectKey; unit.branchId = binding.branchId ?? null; unit.generation = binding.generation ?? 0; }
 	return { units, invalidLines, sessionId, projectCwd };
 }
@@ -432,13 +432,15 @@ function replaceSource(db, source, stat, extracted) {
 	}
 }
 
-export function syncMemoryIndex(db, { sessionDir, experimentLedgerPaths = [], recordSources = [] }) {
+export function syncMemoryIndex(db, { sessionDir, experimentLedgerPaths = [], recordSources = [], sessionScopes = {} }) {
 	const files = [...sourceFiles(sessionDir, experimentLedgerPaths), ...recordSources.filter((source) => source.text !== undefined || existsSync(source.path))];
 	let rebuiltSources = 0;
 	let indexedUnits = 0;
 	let invalidLines = 0;
 	for (const source of files) {
 		const stat = source.text !== undefined ? { size: source.text.length, mtimeMs: Number.parseInt(sha256(JSON.stringify([source.text, source.projectKey, source.branchId, source.generation])).slice(0, 12), 16) } : statSync(source.path);
+		const inheritedScope = source.kind === "session" ? sessionScopes[source.path] : null;
+		if (inheritedScope) stat.mtimeMs += Number.parseInt(sha256(JSON.stringify(inheritedScope)).slice(0, 8), 16);
 		const prior = db.prepare("SELECT size, mtime_ms, extractor_version FROM memory_sources WHERE path = ?").get(source.path);
 		if (
 			prior &&
@@ -457,6 +459,9 @@ export function syncMemoryIndex(db, { sessionDir, experimentLedgerPaths = [], re
 					? parseJsonLines(source.path).values.filter((record) => ["assistant", "message"].includes(record.category)).map((record) => record.text).join("\n\n")
 					: JSON.stringify(JSON.parse(readFileSync(source.path, "utf8")), null, 2)),
 			})].filter(Boolean) };
+		if (inheritedScope && extracted.sessionId === inheritedScope.sessionId) for (const unit of extracted.units) {
+			if (!unit.branchId || unit.branchId === inheritedScope.branchId) Object.assign(unit, inheritedScope);
+		}
 		if (source.projectKey) for (const unit of extracted.units) { unit.projectKey = source.projectKey; unit.branchId = source.branchId ?? null; unit.generation = source.generation ?? 0; }
 		replaceSource(db, source, stat, extracted);
 		rebuiltSources += 1;

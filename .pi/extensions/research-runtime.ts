@@ -539,7 +539,12 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			const entries = ctx.sessionManager.getBranch();
 			const resolvedSnapshot = await readRuntimeSnapshot(resolved);
 			const historical = entries.some((entry: any) => entry.type === "message" || entry.type === "compaction");
-			const binding = entries.find((entry: any) => entry.type === "custom" && entry.customType === "research-runtime-branch")?.data;
+			let binding = entries.findLast((entry: any) => entry.type === "custom" && entry.customType === "research-runtime-branch")?.data;
+			if (!binding?.branchId && resolvedSnapshot.legacyMigration?.sessionIds?.includes(sessionId)) {
+				binding = { projectKey: resolved.projectKey, branchId: resolved.branchId, workspaceKey: resolved.workspaceKey,
+					generation: resolvedSnapshot.generation, migrationId: resolvedSnapshot.legacyMigration.migrationId };
+				pi.appendEntry("research-runtime-branch", binding);
+			}
 			if (binding && (binding.generation ?? 0) !== resolvedSnapshot.generation) throw new Error("This branch was rewound. Open a new Session for its restored research state.");
 			if (binding && (binding.projectKey !== resolved.projectKey || (binding.branchId ?? null) !== resolved.branchId
 				|| (binding.workspaceKey && binding.workspaceKey !== resolved.workspaceKey))) {

@@ -587,3 +587,19 @@ Archive 要求不存在 attached Leader、活动/未知结果 Action、activatio
 SQLite 是共享、可重建的索引，并非每个分支一份数据库。`prune --apply` 只删除 v5 索引中底层文件确实已消失的 source/FTS 行，保留共享数据库和仍有原始记录的归档分支记忆。不会按一个废弃分支的名称删除数据库，也不删除可能仍被旧进程使用的旧版索引。
 
 CLI 支持 `--json` 与 `--workspace <path>`。Checkpoint/import 的 CLI 路径代表显式用户操作，要求无活动或未收束工作；工具路径则在事务内验证当前 Leader attachment。Legacy workspace 与正在运行的旧项目不自动迁移。上述命令应先在隔离 fixture 验证；本轮自动验收不启动真实模型、GPU 或现有 Native Host。
+
+## Legacy 项目的定向交接
+
+存量项目可以把旧共享研究历史整体承接给一个 workspace，并让另一 workspace 从空白研究状态开始。先正常停止该 state root 中两个 workspace 的 Native Host，确认 Leader attachment、activation、Action 和外部运行均已收束；迁移本身不取消任务或假定掉线就是终态。
+
+```sh
+pi branch migrate --workspace /path/to/retained-worktree \
+  --keep continuous_training \
+  --fresh-workspace /path/to/main --fresh-name main \
+  --session <retained-session-id>
+# 确认预览后，同一命令增加 --apply
+```
+
+该操作保留不可变旧日志和会话备份，以 receipt 记录源日志 SHA-256；旧 ledger 变为只读。新 worktree 分支承接旧研究状态、全部审计历史和证据，建立交接代码 checkpoint。已关闭的过程型 subagent Actor 退休，结果仍保留；不复活旧进程或转移活动租约。main 建立空白分支，原 main 会话记录保留在磁盘但不自动纳入新上下文。
+
+只为显式指定、已停止的原 Leader Session 追加新归属及上下文刷新记录，原 transcript 和 Session ID 保留。其他历史/Analysis Session 不在迁移时改写，其白名单和来源路径保存在迁移事件中，Memory 使用该明确映射；它们在新版本首次重开时才追加新分支归属。活动旧 Analysis 窗口不被迁移器停止。中途失败保留原始备份及准备 receipt，可用相同计划重试；已完成的同一计划重复执行返回 unchanged，不停止新分支的工作。

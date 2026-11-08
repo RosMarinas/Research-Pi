@@ -241,7 +241,7 @@ export default function (pi: ExtensionAPI) {
 					throw new Error(`record_experiment idempotency conflict for ${existing.id}; use a distinct idempotencyKey for a new scientific record`);
 				}
 				await recordRuntimeEvidence(runtime, {
-					...existing,
+					...existing, contentFingerprint: existingFingerprint,
 					source: { workspaceRoot: ctx.cwd, ledgerPath, sessionId: existing.sessionId ?? sessionId },
 				}, { sessionId });
 				return {

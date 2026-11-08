@@ -52,7 +52,7 @@ async function projectMemorySources(cwd: string) {
 			timestamp: evidence.timestamp, label: evidence.question, text: JSON.stringify(evidence),
 		});
 	}
-	return { experimentLedgerPaths: [...candidates.values()], recordSources: recordSources.map(source => ({ ...source, projectKey: runtime.projectKey, branchId: runtime.branchId, generation: source.generation ?? snapshot.generation })) };
+	return { sessionScopes: Object.fromEntries((snapshot.legacyMigration?.sessions ?? []).map(session => [session.path, { projectKey: runtime.projectKey, branchId: runtime.branchId, generation: 0, sessionId: session.id }])), experimentLedgerPaths: [...candidates.values()], recordSources: recordSources.map(source => ({ ...source, projectKey: runtime.projectKey, branchId: runtime.branchId, generation: source.generation ?? snapshot.generation })) };
 }
 
 async function withIndex<T>(cwd: string, operation: (db: ReturnType<typeof openMemoryIndex>, sync: unknown, runtime: Awaited<ReturnType<typeof resolveResearchRuntime>> & { generation: number }) => T): Promise<T> {

@@ -4,9 +4,9 @@ import { createRuntimeResearchBranch, listResearchBranches, readRuntimeSnapshot,
 import { selectResearchBranch, researchBranchContext } from "./research-branches.mjs";
 import { archiveResearchBranch, checkpointResearchBranch, doctorResearchBranches, forkResearchBranch, importResearchEvidence, inspectResearchCheckpoint, pruneResearchBranches, researchBranchHistory, restoreResearchBranch, rewindResearchBranch } from "./research-branch-history.mjs";
 
-const USAGE = "Usage: pi branch <init|status|list|checkpoint|history|inspect|fork|rewind|import|archive|restore|doctor|prune> [arguments] [--workspace <path>] [--json]";
+const USAGE = "Usage: pi branch <init|migrate|status|list|checkpoint|history|inspect|fork|rewind|import|archive|restore|doctor|prune> [arguments] [--workspace <path>] [--json]";
 const OPTIONS = {
-	init: [], status: ["branch"], list: [], checkpoint: ["reason"], history: [], inspect: ["branch"],
+	migrate: ["keep", "fresh-workspace", "fresh-name", "session", "apply"], init: [], status: ["branch"], list: [], checkpoint: ["reason"], history: [], inspect: ["branch"],
 	fork: ["from", "at", "to"], rewind: ["reason"], import: ["at", "reason", "interpretation"],
 	archive: ["reason"], restore: ["reason"], doctor: [], prune: ["apply"],
 };
@@ -30,7 +30,12 @@ export async function runResearchBranchCommand(argv, { cwd = process.cwd(), stat
 	});
 	const authority = { authority: "user" };
 	let result;
-	if (action === "init") {
+	if (action === "migrate") {
+		const { migrateLegacyResearchBranch } = await import("./research-branch-migration.mjs");
+		if (positional.length || !flags.keep || !flags["fresh-workspace"] || !flags["fresh-name"]) throw new Error("Usage: pi branch migrate --keep <name> --fresh-workspace <path> --fresh-name <name> [--session <id>] [--apply]");
+		result = await migrateLegacyResearchBranch({ cwd: runtime.workspaceRoot, runtimeRoot: runtime.runtimeRoot, stateRoot,
+			name: flags.keep, freshWorkspace: flags["fresh-workspace"], freshName: flags["fresh-name"], sessionId: flags.session, apply: flags.apply });
+	} else if (action === "init") {
 		if (!positional.length) throw new Error("Usage: pi branch init <name>");
 		result = await createRuntimeResearchBranch(runtime.workspaceRoot, { runtimeRoot: runtime.runtimeRoot, name: positional.join(" ") });
 	} else if (action === "status") {

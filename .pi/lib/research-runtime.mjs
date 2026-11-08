@@ -86,6 +86,7 @@ export function analysisSessionActorId(sessionId) {
 
 async function withRuntimeLedgerLock(runtime, operation, options = {}) {
 	return await withOwnerFileLock(`${runtime.ledgerPath}.lock`, async () => {
+		if (runtime.legacySealed) throw new Error("This legacy Runtime was migrated and is read-only; reopen the workspace on its research branch");
 		if (runtime.branchId && !options.allowArchived && (await readRuntimeSnapshot(runtime)).lifecycle === "archived") {
 			throw new Error("This research branch is archived and read-only. Use pi branch restore before writing.");
 		}
@@ -176,14 +177,21 @@ export async function resolveResearchRuntime(cwd, options = {}) {
 	const runtimeRoot = resolve(options.runtimeRoot ?? process.env.RESEARCH_PI_RUNTIME_DIR ?? DEFAULT_RESEARCH_RUNTIME_ROOT);
 	if (options.scope && !options.scope.branchId) {
 		const projectKey = options.scope.projectKey ?? (await resolveCodexWorkspaceIdentity(cwd)).projectKey;
-		return researchBranchContext({ ...boundary, projectKey }, runtimeRoot);
+		const context = researchBranchContext({ ...boundary, projectKey }, runtimeRoot);
+		return { ...context, legacySealed: Boolean(await readLegacyMigration(context)) };
 	}
 	const binding = await readResearchBranchBinding(boundary, runtimeRoot);
 	if (options.scope && (binding?.branchId !== options.scope.branchId || binding?.projectKey !== options.scope.projectKey)) {
 		throw new Error("Stored job belongs to a different research branch binding");
 	}
 	const identity = binding ? { ...boundary, projectKey: binding.projectKey } : await resolveCodexWorkspaceIdentity(cwd);
-	return researchBranchContext(identity, runtimeRoot, binding);
+	const context = researchBranchContext(identity, runtimeRoot, binding);
+	return { ...context, legacySealed: !binding && Boolean(await readLegacyMigration(context)) };
+}
+
+async function readLegacyMigration(runtime) {
+	try { return JSON.parse(await readFile(join(runtime.projectDir, "legacy-migration.json"), "utf8")); }
+	catch (error) { if (error.code === "ENOENT") return null; throw error; }
 }
 
 // Persisted jobs must never rediscover their owner from current Git metadata.
@@ -355,12 +363,13 @@ export function projectRuntimeEvents(runtime, events) {
 	const rejectedStates = [];
 	let projectState = null;
 	let projectBrief = null;
-	let revision = 0, generation = 0, lifecycle = "active", headCheckpoint = null, forkedFrom = null;
+	let revision = 0, generation = 0, lifecycle = "active", headCheckpoint = null, forkedFrom = null, legacyMigration = null;
 	const checkpoints = [];
 	for (const event of events) {
 		const data = event.data ?? {};
 		revision = nextRuntimeRevision(revision, event);
 		switch (event.type) {
+			case "branch.legacy.migrated": legacyMigration = data; break;
 			case "branch.archived": lifecycle = "archived"; break;
 			case "branch.restored": lifecycle = "active"; break;
 			case "branch.checkpoint":
@@ -512,7 +521,7 @@ export function projectRuntimeEvents(runtime, events) {
 		projectKey: runtime.projectKey,
 		branchId: runtime.branchId ?? null,
 		branchName: runtime.branchName ?? null,
-		lifecycle, generation, checkpoints, headCheckpoint, forkedFrom,
+		lifecycle, generation, checkpoints, headCheckpoint, forkedFrom, legacyMigration,
 		workspaceKey: runtime.workspaceKey,
 		workspaceRoot: runtime.workspaceRoot,
 		actors: [...actors.values()],
@@ -829,7 +838,7 @@ export async function recordRuntimeEvidence(runtime, record, options = {}) {
 		}, async ({ snapshot }) => {
 			const existing = snapshot.evidence.find(item => item.id === record.id);
 			if (existing) {
-				if (existing.contentFingerprint !== record.contentFingerprint) throw new Error(`Experiment idempotency conflict: ${record.id}`);
+				if (existing.contentFingerprint && existing.contentFingerprint !== record.contentFingerprint) throw new Error(`Experiment idempotency conflict: ${record.id}`);
 				return { duplicate: true, data: existing };
 			}
 			const track = resolveRuntimeResearchTrack(snapshot, record.trackRef);
