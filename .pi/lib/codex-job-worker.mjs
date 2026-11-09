@@ -23,7 +23,7 @@ import {
 	updateJobFile,
 	writeJsonAtomic,
 } from "./codex-jobs.mjs";
-import { codexPermissionConfigArguments, projectTemporaryEnvironment, resolveExecutablePath, runCodexSandboxPreflight } from "./project-boundary.mjs";
+import { codexPermissionConfigArguments, codexRuntimePolicy, projectTemporaryEnvironment, resolveExecutablePath, runCodexSandboxPreflight } from "./project-boundary.mjs";
 import { resolveSystemRuntimePolicy } from "./security-policy.mjs";
 import { CODEX_COLLABORATION_TOOL, collaborateWithCodexPeers, formatPeerMessage } from "./codex-collaboration.mjs";
 import { CODEX_RUN_TOOL, listCodexExternalRuns, registerCodexExternalRun, releaseCodexResources, settleCodexExternalRun } from "./codex-resources.mjs";
@@ -833,11 +833,12 @@ async function main() {
 		});
 		if (cancelledBeforeStart) return;
 
-		const systemRuntime = await resolveSystemRuntimePolicy();
+		const baseRuntime = await resolveSystemRuntimePolicy();
 		const codexBin = await resolveExecutablePath(request.codexBin, {
 			cwd: request.boundaryRoot ?? request.cwd,
 			environment: process.env,
 		});
+		const systemRuntime = codexRuntimePolicy(baseRuntime, codexBin);
 		const permissionArgs = codexPermissionConfigArguments(
 			request.mode,
 			request.boundaryRoot ?? request.cwd,

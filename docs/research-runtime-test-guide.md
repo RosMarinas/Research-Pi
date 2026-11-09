@@ -181,6 +181,8 @@ Host capability 不走上述自由文本咨询路径。Codex 调用 `research_pi
 
 普通第二个 TUI 启动时不会静默抢走仍 attached 的 Leader。`/runtime`、`/runtime health|recommend|view`、`/actors` 和 `/inbox` 都是只读观察；一条真正的研究输入会在旧 Leader 没有 active agent run 时转移 attachment。若旧 Session 正在生成，输入会保留在编辑器并提示等待；只有 `/runtime takeover <reason>` 会显式越过该保护。claim 与 activation start 在同一个 ledger lock 中竞争，因此不会同时产生两个合法 owner。attachment epoch 变化后，旧 Session 在下一模型边界 abort；旧 shutdown 不能 detach 新 epoch，旧 settled run 不能消费消息，改变 Codex 状态的操作也必须持有当前 attachment lease。open message 会重投给新 owner。
 
+Session 的角色与 Project Leader attachment 是两层状态：已有 Leader／clean Session 可能未持有当前项目的 attachment，此时使用 `/runtime takeover <reason>`，而不是 `/runtime promote`。Dock 的 `Leader elsewhere` 表示另一个 Session 持有归属，`Leader detached` 表示无人绑定。Project ID 优先取 Git common directory 的身份；Git 不可用时回退到 workspace 路径。因此，修复从别的机器复制来的 worktree `.git` 指针后，Project ID 可能从独立目录的身份变成共享主仓库的身份。Session 角色不会自动变成 Analysis，但后续工具可能读取另一份项目账本。诊断时核对报错中的 Project ID；接管不会自动合并旧账本中的历史、Actors 或实验记录。
+
 这里没有把 A 的完整 transcript 注入 B。最近一次结构化 research compact 会提交带 Project revision 的 state；B 在模型调用前得到确定性的限长 ProjectView，优先合并 active transition、freshness、state provenance、project evidence 索引、Git 摘要、未结 Action 和 mailbox ID。它不包含完整旧 transcript，重要证据仍须通过引用或 memory read 精确读取。
 
 方向切换不等待 compact。`record_research_transition` 立即使旧 state 变为 stale，并说明旧路线是 archived、superseded 还是 parallel；下一次 compact 才综合形成新 state。superseded/archived 时不会机械搬运旧假设，旧证据仍可检索；parallel 路线的存活状态会跨后续主路线切换保留，并可用精确 `fromTrackRef` 从任一 live route 继续。Evidence、Action、message、Project State 与 Codex job 都携带 track provenance；延迟返回的实验可显式保留旧 `trackRef`。ProjectView 根据 compacted state 自己的 track 判断它是否 retired，而不是只看最后一次 transition。Project revision 使用 compare-and-append：压缩或换轨基于旧 revision 时不会覆盖当前状态。ProjectView 观察 ledger semantic event count，但只在下一条真正的用户输入到来时捕获一份新的请求级 Delta；跨 Session 新增 Action/mailbox 不会单独唤醒 Leader 或改写正在运行请求的 Delta。
@@ -235,7 +237,7 @@ Runtime mailbox 会保存消息正文，因此不要在这些命令中输入 API
 
 ## 7. 本地验证
 
-`tests/` 与测试夹具仅保存在本地，不提交到仓库，也不随 npm 包发布；过时测试应直接删除。下面列出验证要点，便于功能变更时选择相关检查。
+确定性的 `tests/*.test.mjs` 回归测试随源码提交，可运行 `npm test`；测试夹具在临时目录中创建并清理。真实模型、网络和硬件验收默认不运行，现场产物仍保存在本地；测试与夹具不随 npm 包发布。下面列出验证要点，便于功能变更时选择相关检查。
 
 ### Layer 1：无模型 Runtime 测试
 

@@ -50,7 +50,8 @@
     "check:package": "node scripts/verify-package.mjs",
     "prepack": "npm run check && npm run check:package",
     "setup:web": "node scripts/prepare-web.mjs",
-    "postinstall": "node scripts/prepare-web.mjs"
+    "postinstall": "node scripts/prepare-web.mjs",
+    "test": "node --test tests/*.test.mjs"
   },
   "engines": {
     "node": ">=22.19"

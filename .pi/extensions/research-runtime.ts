@@ -1595,7 +1595,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					return;
 				}
 				if (mode === "promote") {
-					if (!isAnalysisSession()) throw new Error("Only an Analysis Session needs promotion; this Session is already a Leader or clean Session.");
+					if (!isAnalysisSession()) throw new Error("This is already a Leader or clean Session. To reclaim the Project Leader attachment, use /runtime takeover <reason>; /runtime promote is only for Analysis Sessions.");
 					const reason = rest.join(" ").trim();
 					if (!reason) throw new Error("Usage: /runtime promote <reason>");
 					const activeRuntime = await getRuntime(ctx, { claim: true, force: true, reason });
