@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -100,7 +100,9 @@ else: raise AssertionError('Git hooks became writable')
 print('filesystem-boundary=ok')`;
 
 async function projectFixture(t) {
- const scratch = fileURLToPath(new URL('../tmp/pi/', import.meta.url));
+ // System temp is intentionally hidden by the production sandbox. Use an
+ // isolated home fixture so the integration test models a normal checkout.
+ const scratch = join(homedir(), '.cache/research-pi-sandbox-tests');
  await mkdir(scratch, { recursive: true });
  const root = await mkdtemp(join(scratch, 'boundary-test-'));
  t.after(() => rm(root, { recursive: true, force: true }));
@@ -119,7 +121,7 @@ test('live Pi Analysis and executor keep filesystem boundaries and can use the n
  const savedCwd = process.cwd();
  process.chdir(project.root);
  t.after(() => process.chdir(savedCwd));
- const helperRoot = fileURLToPath(new URL('../node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp', import.meta.url));
+ const helperRoot = await realpath(fileURLToPath(new URL('../node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp', import.meta.url)));
  const server = createServer((_request, response) => response.end('network-boundary=ok\n'));
  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
  t.after(() => new Promise(resolve => server.close(resolve)));

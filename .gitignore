@@ -32,9 +32,7 @@ node_modules
 
 # Local validation code and fixtures
 /tests/*
-!/tests/subagent-schema.test.mjs
-!/tests/research-compaction.test.mjs
-!/tests/project-boundary.test.mjs
+!/tests/*.test.mjs
 /scripts/web-demo.mjs
 /scripts/native-runtime-demo.mjs
 /scripts/native-runtime-review.mjs
