@@ -21,6 +21,27 @@ pi config show
 
 API keys, passwords, private keys and other credentials do not belong in `config.json`; credential-like field names are rejected. Safety boundaries and recovery invariants are code policy rather than convenience toggles.
 
+## Launch permissions
+
+`pi` and `pi restart` enable full access by default for the Leader and newly started execution subagents. Analysis and advisors retain their read-only role. This launch policy is separate from `config.json`.
+
+To use the project sandbox for a launch:
+
+```sh
+pi --no-full-access
+pi restart --no-full-access
+```
+
+The shell environment variable `RESEARCH_PI_FULL_ACCESS=0` also selects the sandbox; `--full-access` overrides it. When both access flags occur, the last one wins. Flags are consumed by the launcher and are not forwarded to Pi Core.
+
+Reattaching to an existing resident Host retains that Host's launch permissions. Run `pi restart` after updating or changing access policy; use `/boundary` in the Session to verify effective access (`🔓 full access` in the TUI for a full-access Leader). Existing running subagents retain their own launch permissions.
+
+## Optional remote-workspace skill
+
+The default skill paths include `~/.codex/skills/remote-workspace`. It provides optional source synchronization and remote workspace mapping; direct SSH, SCP, rsync and existing project scripts remain valid ways to work remotely. A remote task alone does not require bootstrapping its runtime or moving an existing project into a mapped workspace. Each method uses the current task authorization and execution permissions.
+
+Reload the skill list with `/reload` or start a new Host after installing or editing a skill. Use `pi restart` when applying launcher permission changes at the same time.
+
 ## API keys: one file for all three providers
 
 For DeepSeek, OpenCode Go, and Z.AI, use the same sequence:
@@ -117,7 +138,7 @@ Research Pi bundles and explicitly loads `pi-token-speed` 0.11.0 by default. The
 
 In the terminal UI, TPS and TTFT occupy a separate performance row below the editor. Narrow terminals wrap the measurements instead of clipping TTFT. This row does not share the native extension-status line with task descriptions. Runtime status omits the project ID, and worker status shows counts, waiting/cancelling state, heartbeat and the latest failure or incomplete outcome. Job IDs, task names, models and activity details remain in the Runtime Dock and `/watch`. Local tool status keeps the tool name, count, duration and failure state; the tool card retains its arguments and result.
 
-Research Pi explicitly loads `builtin:codemode` and `builtin:tool-search` because Pi 1.0's `--no-extensions` disables built-ins too. Codemode is enabled by default; the `on` mode retains direct tool calls as well. MCP and llama.cpp remain opt-in (`-e builtin:mcp` or `-e builtin:llama.cpp`). Analysis Sessions keep their read-only tool allowlist and do not expose codemode's model operations.
+Research Pi explicitly loads `builtin:codemode` and `builtin:tool-search`. The Leader and Pi child runners keep installed extensions enabled, including provider packages such as `pi-antigravity-acp-provider`; neither adds `--no-extensions` by default. Codemode is enabled by default; the `on` mode retains direct tool calls as well. MCP and llama.cpp remain opt-in (`-e builtin:mcp` or `-e builtin:llama.cpp`). Analysis Sessions keep their read-only tool allowlist and do not expose codemode's model operations.
 
 ## Subagent runners
 
@@ -144,7 +165,7 @@ The defaults deliberately make Codex advisor/executor the main design, implement
 
 `systems-optimizer` (Systems Optimizer) is a peer role for experiment performance, with independent backend/model/thinking/speed settings. It uses executor permissions, write ownership, external-run tools and the same Codex executor concurrency pool; it does not gain new host or resource authority. Existing v3 configs acquire its bundled defaults on load without changing executor settings. Its packaged optimization skill is included in the role prompt for Codex (including resume), Pi and Antigravity, so a bounded worker need not read the harness installation. The skill starts with available resources and whole-system analysis and encourages searching primary sources; Codex native Web Search remains enabled. Other backends use their available search capabilities.
 
-The Pi runner launches Pi Core in a separate RPC Session. It reuses the same Pi provider catalog and authentication directory as the Leader, while retaining an independent model, thinking level, conversation, and Runtime Actor. It loads the project boundary; any approval dialog that cannot be represented in the isolated RPC channel is declined and reported rather than hanging or silently widening authority. The Antigravity runner uses its documented [bidirectional streaming JSON protocol](https://antigravity.google/docs/cli/headless/) and keeps the same process for follow-up messages; launch `agy` interactively once for [first-time authentication](https://antigravity.google/docs/cli/install/). Because headless mode cannot display permission prompts, non-advisor Antigravity Actions auto-approve tools inside the CLI's explicit `--sandbox`; advisor remains plan mode without that override. Neither runner creates a handoff file; task context and later steering travel through their live message stream and the Runtime mailbox.
+The Pi runner launches Pi Core in a separate RPC Session. It reuses the same Pi provider catalog and authentication directory as the Leader, while retaining an independent model, thinking level, conversation, and Runtime Actor. Installed provider extensions remain enabled, and the runner explicitly loads the project boundary and research identity. Startup failures include the redacted stderr cause rather than only an exit code. Any approval dialog that cannot be represented in the isolated RPC channel is declined and reported rather than hanging or silently widening authority. The Antigravity runner uses its documented [bidirectional streaming JSON protocol](https://antigravity.google/docs/cli/headless/) and keeps the same process for follow-up messages; launch `agy` interactively once for [first-time authentication](https://antigravity.google/docs/cli/install/). Because headless mode cannot display permission prompts, non-advisor Antigravity Actions auto-approve tools inside the CLI's explicit `--sandbox`; advisor remains plan mode without that override. Neither runner creates a handoff file; task context and later steering travel through their live message stream and the Runtime mailbox.
 
 ### Unified model settings
 
@@ -233,7 +254,7 @@ Ordinary questions, fixes, probes, and successful commands need no permanent mem
 
 ## Research compact and ProjectView
 
-GPT-6 Sol, GPT-5.6 Sol, GPT-6.1 Sol and GPT-6 Astra on Pi's OpenAI providers use soft/hard thresholds of **480k/512k** (491,520/524,288 tokens, following the existing 1024-token unit). These are `research.compaction.modelOverrides` entries keyed by model ID; other models retain the global defaults below. A smaller model window still caps both thresholds before the window is exhausted. `/reload` loads edited threshold settings for an idle Leader. This Research Pi scheduling policy does not change the independently managed Codex CLI compaction policy or Pi RPC runners that load only the boundary extension.
+Gemini model IDs beginning with `gemini-` use soft/hard thresholds of **480k/540k** (491,520/552,960 tokens, using 1k = 1,024). GPT-6 Sol, GPT-5.6 Sol, GPT-6.1 Sol and GPT-6 Astra use **480k/512k** (491,520/524,288 tokens). These are `research.compaction.modelOverrides` entries. An exact model ID takes precedence over a family prefix ending in `*`; otherwise the longest matching prefix wins. Other models retain the global defaults below. A smaller model window still caps both thresholds before the window is exhausted. Runtime health and automatic scheduling use the same resolved thresholds. `/reload` loads edited threshold settings for an idle Leader. This scheduling policy does not change the independently managed Codex CLI policy or Pi RPC runners that do not load the research compaction extension.
 
 ```json
 {
@@ -242,7 +263,10 @@ GPT-6 Sol, GPT-5.6 Sol, GPT-6.1 Sol and GPT-6 Astra on Pi's OpenAI providers use
       "softTokens": 368640,
       "hardTokens": 393216,
       "summaryTargetTokens": 8192,
-      "summaryMaxTokens": 16384
+      "summaryMaxTokens": 16384,
+      "modelOverrides": {
+        "gemini-*": { "softTokens": 491520, "hardTokens": 552960 }
+      }
     }
   }
 }
@@ -284,7 +308,9 @@ Research Pi does not use a generic post-processing truncator for these channels.
 
 There is deliberately no global ProjectView-clear command. `/runtime new clean` creates a clean Session without deleting Project data; `/runtime context off` pauses injection for an Analysis Session. Removing `RESEARCH.md` removes only the Anchor. Canonical Project State changes remain explicit amendments, transitions, or compaction rather than hidden context deletion.
 
-Defaults are 360k soft / 384k hard (368,640 / 393,216 tokens, using 1k = 1,024). Automatic research compaction runs when the current agent run settles, without interrupting tool calls; crossing the hard threshold upgrades a pending soft request. For a short-context Leader, both thresholds scale down with the same configured ratio to stay within its window. `pi.settings.compaction` remains the Pi Core fallback policy; it is not the structured research-state schema or ProjectView policy.
+Global defaults are 360k soft / 384k hard (368,640 / 393,216 tokens, using 1k = 1,024); model overrides above take precedence. Automatic research compaction runs when the current agent run settles, without interrupting tool calls. It rechecks current usage and model settings at that boundary, discarding a pending request if context pressure has fallen. For a short-context Leader, both thresholds scale down with the same configured ratio to stay within its window. `pi.settings.compaction` remains the Pi Core fallback policy; it is not the structured research-state schema or ProjectView policy.
+
+ACP reports current context separately from cumulative input/output/cache usage across internal inferences. Research Pi retains those process statistics. For pinned Pi AI 1.4.0, `scripts/prepare-pi.mjs` corrects the native silent-overflow and zero-output length-overflow checks to bound cumulative input by a positive, finite `totalTokens`, matching Core's context accounting. Explicit overflow errors retain native recovery. Installation and `npm run check` apply this idempotent correction and reject unexpected dependency versions or source changes. Restart Research Pi after installing it; `/reload` alone cannot replace Core modules already loaded in a running Host.
 
 On Pi 1.0, Core also owns the retained history boundary through `pi.settings.compaction.keepRecentTokens`. Research Pi uses the native preparation so context edits and nested tool operations survive correctly. The unused v2 `research.compaction.recentTailTokens` schedule is removed from resolved and persisted configuration during migration. Historical compaction records remain readable; no raw history is re-sliced.
 

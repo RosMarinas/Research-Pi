@@ -36,6 +36,7 @@ import {
 	RESEARCH_LEADER_ACTOR_ID,
 	RUNTIME_MESSAGE_KIND,
 	assertRuntimeActorAttachment,
+	acknowledgeDirectSubagentTerminalResult,
 	codexActorId,
 	consumeRuntimeMessagesForAttachment,
 	readRuntimeSnapshot,
@@ -219,9 +220,11 @@ const ParamsSchema = Type.Object({
 		Type.String({ description: "Concise plain-text answer for action=respond. State the decision and necessary reason. Never put credentials or secrets here.", minLength: 1, maxLength: 2_000 }),
 	),
 	answers: Type.Optional(
-		Type.Record(Type.String(), Type.Array(Type.String({ maxLength: 1_000 }), { maxItems: 8 }), {
+		// ACP's MCP bridge rejects patternProperties and otherwise omits this entire tool.
+		Type.Unsafe<Record<string, string[]>>(Type.Object({}, {
+			additionalProperties: Type.Array(Type.String({ maxLength: 1_000 }), { maxItems: 8 }),
 			description: "Optional request_user_input answers keyed by question id",
-		}),
+		})),
 	),
 	message: Type.Optional(
 		Type.String({ description: "One concise participant instruction for action=steer. State the changed fact or required action; do not copy context already owned by the job.", minLength: 1, maxLength: 2_000 }),
@@ -599,14 +602,7 @@ export async function acknowledgeDirectCodexTerminalResult({
 	sessionId: string;
 	attachmentEpoch: string;
 }) {
-	if (!TERMINAL_JOB_STATUSES.has(job.status)) return null;
-	const message = await recordCodexRuntimeEvent(runtime, job);
-	if (!message) return null;
-	return (await consumeRuntimeMessagesForAttachment(runtime, [message.id], {
-		sessionId,
-		actorId: RESEARCH_LEADER_ACTOR_ID,
-		attachmentEpoch,
-	}))[0];
+	return await acknowledgeDirectSubagentTerminalResult({ runtime, job: { ...job, backend: "codex" }, sessionId, attachmentEpoch });
 }
 
 export default function codexDelegateExtension(pi: ExtensionAPI) {
@@ -1371,6 +1367,10 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						commandReceipt = receipt.detail;
 					} else {
 						throw new Error(`${params.action} is specific to the Codex backend; ${backend} supports start, status, result, resume, steer, and cancel`);
+					}
+					if (owner.attachmentEpoch) {
+						await acknowledgeDirectSubagentTerminalResult({ runtime: owner.runtime, job,
+							sessionId: owner.leaderSessionId, attachmentEpoch: owner.attachmentEpoch });
 					}
 					return {
 						content: [{

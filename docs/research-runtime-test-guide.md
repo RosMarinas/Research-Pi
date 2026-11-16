@@ -100,6 +100,12 @@ queued -> delivered -> consumed
 
 投递采用 at-least-once 的恢复思路：如果进程在模型看到消息后、`agent_settled` 前崩溃，消息可能在恢复时再出现一次；不会为了追求 exactly-once 而增加高频事务写入。
 
+普通 participant `ask` 不等于 backend 的结构化 approval request。只有同时带真实 `jobId` 和 `requestId` 的旧请求才进入兼容查询路径，正文始终保留；缺少这些 ID 时，直接按发送者消息展示，不能生成 `jobId=unknown` 的工具指令。
+
+子代理 `message_leader` 默认使用 `notify`，进度不会单独唤醒 Leader；只有阻塞问题或需要决策时才显式 `type=ask`。最终结果自动回传一次，不再通过进度工具重复发送。Leader 无需逐条确认结果或通知；只有必要的答复、纠正或后续工作才发送消息。已完成 Actor 收到 `reply`/`notify` 后的完成状态只更新历史，不再生成一轮回传确认；活动任务收到普通通知仍保留原任务的最终回报责任，`steer`/`resume` 继续要求结果。
+
+Leader 通过同步工具结果、`status` 或 `result` 已读到某个 Pi／Antigravity／Codex 终态时，将该精确 turn 的 Runtime 结果记为 consumed，避免再投递。结构化阻塞请求不会因只读查询而被消费；接管后的旧 Leader 也无权消费新 attachment 的消息。已进入 Session 的模型历史保持稳定，旧错误工具调用不会被后台删除。
+
 状态折叠是单调的：`consumed`/`superseded` 不会被迟到的 `delivered` 回退；Action 的 `completed`/`failed`/`cancelled` 也不会重新变成 running。`outcome_unknown` 只能通过显式 reconcile 进入一个终态。
 
 ### 3.4 副作用恢复边界
@@ -180,6 +186,8 @@ Host capability 不走上述自由文本咨询路径。Codex 调用 `research_pi
 用户仍可使用原生 `/new`。它同样会生成 ProjectView，但绕过 readiness 与 rotation request/completion 审计，因此不用于验证“Project 是否足以接管 Session”这一 Runtime 性质。Research Pi 永远不会自动执行轮换。
 
 普通第二个 TUI 启动时不会静默抢走仍 attached 的 Leader。`/runtime`、`/runtime health|recommend|view`、`/actors` 和 `/inbox` 都是只读观察；一条真正的研究输入会在旧 Leader 没有 active agent run 时转移 attachment。若旧 Session 正在生成，输入会保留在编辑器并提示等待；只有 `/runtime takeover <reason>` 会显式越过该保护。claim 与 activation start 在同一个 ledger lock 中竞争，因此不会同时产生两个合法 owner。attachment epoch 变化后，旧 Session 在下一模型边界 abort；旧 shutdown 不能 detach 新 epoch，旧 settled run 不能消费消息，改变 Codex 状态的操作也必须持有当前 attachment lease。open message 会重投给新 owner。
+
+Session 的角色与 Project Leader attachment 是两层状态：已有 Leader／clean Session 可能未持有当前项目的 attachment，此时使用 `/runtime takeover <reason>`，而不是 `/runtime promote`。Dock 的 `Leader elsewhere` 表示另一个 Session 持有归属，`Leader detached` 表示无人绑定。Project ID 优先取 Git common directory 的身份；Git 不可用时回退到 workspace 路径。因此，修复从别的机器复制来的 worktree `.git` 指针后，Project ID 可能从独立目录的身份变成共享主仓库的身份。Session 角色不会自动变成 Analysis，但后续工具可能读取另一份项目账本。诊断时核对报错中的 Project ID；接管不会自动合并旧账本中的历史、Actors 或实验记录。
 
 这里没有把 A 的完整 transcript 注入 B。最近一次结构化 research compact 会提交带 Project revision 的 state；B 在模型调用前得到确定性的限长 ProjectView，优先合并 active transition、freshness、state provenance、project evidence 索引、Git 摘要、未结 Action 和 mailbox ID。它不包含完整旧 transcript，重要证据仍须通过引用或 memory read 精确读取。
 

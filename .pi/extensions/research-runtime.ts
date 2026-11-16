@@ -23,7 +23,7 @@ import {
 	readRecentExperiments,
 	renderProjectView,
 } from "../lib/project-view.mjs";
-import { RESEARCH_HARD_COMPACT_TOKENS, RESEARCH_SOFT_COMPACT_TOKENS } from "../lib/research-compact.mjs";
+import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 import {
 	registerRuntimeUiAdapter,
 } from "../lib/research-runtime-adapters.mjs";
@@ -333,7 +333,10 @@ export function runtimeHealth(
 	usage: ReturnType<ExtensionContext["getContextUsage"]>,
 	branchEntries: any[],
 	inheritancePolicy: SessionInheritancePolicy = "project",
+	model?: { id?: string; provider?: string; contextWindow?: number },
+	compactConfig = readResearchCompactionConfig(),
 ) {
+	const thresholds = researchCompactionThresholds(model, compactConfig);
 	const actionSummary = runtimeActorSummary(snapshot);
 	const unknown = snapshot.actions.filter((action) => action.status === "outcome_unknown").length;
 	const compactions = branchEntries.filter((entry) => entry.type === "compaction").length;
@@ -353,10 +356,10 @@ export function runtimeHealth(
 	} else if (memoryLag > 0) {
 		recommendation = actionSummary.active || actionSummary.waiting ? "continue-then-compact" : "compact";
 		reason = `${memoryLag} Project transition/evidence revision(s) are newer than structured state${actionSummary.active || actionSummary.waiting ? "; let active work settle, then refresh state" : "; compact can refresh state now"}.`;
-	} else if (tokens !== null && tokens >= RESEARCH_HARD_COMPACT_TOKENS) {
+	} else if (tokens !== null && tokens >= thresholds.hardTokens) {
 		recommendation = "compact";
-		reason = `Context is at or above the ${RESEARCH_HARD_COMPACT_TOKENS.toLocaleString()} hard research threshold.`;
-	} else if (tokens !== null && tokens >= RESEARCH_SOFT_COMPACT_TOKENS) {
+		reason = `Context is at or above the ${thresholds.hardTokens.toLocaleString()} hard research threshold.`;
+	} else if (tokens !== null && tokens >= thresholds.softTokens) {
 		recommendation = rotation.ready && compactions >= 2 && !actionSummary.active && !actionSummary.waiting ? "consider-rotation" : "compact";
 		reason = recommendation === "consider-rotation"
 			? "A structured project state exists, actions are settled, and context pressure is high; a fresh Session may now be cheaper than another long continuation."
@@ -468,6 +471,7 @@ function projectViewReceipt(view: Awaited<ReturnType<typeof buildProjectView>>, 
 }
 
 export default function researchRuntimeExtension(pi: ExtensionAPI) {
+	const compactConfig = readResearchCompactionConfig();
 	let runtime: RuntimeContext | undefined;
 	let runtimeInputCwd: string | undefined;
 	let localSessionId: string | undefined;
@@ -626,7 +630,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	const runtimeModelFromSnapshot = async (ctx: ExtensionContext, activeRuntime: RuntimeContext, snapshot: RuntimeSnapshot) => {
 		let view = latestProjectView;
 		if (!view) view = (await refreshProjectView(ctx, snapshot)).view;
-		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy);
+		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model, compactConfig);
 		return buildRuntimeBoardModel({
 			runtime: activeRuntime,
 			snapshot,
@@ -640,7 +644,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	const runtimeBoardModel = async (ctx: ExtensionContext) => {
 		const activeRuntime = await getRuntime(ctx);
 		const { snapshot, view } = await refreshProjectView(ctx);
-		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy);
+		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model, compactConfig);
 		return buildRuntimeBoardModel({
 			runtime: activeRuntime,
 			snapshot,
@@ -1595,7 +1599,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					return;
 				}
 				if (mode === "promote") {
-					if (!isAnalysisSession()) throw new Error("Only an Analysis Session needs promotion; this Session is already a Leader or clean Session.");
+					if (!isAnalysisSession()) throw new Error("This is already a Leader or clean Session. To reclaim the Project Leader attachment, use /runtime takeover <reason>; /runtime promote is only for Analysis Sessions.");
 					const reason = rest.join(" ").trim();
 					if (!reason) throw new Error("Usage: /runtime promote <reason>");
 					const activeRuntime = await getRuntime(ctx, { claim: true, force: true, reason });
@@ -1715,7 +1719,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				}
 				if (mode === "view") ctx.ui.notify(renderProjectView(view, { includeDirectedMessages: !isAnalysisSession() }), "info");
 				else {
-					const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy);
+					const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model, compactConfig);
 					ctx.ui.notify(mode === "recommend" ? `${health.recommendation}: ${health.reason}\nNo lifecycle action was taken.` : formatRuntimeHealth(health), health.unknown ? "warning" : "info");
 				}
 				await refreshStatus(ctx);

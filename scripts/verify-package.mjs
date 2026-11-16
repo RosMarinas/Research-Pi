@@ -39,6 +39,8 @@ for (const required of [
 	".pi/lib/web-dialogs.mjs",
 	".pi/lib/web-tailscale.mjs",
 	"scripts/prepare-web.mjs",
+	"scripts/prepare-pi.mjs",
+	".pi/lib/research-compaction-policy.mjs",
 	"README_en.md",
 	".pi/extensions/cache-audit.ts",
 	".pi/lib/cache-audit.mjs",

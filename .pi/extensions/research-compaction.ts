@@ -12,23 +12,18 @@ import {
 	mergeProjectRuntimeEvidence,
 	normalizeResearchState,
 	parseResearchCompactionResponse,
-	RESEARCH_HARD_COMPACT_TOKENS,
 	RESEARCH_COMPACTION_SYSTEM_PROMPT,
 	RESEARCH_SUMMARY_MAX_TOKENS,
 	renderResearchSummary,
 	RESEARCH_COMPACTION_KIND,
 	RESEARCH_COMPACTION_VERSION,
-	RESEARCH_SOFT_COMPACT_TOKENS,
 	RESEARCH_STATE_TOOL,
 	selectResearchCompactionPolicy,
 } from "../lib/research-compact.mjs";
 import { readRuntimeSnapshot, resolveResearchRuntime, runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
-import { defaultResearchPiConfig, readResearchPiConfig } from "../lib/research-config.mjs";
-import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
+import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 
 import { reserveRuntimeCompaction } from "../lib/runtime-compaction-gate.mjs";
-
-const defaultCompaction = { ...defaultResearchPiConfig().research.compaction, softTokens: RESEARCH_SOFT_COMPACT_TOKENS, hardTokens: RESEARCH_HARD_COMPACT_TOKENS };
 
 function fileLists(fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> }) {
 	const modified = new Set([...fileOps.written, ...fileOps.edited]);
@@ -38,32 +33,14 @@ function fileLists(fileOps: { read: Set<string>; written: Set<string>; edited: S
 	};
 }
 
-
-export function researchCompactionThresholds(model?: { contextWindow?: number; id?: string; provider?: string } | null, config = defaultCompaction) {
-	const override = ["openai", "openai-codex"].includes(model?.provider ?? "") && config.modelOverrides?.[model?.id ?? ""];
-	const soft = override?.softTokens ?? config.softTokens;
-	const hard = override?.hardTokens ?? config.hardTokens;
-	const contextWindow = Number(model?.contextWindow);
-	if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
-		return { softTokens: soft, hardTokens: hard };
-	}
-	const reserved = Math.max(32 * 1024, Math.floor(contextWindow * 0.1));
-	const modelSafeHard = Math.max(64 * 1024, contextWindow - reserved);
-	const hardTokens = Math.min(hard, modelSafeHard);
-	// Scale the configured ratio only for smaller models. A fixed 75% cap would
-	// silently turn the requested 360k/384k thresholds into 288k/384k.
-	const softTokens = Math.min(soft, Math.floor(hardTokens * soft / hard));
-	return { softTokens, hardTokens };
-}
+export { researchCompactionThresholds };
 
 export default function (pi: ExtensionAPI) {
-	const compactConfig = process.env.RESEARCH_PI_HARNESS_ROOT
-		? readResearchPiConfig(resolveResearchPiPaths({ harnessRoot: process.env.RESEARCH_PI_HARNESS_ROOT }).configPath).research.compaction
-		: defaultCompaction;
+	const compactConfig = readResearchCompactionConfig();
 	let compactionRunning = false;
 	let releaseCompaction: (() => void) | undefined;
 	let compactTimer: ReturnType<typeof setTimeout> | undefined;
-	let scheduledCompaction: { trigger: "soft" | "hard"; tokens: number } | undefined;
+	let scheduledCompaction: "soft" | "hard" | undefined;
 
 	pi.on("session_start", () => {
 		if (compactTimer) clearTimeout(compactTimer);
@@ -92,11 +69,15 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", (_event, ctx) => {
 		const usage = ctx.getContextUsage();
 		const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
-		if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens || compactionRunning) return;
+		if (compactionRunning) return;
+		if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
+			scheduledCompaction = undefined;
+			return;
+		}
 
 		const trigger = usage.tokens >= thresholds.hardTokens ? "hard" : "soft";
-		if (scheduledCompaction && (scheduledCompaction.trigger === "hard" || trigger === "soft")) return;
-		scheduledCompaction = { trigger, tokens: usage.tokens };
+		if (scheduledCompaction && (scheduledCompaction === "hard" || trigger === "soft")) return;
+		scheduledCompaction = trigger;
 		if (ctx.hasUI) {
 			ctx.ui.notify(
 				`Research ${trigger} compaction scheduled after the current run settles: ${usage.tokens.toLocaleString()} context tokens.`,
@@ -106,8 +87,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
-		const scheduled = scheduledCompaction;
-		if (!scheduled || compactionRunning) return;
+		if (!scheduledCompaction || compactionRunning) return;
 		compactionRunning = true;
 		releaseCompaction = reserveRuntimeCompaction(ctx);
 		// Leave agent_settled before invoking the native manual interface. Other
@@ -128,8 +108,17 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			scheduledCompaction = undefined;
+			// A native ACP compaction or model switch can lower context pressure
+			// after a tool turn scheduled this request. Use the settled context.
+			const usage = ctx.getContextUsage();
+			const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
+			if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
+				finish();
+				return;
+			}
+			const trigger = usage.tokens >= thresholds.hardTokens ? "hard" : "soft";
 			ctx.compact({
-				customInstructions: `Automatic research ${scheduled.trigger} compaction at ${scheduled.tokens} context tokens.`,
+				customInstructions: `Automatic research ${trigger} compaction at ${usage.tokens} context tokens.`,
 				onComplete: finish,
 				onError: (error) => {
 					finish();
