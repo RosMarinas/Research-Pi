@@ -109,6 +109,12 @@ const MESSAGE_TYPES = new Set(["ask", "reply", "notify", "result"]);
 const ACTIVE_ACTION_STATUSES = new Set(["starting", "running", "cancelling"]);
 const RECOVERABLE_ACTION_STATUSES = new Set([...ACTIVE_ACTION_STATUSES, "input_required"]);
 const CODEX_TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
+const ACP_GEMINI_LEADER_DELEGATION = [
+	"## Delegation for the Gemini ACP Leader",
+	"Keep task scoping, quick read-only navigation, review, and synthesis in the Leader. Once you can scope an authorized implementation, multi-file change, long test run, or experiment, delegate the execution before starting it yourself. Also delegate substantial independent investigations when the results can inform a decision.",
+	"Call the Research Pi subagent tool (pi_subagent on the pi-bridge MCP server) with action=start and backend=codex. Use role=executor for implementation and verification or role=advisor for independent read-only analysis. Follow any explicit user choice of runner. Give the worker a clear objective and success criteria, and use a stable mission and a narrow writeScope for edits. Give independent workers disjoint write scopes.",
+	"Use the Runtime job receipt and mailbox to track delegated work. Do not duplicate an active job, launch Codex from an Antigravity shell, or substitute an Antigravity-native worker. If dispatch fails, surface the blocker before taking on the delegated execution yourself. Review the worker's evidence and integrate the result.",
+].join("\n\n");
 const RUNTIME_DOCK_KEY = "research_runtime_dock";
 const RUNTIME_MAILBOX_WATCH_INTERVAL_MS = 250;
 const UI_DENSITY = process.env.RESEARCH_PI_UI_DENSITY === "compact" ? "compact" : "balanced";
@@ -516,6 +522,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	const isAnalysisSession = () => sessionInheritancePolicy === "analysis";
 	const isProjectAwareSession = () => projectContextMode === "project";
+	const usesAcpGeminiDelegation = (ctx: ExtensionContext) =>
+		!isAnalysisSession()
+		&& ctx.model?.provider === "antigravity-acp"
+		&& ctx.model.id.startsWith("gemini-")
+		&& pi.getActiveTools().includes("subagent");
 
 	const ensureAnalysisSessionActor = async (activeRuntime: RuntimeContext, ctx: ExtensionContext) => {
 		const sessionId = ctx.sessionManager.getSessionId();
@@ -1206,7 +1217,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		persistedProjectView = isProjectAwareSession() ? latestProjectViewReceipt(ctx.sessionManager.getBranch()) : undefined;
 	});
 
-	pi.on("before_agent_start", async (_event, ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		// Pi projects forced prompts after context_with_system. Keep delegation
+		// guidance when the project boundary supplies one for full access.
+		const forced = event.systemPromptOptions.forceSystemPrompt;
+		if (typeof forced === "string" && usesAcpGeminiDelegation(ctx)) {
+			event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${ACP_GEMINI_LEADER_DELEGATION}`;
+		}
 		if (!isProjectAwareSession()) return;
 		const activeRuntime = await getRuntime(ctx);
 		const snapshot = await readRuntimeSnapshot(activeRuntime);
@@ -1364,6 +1381,19 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				projectResearchContextMessages(messages),
 				(await ensureProjectSnapshot(ctx)).content,
 			),
+		};
+	});
+
+	pi.on("context_with_system", (event, ctx) => {
+		if (!usesAcpGeminiDelegation(ctx)) return;
+		const index = event.messages.findLastIndex((message) => message.role === "system");
+		const message = event.messages[index];
+		if (message?.role !== "system") return;
+		return {
+			messages: event.messages.with(index, {
+				...message,
+				sections: { ...message.sections, researchPiAcpDelegation: ACP_GEMINI_LEADER_DELEGATION },
+			}),
 		};
 	});
 

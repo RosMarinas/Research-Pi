@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
+import { AssistantMessageEventStream, Type, getCurrentSystemPrompt } from '@earendil-works/pi-ai';
 import { RESEARCH_PRINCIPLES, researchRolePrompt } from '../.pi/lib/research-prompts.mjs';
 import { buildDelegationPrompt } from '../.pi/lib/codex-jobs.mjs';
 import { buildPiRunnerArgs, createSubagentSessionManager } from '../.pi/lib/subagent-sessions.mjs';
@@ -13,6 +14,7 @@ import { RESEARCH_COMPACTION_SYSTEM_PROMPT, RESEARCH_STATE_TOOL, buildResearchCo
 import { buildPromotedHarnessContext } from '../.pi/extensions/deepseek-v4-pro-anchor.ts';
 import { buildSystemPrompt } from '../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js';
 import { applyResearchIdentity } from '../.pi/extensions/research-mode.ts';
+import researchRuntimeExtension from '../.pi/extensions/research-runtime.ts';
 import { createResearchSessionRuntime } from '../.pi/lib/native-runtime-factory.mjs';
 
 const once = text => assert.equal(text.split(RESEARCH_PRINCIPLES).length - 1, 1, 'one shared contract per payload');
@@ -25,6 +27,66 @@ test('Leader native system and DeepSeek research adapter preserve the same contr
  once(native); assert.match(native, /computational research agent/); assert.match(native, /current single-seed/);
  const promoted = buildPromotedHarnessContext(options, 'research');
  once(promoted); assert.match(promoted, /current single-seed/);
+});
+
+test('Gemini ACP delegation reaches the provider through both ordinary and forced Leader prompts', async () => {
+ const root = mkdtempSync(join(tmpdir(), 'pi-acp-delegation-'));
+ const agentDir = join(root, 'agent');
+ const priorRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+ const priorSessionMode = process.env.RESEARCH_PI_INITIAL_SESSION_MODE;
+ process.env.RESEARCH_PI_RUNTIME_DIR = join(root, 'runtime');
+ mkdirSync(agentDir);
+ const heading = '## Delegation for the Gemini ACP Leader';
+ try {
+  for (const [name, provider, analysis, forced, expected] of [
+   ['leader', 'antigravity-acp', false, false, true],
+   ['full-access', 'antigravity-acp', false, true, true],
+   ['analysis', 'antigravity-acp', true, false, false],
+   ['no-subagent-tool', 'antigravity-acp', false, false, false],
+   ['other-provider', 'fixture', false, false, false],
+  ]) {
+   const cwd = join(root, name);
+   mkdirSync(cwd);
+   if (analysis) process.env.RESEARCH_PI_INITIAL_SESSION_MODE = 'analysis';
+   else delete process.env.RESEARCH_PI_INITIAL_SESSION_MODE;
+   let systemPrompt;
+   const fixture = pi => {
+    if (forced) pi.on('before_agent_start', () => ({ systemPrompt: 'Forced boundary instructions' }));
+    if (name !== 'no-subagent-tool') pi.registerTool({ name: 'subagent', label: 'Subagent', description: 'Fixture tool', parameters: Type.Object({}),
+     async execute() { return { content: [] }; } });
+    const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    pi.registerProvider(provider, {
+     baseUrl: 'https://fixture.invalid', apiKey: 'fixture', api: 'fixture',
+     models: [{ id: 'gemini-4-neon', name: 'Fixture', reasoning: false, input: ['text'], cost, contextWindow: 16384, maxTokens: 1024 }],
+     streamSimple(model, context) {
+      systemPrompt = getCurrentSystemPrompt(context.messages);
+      const stream = new AssistantMessageEventStream();
+      const message = { role: 'assistant', api: model.api, provider, model: model.id, content: [{ type: 'text', text: 'OK' }],
+       usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost }, stopReason: 'stop', timestamp: Date.now() };
+      queueMicrotask(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: 'stop', message }); });
+      return stream;
+     },
+    });
+   };
+   const runtime = await createResearchSessionRuntime({ args: ['--no-session', '--model', `${provider}/gemini-4-neon`], cwd, agentDir,
+    extensionFactories: [fixture, researchRuntimeExtension] });
+   try {
+    await runtime.session.bindExtensions({});
+    await runtime.session.prompt('Implement a change to two files and run the tests.');
+    assert.equal(typeof systemPrompt, 'string', name);
+    assert.equal(systemPrompt.split(heading).length - 1, Number(expected), name);
+    if (expected) assert.match(systemPrompt, /action=start and backend=codex/);
+    if (forced) assert.match(systemPrompt, /Forced boundary instructions/);
+    assert.ok(runtime.session.sessionManager.getBranch().every(entry => !JSON.stringify(entry).includes(heading)));
+   } finally { await runtime.dispose(); }
+  }
+ } finally {
+  if (priorRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+  else process.env.RESEARCH_PI_RUNTIME_DIR = priorRuntimeDir;
+  if (priorSessionMode === undefined) delete process.env.RESEARCH_PI_INITIAL_SESSION_MODE;
+  else process.env.RESEARCH_PI_INITIAL_SESSION_MODE = priorSessionMode;
+  rmSync(root, { recursive: true, force: true });
+ }
 });
 
 for (const mode of ['advisor', 'executor']) for (const continuation of [false, true]) {

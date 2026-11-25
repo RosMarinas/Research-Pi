@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatBoundaryDoctor, runBoundaryDoctorProcess } from "../.pi/lib/boundary-doctor.mjs";
+import { prepareAntigravityAcpCatalog } from "../.pi/lib/antigravity-acp-catalog.mjs";
 import {
 	ensureResearchPiConfig,
 	researchPiCredentialEnvironmentNames,
@@ -252,6 +253,7 @@ async function spawnCore(argv, { background = false } = {}) {
 	const deepSeekSearchEnabled = informational ? false : researchPiDeepSeekSearchEnabled(config, process.env);
 	const coreCli = join(packageRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 	if (!existsSync(coreCli)) throw new Error(`Pinned Pi core is missing: ${coreCli}`);
+	prepareAntigravityAcpCatalog(paths.agentDir);
 
 	process.env.PI_CODING_AGENT_DIR = paths.agentDir;
 	process.env.RESEARCH_PI_CONFIG_DIR = paths.configRoot;
