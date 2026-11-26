@@ -10,7 +10,7 @@ for (const metadata of [{}, { kind: "research_discussion", jobId: "pi-job" }]) {
  });
 }
 test("legacy job requests retain the question alongside the retrieval instruction", () => {
- const text = runtimeMessageContextText({id: "msg-old", type: "ask", body: "Need an SSH identity", metadata: {jobId: "pi-old"}});
+ const text = runtimeMessageContextText({id: "msg-old", type: "ask", body: "Need an SSH identity", metadata: {jobId: "pi-old", requestId: "request-old"}});
  assert.match(text, /Need an SSH identity/);
  assert.match(text, /jobId=pi-old/);
 });

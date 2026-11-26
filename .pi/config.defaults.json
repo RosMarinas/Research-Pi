@@ -81,6 +81,10 @@
       "summaryTargetTokens": 8192,
       "summaryMaxTokens": 16384,
       "modelOverrides": {
+        "gemini-*": {
+          "softTokens": 491520,
+          "hardTokens": 552960
+        },
         "gpt-6-sol": {
           "softTokens": 491520,
           "hardTokens": 524288

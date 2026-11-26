@@ -46,7 +46,7 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 			const key = `${info?.size}:${info?.mtimeMs}`;
 			if (!jobs.has(jobId) || jobs.get(jobId).key !== key) {
 				const current = publicJobView(await readCodexJob(jobId, { jobRoot: join(stateRoot, "codex", "jobs"), expectedCwd: runtime.cwd,
-					expectedProjectKey: runtime.projectKey, allowLegacyLeaderJob: true, reconcile: false }));
+					expectedProjectKey: runtime.projectKey, expectedResearchBranchId: runtime.branchId, allowLegacyLeaderJob: true, reconcile: false }));
 				jobs.set(jobId, { key, job: current });
 			}
 			job = jobs.get(jobId).job;
@@ -118,7 +118,7 @@ export async function openSubagentTerminal(options, dependencies = {}) {
 	const launch = subagentWatchCommand(options);
 	const context = dependencies.context ?? captureTerminalContext(dependencies);
 	const exec = dependencies.exec ?? runFile;
-	return await launchTerminal({ executable: process.execPath, args: launch.args, cwd: options.cwd, title: "Pi subagent" }, {
+	return await launchTerminal({ executable: process.execPath, args: launch.args, cwd: options.cwd, title: "Pi subagent", watch: options, requestId: dependencies.requestId }, {
 		context, exec,
 		openIde: async () => await openVsCodeTerminal(options, {
 			environment: context.environment, platform: context.platform,

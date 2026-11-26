@@ -23,7 +23,7 @@ import {
 	readRecentExperiments,
 	renderProjectView,
 } from "../lib/project-view.mjs";
-import { RESEARCH_HARD_COMPACT_TOKENS, RESEARCH_SOFT_COMPACT_TOKENS } from "../lib/research-compact.mjs";
+import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 import {
 	registerRuntimeUiAdapter,
 } from "../lib/research-runtime-adapters.mjs";
@@ -58,6 +58,8 @@ import {
 	detachRuntimeActor,
 	ensureRuntimeActor,
 	initializeResearchRuntime,
+	listResearchBranches,
+	resolveResearchRuntime,
 	isRuntimeActorAttached,
 	pendingRuntimeMessages,
 	readRuntimeSnapshot,
@@ -95,9 +97,9 @@ type ProjectViewReceipt = {
 };
 
 class RuntimeLeaderBusyError extends Error {
-	readonly activation: RuntimeActivation;
-	constructor(activation: RuntimeActivation) {
-		super(`The Leader Session is active in Session ${String(activation.sessionId).slice(-8)}. Wait for it to settle or use /runtime takeover <reason>.`);
+	readonly activation: RuntimeActivation | null;
+	constructor(activation: RuntimeActivation | null, sessionId?: string) {
+		super(`This research branch is owned by Leader Session ${String(activation?.sessionId ?? sessionId).slice(-8)}. Use /runtime takeover <reason> explicitly to change its Leader.`);
 		this.name = "RuntimeLeaderBusyError";
 		this.activation = activation;
 	}
@@ -107,6 +109,12 @@ const MESSAGE_TYPES = new Set(["ask", "reply", "notify", "result"]);
 const ACTIVE_ACTION_STATUSES = new Set(["starting", "running", "cancelling"]);
 const RECOVERABLE_ACTION_STATUSES = new Set([...ACTIVE_ACTION_STATUSES, "input_required"]);
 const CODEX_TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
+const ACP_GEMINI_LEADER_DELEGATION = [
+	"## Delegation for the Gemini ACP Leader",
+	"Keep task scoping, quick read-only navigation, review, and synthesis in the Leader. Once you can scope an authorized implementation, multi-file change, long test run, or experiment, delegate the execution before starting it yourself. Also delegate substantial independent investigations when the results can inform a decision.",
+	"Call the Research Pi subagent tool (pi_subagent on the pi-bridge MCP server) with action=start and backend=codex. Use role=executor for implementation and verification or role=advisor for independent read-only analysis. Follow any explicit user choice of runner. Give the worker a clear objective and success criteria, and use a stable mission and a narrow writeScope for edits. Give independent workers disjoint write scopes.",
+	"Use the Runtime job receipt and mailbox to track delegated work. Do not duplicate an active job, launch Codex from an Antigravity shell, or substitute an Antigravity-native worker. If dispatch fails, surface the blocker before taking on the delegated execution yourself. Review the worker's evidence and integrate the result.",
+].join("\n\n");
 const RUNTIME_DOCK_KEY = "research_runtime_dock";
 const RUNTIME_MAILBOX_WATCH_INTERVAL_MS = 250;
 const UI_DENSITY = process.env.RESEARCH_PI_UI_DENSITY === "compact" ? "compact" : "balanced";
@@ -121,6 +129,7 @@ const ANALYSIS_SAFE_TOOLS = new Set([
 	"ls",
 	"research_memory_search",
 	"research_memory_read",
+	"research_branch_history",
 	"web_search",
 	"host_capability",
 	"analysis_send_to_leader",
@@ -134,6 +143,7 @@ const PROJECT_VIEW_MUTATING_TOOLS = new Set([
 	"record_research_transition",
 	"amend_project_state",
 	"research_checkpoint",
+	"import_research_evidence",
 ]);
 const PROJECT_VIEW_READ_ONLY_SUBAGENT_ACTIONS = new Set(["status", "result", "missions", "messages"]);
 
@@ -178,6 +188,7 @@ export async function reconcileStaleCodexMailbox(
 		try {
 			job = await readJob(jobId, {
 				expectedProjectKey: runtime.projectKey,
+				expectedResearchBranchId: runtime.branchId,
 				expectedLeaderActorId: RESEARCH_LEADER_ACTOR_ID,
 			});
 		} catch {
@@ -328,7 +339,10 @@ export function runtimeHealth(
 	usage: ReturnType<ExtensionContext["getContextUsage"]>,
 	branchEntries: any[],
 	inheritancePolicy: SessionInheritancePolicy = "project",
+	model?: { id?: string; provider?: string; contextWindow?: number },
+	compactConfig = readResearchCompactionConfig(),
 ) {
+	const thresholds = researchCompactionThresholds(model, compactConfig);
 	const actionSummary = runtimeActorSummary(snapshot);
 	const unknown = snapshot.actions.filter((action) => action.status === "outcome_unknown").length;
 	const compactions = branchEntries.filter((entry) => entry.type === "compaction").length;
@@ -348,10 +362,10 @@ export function runtimeHealth(
 	} else if (memoryLag > 0) {
 		recommendation = actionSummary.active || actionSummary.waiting ? "continue-then-compact" : "compact";
 		reason = `${memoryLag} Project transition/evidence revision(s) are newer than structured state${actionSummary.active || actionSummary.waiting ? "; let active work settle, then refresh state" : "; compact can refresh state now"}.`;
-	} else if (tokens !== null && tokens >= RESEARCH_HARD_COMPACT_TOKENS) {
+	} else if (tokens !== null && tokens >= thresholds.hardTokens) {
 		recommendation = "compact";
-		reason = `Context is at or above the ${RESEARCH_HARD_COMPACT_TOKENS.toLocaleString()} hard research threshold.`;
-	} else if (tokens !== null && tokens >= RESEARCH_SOFT_COMPACT_TOKENS) {
+		reason = `Context is at or above the ${thresholds.hardTokens.toLocaleString()} hard research threshold.`;
+	} else if (tokens !== null && tokens >= thresholds.softTokens) {
 		recommendation = rotation.ready && compactions >= 2 && !actionSummary.active && !actionSummary.waiting ? "consider-rotation" : "compact";
 		reason = recommendation === "consider-rotation"
 			? "A structured project state exists, actions are settled, and context pressure is high; a fresh Session may now be cheaper than another long continuation."
@@ -463,9 +477,11 @@ function projectViewReceipt(view: Awaited<ReturnType<typeof buildProjectView>>, 
 }
 
 export default function researchRuntimeExtension(pi: ExtensionAPI) {
+	const compactConfig = readResearchCompactionConfig();
 	let runtime: RuntimeContext | undefined;
 	let runtimeInputCwd: string | undefined;
 	let localSessionId: string | undefined;
+	let localResearchGeneration = 0;
 	let localAttachmentEpoch: string | undefined;
 	let activeActivationId: string | undefined;
 	const supersededMessageIds = new Set<string>();
@@ -506,6 +522,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	const isAnalysisSession = () => sessionInheritancePolicy === "analysis";
 	const isProjectAwareSession = () => projectContextMode === "project";
+	const usesAcpGeminiDelegation = (ctx: ExtensionContext) =>
+		!isAnalysisSession()
+		&& ctx.model?.provider === "antigravity-acp"
+		&& ctx.model.id.startsWith("gemini-")
+		&& pi.getActiveTools().includes("subagent");
 
 	const ensureAnalysisSessionActor = async (activeRuntime: RuntimeContext, ctx: ExtensionContext) => {
 		const sessionId = ctx.sessionManager.getSessionId();
@@ -526,14 +547,38 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	): Promise<RuntimeContext> => {
 		const sessionId = ctx.sessionManager.getSessionId();
 		if (runtime && runtimeInputCwd === ctx.cwd && localSessionId === sessionId) {
+			if ((await readRuntimeSnapshot(runtime)).generation !== localResearchGeneration) throw new Error("This branch was rewound. Open a new Session to avoid resuming superseded research context.");
 			if (!options.claim || await isRuntimeActorAttached(runtime, RESEARCH_LEADER_ACTOR_ID, sessionId)) return runtime;
 		} else {
+			const resolved = await resolveResearchRuntime(ctx.cwd);
+			const entries = ctx.sessionManager.getBranch();
+			const resolvedSnapshot = await readRuntimeSnapshot(resolved);
+			const historical = entries.some((entry: any) => entry.type === "message" || entry.type === "compaction");
+			let binding = entries.findLast((entry: any) => entry.type === "custom" && entry.customType === "research-runtime-branch")?.data;
+			if (!binding?.branchId && resolvedSnapshot.legacyMigration?.sessionIds?.includes(sessionId)) {
+				binding = { projectKey: resolved.projectKey, branchId: resolved.branchId, workspaceKey: resolved.workspaceKey,
+					generation: resolvedSnapshot.generation, migrationId: resolvedSnapshot.legacyMigration.migrationId };
+				pi.appendEntry("research-runtime-branch", binding);
+			}
+			if (binding && (binding.generation ?? 0) !== resolvedSnapshot.generation) throw new Error("This branch was rewound. Open a new Session for its restored research state.");
+			if (binding && (binding.projectKey !== resolved.projectKey || (binding.branchId ?? null) !== resolved.branchId
+				|| (binding.workspaceKey && binding.workspaceKey !== resolved.workspaceKey))) {
+				throw new Error("This Session belongs to another research branch. Open a new Session in this workspace; historical Sessions cannot silently switch ownership.");
+			}
+			if (!binding && resolved.branchId && historical) {
+				throw new Error("This historical Session has no research branch binding. Start a new Session to work on this branch.");
+			}
 			runtime = await initializeResearchRuntime(ctx.cwd, {
 				sessionId,
 				branchAnchorId: ctx.sessionManager.getLeafId(),
-			}, { attach: false });
+			}, { attach: false, ...(binding ? { scope: { projectKey: binding.projectKey, branchId: binding.branchId ?? null } }
+				: historical ? { scope: { projectKey: resolved.projectKey, branchId: null } } : {}) });
+			if (!binding) pi.appendEntry("research-runtime-branch", {
+				projectKey: runtime.projectKey, branchId: runtime.branchId, workspaceKey: runtime.workspaceKey, generation: resolvedSnapshot.generation,
+			});
 			runtimeInputCwd = ctx.cwd;
 			localSessionId = sessionId;
+			localResearchGeneration = resolvedSnapshot.generation;
 			const snapshot = await readRuntimeSnapshot(runtime);
 			const existingAttachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID);
 			if (existingAttachment?.sessionId === sessionId) localAttachmentEpoch = existingAttachment.epoch ?? undefined;
@@ -544,6 +589,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				branchAnchorId: ctx.sessionManager.getLeafId(),
 				reason: options.reason ?? (options.force ? "explicit takeover" : "user activity"),
 			}, { force: options.force === true, onlyIfUnattached: options.onlyIfUnattached === true });
+			if (claim.status === "occupied" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(null, claim.attachment?.sessionId);
 			if (claim.status === "busy" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(claim.activation);
 			if (claim.attachment?.sessionId === sessionId) localAttachmentEpoch = claim.attachment.epoch ?? undefined;
 		}
@@ -595,7 +641,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	const runtimeModelFromSnapshot = async (ctx: ExtensionContext, activeRuntime: RuntimeContext, snapshot: RuntimeSnapshot) => {
 		let view = latestProjectView;
 		if (!view) view = (await refreshProjectView(ctx, snapshot)).view;
-		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy);
+		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model, compactConfig);
 		return buildRuntimeBoardModel({
 			runtime: activeRuntime,
 			snapshot,
@@ -609,7 +655,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	const runtimeBoardModel = async (ctx: ExtensionContext) => {
 		const activeRuntime = await getRuntime(ctx);
 		const { snapshot, view } = await refreshProjectView(ctx);
-		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy);
+		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model, compactConfig);
 		return buildRuntimeBoardModel({
 			runtime: activeRuntime,
 			snapshot,
@@ -1171,7 +1217,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		persistedProjectView = isProjectAwareSession() ? latestProjectViewReceipt(ctx.sessionManager.getBranch()) : undefined;
 	});
 
-	pi.on("before_agent_start", async (_event, ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		// Pi projects forced prompts after context_with_system. Keep delegation
+		// guidance when the project boundary supplies one for full access.
+		const forced = event.systemPromptOptions.forceSystemPrompt;
+		if (typeof forced === "string" && usesAcpGeminiDelegation(ctx)) {
+			event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${ACP_GEMINI_LEADER_DELEGATION}`;
+		}
 		if (!isProjectAwareSession()) return;
 		const activeRuntime = await getRuntime(ctx);
 		const snapshot = await readRuntimeSnapshot(activeRuntime);
@@ -1332,6 +1384,19 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		};
 	});
 
+	pi.on("context_with_system", (event, ctx) => {
+		if (!usesAcpGeminiDelegation(ctx)) return;
+		const index = event.messages.findLastIndex((message) => message.role === "system");
+		const message = event.messages[index];
+		if (message?.role !== "system") return;
+		return {
+			messages: event.messages.with(index, {
+				...message,
+				sections: { ...message.sections, researchPiAcpDelegation: ACP_GEMINI_LEADER_DELEGATION },
+			}),
+		};
+	});
+
 	pi.on("session_compact_failed", () => runtimeMailboxWatcher.wake());
 
 	pi.on("session_compact", async (event, ctx) => {
@@ -1484,8 +1549,14 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			try {
 				const [mode = "board", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-				if (!["board", "health", "recommend", "view", "rotate", "takeover", "analysis", "context", "promote", "new", "inherit"].includes(mode)) {
-					throw new Error("Usage: /runtime [board|health|recommend|view|analysis [reason]|context <on|off>|promote <reason>|rotate [reason]|takeover <reason>|new <clean|analysis> [reason]|inherit [reason]]");
+				if (!["branches", "board", "health", "recommend", "view", "rotate", "takeover", "analysis", "context", "promote", "new", "inherit"].includes(mode)) {
+					throw new Error("Usage: /runtime [branches|board|health|recommend|view|analysis [reason]|context <on|off>|promote <reason>|rotate [reason]|takeover <reason>|new <clean|analysis> [reason]|inherit [reason]]");
+				}
+				if (mode === "branches") {
+					const activeRuntime = await getRuntime(ctx);
+					const branches = await listResearchBranches(activeRuntime);
+					ctx.ui.notify(branches.length ? branches.map(branch => `${branch.branchId === activeRuntime.branchId ? "* " : "  "}${branch.name} · ${branch.branchId} · ${branch.workspaceRoot}`).join("\n") : "This project uses the legacy shared Runtime; no independent research branches are registered.", "info");
+					return;
 				}
 				if (mode === "board") {
 					await showRuntimeBoard(ctx);
@@ -1558,7 +1629,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					return;
 				}
 				if (mode === "promote") {
-					if (!isAnalysisSession()) throw new Error("Only an Analysis Session needs promotion; this Session is already a Leader or clean Session.");
+					if (!isAnalysisSession()) throw new Error("This is already a Leader or clean Session. To reclaim the Project Leader attachment, use /runtime takeover <reason>; /runtime promote is only for Analysis Sessions.");
 					const reason = rest.join(" ").trim();
 					if (!reason) throw new Error("Usage: /runtime promote <reason>");
 					const activeRuntime = await getRuntime(ctx, { claim: true, force: true, reason });
@@ -1678,7 +1749,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				}
 				if (mode === "view") ctx.ui.notify(renderProjectView(view, { includeDirectedMessages: !isAnalysisSession() }), "info");
 				else {
-					const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy);
+					const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model, compactConfig);
 					ctx.ui.notify(mode === "recommend" ? `${health.recommendation}: ${health.reason}\nNo lifecycle action was taken.` : formatRuntimeHealth(health), health.unknown ? "warning" : "info");
 				}
 				await refreshStatus(ctx);
