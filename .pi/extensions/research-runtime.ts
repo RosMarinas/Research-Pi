@@ -10,6 +10,9 @@ import {
 	supersedePendingCodexRequests,
 } from "../lib/codex-jobs.mjs";
 import {
+	readSiblingBranchSummaries,
+} from "../lib/project-siblings.mjs";
+import {
 	PROJECT_VIEW_DELTA_KIND,
 	PROJECT_VIEW_KIND,
 	PROJECT_VIEW_VERSION,
@@ -176,6 +179,7 @@ export function analysisSessionToolBlockReason(
 	if (policy !== "analysis") return null;
 	if (ANALYSIS_SAFE_TOOLS.has(toolName)) return null;
 	if (toolName === "subagent" && ANALYSIS_SUBAGENT_READ_ACTIONS.has(String(input.action ?? ""))) return null;
+	if (toolName === "watch_run" && String(input.action ?? "") === "list") return null;
 	return `Analysis Session cannot use ${toolName}: it may inspect local/remote evidence, including OS-sandboxed read-only project shell commands, but cannot modify code, run experiments, steer workers, or update Project State. Use analysis_send_to_leader, or /runtime promote <reason> to become the Leader Session.`;
 }
 
@@ -674,12 +678,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}
 			snapshot = await readRuntimeSnapshot(activeRuntime);
 		}
-		const [git, experiments, anchor] = await Promise.all([
+		const [git, experiments, anchor, siblingBranches] = await Promise.all([
 			getGitSnapshot(ctx.cwd),
 			readRecentExperiments(join(ctx.cwd, ".pi", "research", "experiments.jsonl")),
 			suppliedAnchor === undefined ? readProjectAnchor(ctx.cwd) : Promise.resolve(suppliedAnchor),
+			readSiblingBranchSummaries(activeRuntime).catch(() => []),
 		]);
-		const view = buildProjectView({ runtime: activeRuntime, snapshot, git, experiments, anchor });
+		const view = buildProjectView({ runtime: activeRuntime, snapshot, git, experiments, anchor, siblingBranches });
 		latestProjectView = view;
 		projectViewHash = projectViewFingerprint(view);
 		projectViewSnapshotHash = projectViewRefreshFingerprint(snapshot);
