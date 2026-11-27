@@ -187,6 +187,7 @@ export default function (pi: ExtensionAPI) {
 				sourceCatalogCount: evidence.sourceCatalogCount,
 				projectTransitions: selectedTransitions,
 				projectTransitionCount: inheritancePolicy === "clean" ? 0 : runtimeSnapshot.transitions?.length ?? 0,
+				workstreamId,
 				customInstructions,
 			});
 

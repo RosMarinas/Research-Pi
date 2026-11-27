@@ -16,6 +16,11 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "research_branch_history", label: "Research Branch History",
 		description: "Read a branch's checkpoint history, inspect its frozen research state, or pass branch=\"*\" for a read-only overview of active sibling branches in the project. Observation does not switch branches or transfer Leader ownership.",
+		promptSnippet: "Inspect branch checkpoint history or active sibling worktrees read-only (branch=\"*\")",
+		promptGuidelines: [
+			"Use branch=\"*\" to inspect active sibling worktrees read-only instead of guessing cross-worktree status or asking the user to relay updates.",
+			"Inspection is read-only and never switches branches or transfers Leader ownership.",
+		],
 		parameters: Type.Object({ branch: Type.Optional(Type.String()), checkpointId: Type.Optional(Type.String()) }),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const current = await resolveResearchRuntime(ctx.cwd);
@@ -38,6 +43,11 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "import_research_evidence", label: "Adopt Branch Evidence",
 		description: "Explicitly adopt one evidence record from another branch in this project, preserving its source, code identity, artifact pointers and limitations. Adds evidence for the current Leader to synthesize; does not replace Project State or copy artifacts.",
+		promptSnippet: "Adopt verified evidence and artifact pointers from a sibling research branch",
+		promptGuidelines: [
+			"Adopt verified cross-branch findings and up to 12 artifact pointers with provenance rather than copying files or overwriting Project State.",
+			"State a concrete adoption reason; imported evidence still requires synthesis before changing claims.",
+		],
 		parameters: Type.Object({
 			branch: Type.String(),
 			evidenceId: Type.String(),

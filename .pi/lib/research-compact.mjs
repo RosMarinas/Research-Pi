@@ -1031,10 +1031,15 @@ export function buildResearchCompactionPrompt({
 	sourceCatalogCount = sourceCatalog?.length ?? 0,
 	projectTransitions = [],
 	projectTransitionCount = projectTransitions.length,
+	workstreamId = DEFAULT_WORKSTREAM_ID,
 	customInstructions,
 }) {
+	const normalizedWorkstream = normalizeWorkstreamId(workstreamId ?? DEFAULT_WORKSTREAM_ID);
+	const workstreamNote = normalizedWorkstream !== DEFAULT_WORKSTREAM_ID
+		? `\nActive workstream: ${normalizedWorkstream} (focus working memory on this workstream's goal, progress, and next step; leave nextExperiment omitted unless this workstream actually plans an experiment).\n`
+		: "";
 	return `Synthesize the following bounded evidence into the supplied research-state tool schema.
-
+${workstreamNote}
 Previous structured research state (fallible update input, not a mandate to preserve superseded plans):
 ${JSON.stringify(previousState ?? null)}
 
