@@ -1,10 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveCodexWorkspaceBoundary, resolveCodexWorkspaceIdentity } from "./codex-jobs.mjs";
 import { createRuntimeLedgerCache, freezeRuntimeValue } from "./runtime-ledger-cache.mjs";
-import { readResearchLedgerText } from "./research-ledger-storage.mjs";
+import {
+	readResearchLedgerRange,
+	readResearchLedgerText,
+	readResearchSnapshotFile,
+	removeResearchSnapshotFile,
+	SNAPSHOT_STORAGE_VERSION,
+	writeResearchSnapshotFile,
+} from "./research-ledger-storage.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import { applyResearchStatePatch } from "./research-compact.mjs";
 import { researchPiStateRoot } from "./runtime-paths.mjs";
@@ -309,11 +316,51 @@ export async function appendRuntimeEventAtRevision(runtime, eventType, data, exp
 	});
 }
 
+const SNAPSHOT_DELTA_EVENT_THRESHOLD = 100;
+const SNAPSHOT_DELTA_BYTE_THRESHOLD = 131_072; // 128 KiB
 const cachedRuntimeEvents = createRuntimeLedgerCache(loadRuntimeEvents);
+const cachedRuntimeSnapshots = createRuntimeLedgerCache(loadRuntimeSnapshot);
 const runtimeSnapshots = new WeakMap();
 
 export async function readRuntimeEvents(runtime) {
 	return await cachedRuntimeEvents(runtime);
+}
+
+function parseRuntimeEventBuffer(buffer, runtime, seen) {
+	const events = [];
+	let pos = 0;
+	let consumedBytes = 0;
+	let lineIndex = 0;
+	while (pos < buffer.length) {
+		const nl = buffer.indexOf(0x0a, pos);
+		const hasNewline = nl !== -1;
+		const end = hasNewline ? nl : buffer.length;
+		lineIndex += 1;
+		const line = buffer.subarray(pos, end).toString("utf8");
+		if (!line.trim()) {
+			pos = hasNewline ? nl + 1 : buffer.length;
+			consumedBytes = pos;
+			continue;
+		}
+		let event;
+		try {
+			event = JSON.parse(line);
+		} catch {
+			if (!hasNewline) break;
+			throw new Error(`Research Runtime ledger contains invalid JSON at line ${lineIndex}`);
+		}
+		if (
+			event.projectKey === runtime.projectKey
+			&& (event.branchId ?? null) === (runtime.branchId ?? null)
+			&& !seen.has(event.id)
+		) {
+			seen.add(event.id);
+			events.push(event);
+		}
+		pos = hasNewline ? nl + 1 : buffer.length;
+		consumedBytes = pos;
+	}
+	return { events, consumedBytes };
 }
 
 async function loadRuntimeEvents(runtime) {
@@ -340,32 +387,124 @@ async function loadRuntimeEvents(runtime) {
 	return events;
 }
 
+async function loadRuntimeSnapshot(runtime) {
+	let fileStat;
+	try {
+		fileStat = await stat(runtime.ledgerPath);
+	} catch (error) {
+		if (error?.code === "ENOENT") {
+			await removeResearchSnapshotFile(runtime);
+			return projectRuntimeEvents(runtime, []);
+		}
+		throw error;
+	}
+
+	const snapResult = await readResearchSnapshotFile(runtime);
+	const snap = snapResult.snapshot;
+	const snapshotMatchesEnvelope = Boolean(
+		snap
+		&& snap.state.projectKey === runtime.projectKey
+		&& (snap.state.branchId ?? null) === (runtime.branchId ?? null),
+	);
+
+	if (snapResult.status === "ok" && snapshotMatchesEnvelope && snap.ino === fileStat.ino && snap.byteOffset <= fileStat.size) {
+		let range;
+		try {
+			range = await readResearchLedgerRange(runtime.ledgerPath, snap.byteOffset, snap.ino);
+		} catch (error) {
+			if (error?.code === "ENOENT") {
+				await removeResearchSnapshotFile(runtime);
+				return projectRuntimeEvents(runtime, []);
+			}
+			throw error;
+		}
+		if (range.status === "ok") {
+			const seen = new Set(Array.isArray(snap.seenEventIds) ? snap.seenEventIds : []);
+			const { events: deltaEvents, consumedBytes } = parseRuntimeEventBuffer(range.buffer, runtime, seen);
+			const nextState = projectRuntimeEvents(runtime, deltaEvents, snap.state);
+			if (deltaEvents.length >= SNAPSHOT_DELTA_EVENT_THRESHOLD || consumedBytes >= SNAPSHOT_DELTA_BYTE_THRESHOLD) {
+				await writeResearchSnapshotFile(runtime, {
+					version: SNAPSHOT_STORAGE_VERSION,
+					ino: range.ino,
+					byteOffset: snap.byteOffset + consumedBytes,
+					revision: nextState.revision,
+					seenEventIds: [...seen],
+					state: nextState,
+				});
+			}
+			return nextState;
+		}
+	}
+
+	const storage = await readResearchLedgerText(runtime, { metadata: true });
+	const seen = new Set();
+	const { events, consumedBytes } = parseRuntimeEventBuffer(Buffer.from(storage.text, "utf8"), runtime, seen);
+	const state = projectRuntimeEvents(runtime, events);
+	if (storage.archivePath) {
+		Object.defineProperty(state, "archivePath", { value: storage.archivePath });
+	} else if (events.length >= SNAPSHOT_DELTA_EVENT_THRESHOLD || consumedBytes >= SNAPSHOT_DELTA_BYTE_THRESHOLD) {
+		const currentStat = await stat(runtime.ledgerPath).catch(() => null);
+		if (currentStat && currentStat.ino === fileStat.ino && consumedBytes <= currentStat.size) {
+			await writeResearchSnapshotFile(runtime, {
+				version: SNAPSHOT_STORAGE_VERSION,
+				ino: currentStat.ino,
+				byteOffset: consumedBytes,
+				revision: state.revision,
+				seenEventIds: [...seen],
+				state,
+			});
+		}
+	} else if (snapResult.status === "corrupt" || snapshotMatchesEnvelope) {
+		// Rewound or replaced ledger fell below snapshot threshold; clear stale sidecar.
+		await removeResearchSnapshotFile(runtime);
+	}
+	return state;
+}
+
 // Snapshots and events are read-only, shared for an unchanged ledger version.
 export async function readRuntimeSnapshot(runtime) {
-	const events = await readRuntimeEvents(runtime);
-	let views = runtimeSnapshots.get(events);
-	if (!views) { views = new Map(); runtimeSnapshots.set(events, views); }
+	const base = await cachedRuntimeSnapshots(runtime);
+	let views = runtimeSnapshots.get(base);
+	if (!views) { views = new Map(); runtimeSnapshots.set(base, views); }
 	const key = JSON.stringify([runtime.workspaceKey, runtime.workspaceRoot, runtime.branchId ?? null]);
-	if (!views.has(key)) views.set(key, freezeRuntimeValue(projectRuntimeEvents(runtime, events)));
+	if (!views.has(key)) {
+		const view = (
+			base.workspaceKey === runtime.workspaceKey
+			&& base.workspaceRoot === runtime.workspaceRoot
+			&& (base.branchName ?? null) === (runtime.branchName ?? null)
+		) ? base : freezeRuntimeValue({
+			...base,
+			workspaceKey: runtime.workspaceKey,
+			workspaceRoot: runtime.workspaceRoot,
+			branchName: runtime.branchName ?? null,
+		});
+		views.set(key, view);
+	}
 	return views.get(key);
 }
 
-export function projectRuntimeEvents(runtime, events) {
-	const actors = new Map();
-	const attachments = new Map();
-	const messages = new Map();
-	const actions = new Map();
-	const evidence = new Map();
-	const transitions = [];
-	const handoffs = new Map();
-	const rotations = new Map();
-	const inheritanceRequests = new Map();
-	const activations = new Map();
-	const rejectedStates = [];
-	let projectState = null;
-	let projectBrief = null;
-	let revision = 0, generation = 0, lifecycle = "active", headCheckpoint = null, forkedFrom = null, legacyMigration = null;
-	const checkpoints = [];
+export function projectRuntimeEvents(runtime, events, baseState = null) {
+	const actors = new Map((baseState?.actors ?? []).map((item) => [item.id, item]));
+	const attachments = new Map((baseState?.attachments ?? []).map((item) => [item.actorId, item]));
+	const messages = new Map((baseState?.messages ?? []).map((item) => [item.id, item]));
+	const actions = new Map((baseState?.actions ?? []).map((item) => [item.id, item]));
+	const evidence = new Map((baseState?.evidence ?? []).map((item) => [item.id, item]));
+	const transitions = [...(baseState?.transitions ?? [])];
+	const handoffs = new Map((baseState?.handoffs ?? []).map((item) => [item.id, item]));
+	const rotations = new Map((baseState?.rotations ?? []).map((item) => [item.id, item]));
+	const inheritanceRequests = new Map((baseState?.inheritanceRequests ?? []).map((item) => [item.id, item]));
+	const activations = new Map((baseState?.activations ?? []).map((item) => [item.id, item]));
+	const rejectedStates = [...(baseState?.rejectedStates ?? [])];
+	let projectState = baseState?.projectState ?? null;
+	let projectBrief = baseState?.projectBrief ?? null;
+	let revision = baseState?.revision ?? 0;
+	let generation = baseState?.generation ?? 0;
+	let lifecycle = baseState?.lifecycle ?? "active";
+	let headCheckpoint = baseState?.headCheckpoint ?? null;
+	let forkedFrom = baseState?.forkedFrom ?? null;
+	let legacyMigration = baseState?.legacyMigration ?? null;
+	const checkpoints = [...(baseState?.checkpoints ?? [])];
+	const baseEventCount = baseState?.ledgerEventCount ?? 0;
 	for (const event of events) {
 		const data = event.data ?? {};
 		revision = nextRuntimeRevision(revision, event);
@@ -395,6 +534,21 @@ export function projectRuntimeEvents(runtime, events) {
 			case "actor.registered": {
 				const current = actors.get(data.id) ?? {};
 				actors.set(data.id, { ...current, ...data, createdAt: current.createdAt ?? data.createdAt ?? event.at, updatedAt: event.at });
+				break;
+			}
+			case "actor.updated": {
+				const actor = actors.get(data.id);
+				if (actor) {
+					const changes = data.changes && typeof data.changes === "object" ? data.changes : {};
+					const metadataChanges = data.metadataChanges && typeof data.metadataChanges === "object" ? data.metadataChanges : {};
+					actors.set(data.id, {
+						...actor,
+						...changes,
+						id: actor.id,
+						metadata: { ...(actor.metadata ?? {}), ...metadataChanges },
+						updatedAt: event.at,
+					});
+				}
 				break;
 			}
 			case "actor.retired": {
@@ -543,7 +697,7 @@ export function projectRuntimeEvents(runtime, events) {
 		projectState,
 		projectBrief,
 		revision,
-		ledgerEventCount: events.length,
+		ledgerEventCount: baseEventCount + events.length,
 	};
 }
 
@@ -628,6 +782,46 @@ export function resolveRuntimeResearchTrack(snapshot, requestedTrackRef) {
 	};
 }
 
+function isPlainObject(value) {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function stripUndefinedProperties(value) {
+	if (Array.isArray(value)) return value.map((item) => (item === undefined ? null : stripUndefinedProperties(item)));
+	if (!isPlainObject(value)) return value;
+	const cleaned = {};
+	for (const [key, item] of Object.entries(value)) {
+		if (item !== undefined) cleaned[key] = stripUndefinedProperties(item);
+	}
+	return cleaned;
+}
+
+function deepEqualRuntimeValue(left, right) {
+	if (Object.is(left, right)) return true;
+	if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
+	if (Array.isArray(left) !== Array.isArray(right)) return false;
+	if (Array.isArray(left)) {
+		if (left.length !== right.length) return false;
+		for (let i = 0; i < left.length; i += 1) {
+			if (!deepEqualRuntimeValue(left[i], right[i])) return false;
+		}
+		return true;
+	}
+	const leftKeys = Object.keys(left).filter((key) => left[key] !== undefined);
+	const rightKeys = Object.keys(right).filter((key) => right[key] !== undefined);
+	if (leftKeys.length !== rightKeys.length) return false;
+	for (const key of leftKeys) {
+		if (!Object.hasOwn(right, key) || right[key] === undefined) return false;
+		if (!deepEqualRuntimeValue(left[key], right[key])) return false;
+	}
+	return true;
+}
+
+const ACTOR_STRUCTURAL_FIELDS = ["kind", "provider", "backend", "role"];
+const ACTOR_VOLATILE_FIELDS = ["label", "model", "thinking"];
+
 export async function ensureRuntimeActor(runtime, actor) {
 	validateActorId(actor.id);
 	const snapshot = await readRuntimeSnapshot(runtime);
@@ -641,21 +835,50 @@ export async function ensureRuntimeActor(runtime, actor) {
 		role: actor.role ?? null,
 		model: actor.model ?? null,
 		thinking: actor.thinking ?? null,
-		metadata: actor.metadata ?? {},
+		metadata: stripUndefinedProperties(actor.metadata ?? {}),
 	};
-	if (
-		current
-		&& current.kind === next.kind
-		&& current.label === next.label
-		&& current.provider === next.provider
-		&& current.backend === next.backend
-		&& current.role === next.role
-		&& current.model === next.model
-		&& current.thinking === next.thinking
-		&& JSON.stringify(current.metadata ?? {}) === JSON.stringify(next.metadata)
-	) return current;
-	await appendRuntimeEvent(runtime, "actor.registered", next, { id: `actor:${actor.id}:${shortHash(JSON.stringify(next), 16)}` });
-	return { ...current, ...next };
+	if (!current) {
+		await appendRuntimeEvent(runtime, "actor.registered", next, { id: `actor:${actor.id}:${shortHash(JSON.stringify(next), 16)}` });
+		return { ...next };
+	}
+
+	const structuralChanged = ACTOR_STRUCTURAL_FIELDS.some((field) => !deepEqualRuntimeValue(current[field] ?? null, next[field]));
+	const changes = {};
+	for (const field of ACTOR_VOLATILE_FIELDS) {
+		if (!deepEqualRuntimeValue(current[field] ?? null, next[field])) {
+			changes[field] = next[field];
+		}
+	}
+	const currentMeta = current.metadata ?? {};
+	const metadataKeyRemoved = Object.keys(currentMeta).some(
+		(key) => currentMeta[key] !== undefined && !Object.hasOwn(next.metadata, key),
+	);
+	const metadataChanges = {};
+	for (const [key, value] of Object.entries(next.metadata)) {
+		if (!Object.hasOwn(currentMeta, key) || !deepEqualRuntimeValue(currentMeta[key], value)) {
+			metadataChanges[key] = value;
+		}
+	}
+
+	if (!structuralChanged && !metadataKeyRemoved && !Object.keys(changes).length && !Object.keys(metadataChanges).length) {
+		return current;
+	}
+	if (structuralChanged || metadataKeyRemoved) {
+		await appendRuntimeEvent(runtime, "actor.registered", next, {
+			id: `actor:${actor.id}:${snapshot.ledgerEventCount}:${shortHash(JSON.stringify(next), 16)}`,
+		});
+		return { ...current, ...next };
+	}
+
+	const payload = { id: actor.id, changes, metadataChanges };
+	await appendRuntimeEvent(runtime, "actor.updated", payload, {
+		id: `actor-update:${actor.id}:${snapshot.ledgerEventCount}:${shortHash(JSON.stringify(payload), 16)}`,
+	});
+	return {
+		...current,
+		...changes,
+		metadata: { ...currentMeta, ...metadataChanges },
+	};
 }
 
 export async function attachRuntimeActor(runtime, actorId, session) {

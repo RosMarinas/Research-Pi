@@ -134,3 +134,56 @@ test('same-round snapshot reuse preserves locked delivery recheck and reports de
  assert.equal(await drainSubagentMailbox(runtime, ctx, options), 0);
  assert.equal(dispatches, 1, 'stale screening snapshot must not bypass locked fresh-state check');
 });
+
+test('repeated registerSubagentRuntimeJob appends 0 events for identical state and compact actor.updated on residency changes', async t => {
+ const { root } = await fixture(t);
+ const runtime = await initializeResearchRuntime(root, { sessionId: 'leader' }, { runtimeRoot: join(root, 'runtime') });
+ const baseJob = {
+  id: 'job-perf-1',
+  actorId: 'pi:perf-mission',
+  backend: 'pi',
+  role: 'executor',
+  mission: 'measure ledger efficiency',
+  model: 'gpt-5',
+  thinking: 'medium',
+  residency: 'warm',
+  status: 'running',
+  branchId: runtime.branchId,
+  workspaceKey: runtime.workspaceKey,
+  cwd: root,
+ };
+
+ await registerSubagentRuntimeJob(runtime, baseJob);
+ const afterFirst = await readRuntimeEvents(runtime);
+ assert.equal(afterFirst.filter(e => e.type === 'actor.registered' && e.data.id === 'pi:perf-mission').length, 1);
+
+ // Identical repeated registration appends 0 events.
+ await registerSubagentRuntimeJob(runtime, { ...baseJob });
+ await registerSubagentRuntimeJob(runtime, { ...baseJob });
+ const afterRepeats = await readRuntimeEvents(runtime);
+ assert.equal(afterRepeats.length, afterFirst.length);
+
+ // Status-only change appends action.upsert but 0 actor events.
+ await registerSubagentRuntimeJob(runtime, { ...baseJob, status: 'completed' });
+ const afterStatus = await readRuntimeEvents(runtime);
+ assert.equal(afterStatus.length, afterFirst.length + 1);
+ assert.equal(afterStatus.at(-1).type, 'action.upsert');
+
+ // Residency change appends compact actor.updated (instead of repeating full actor.registered).
+ await registerSubagentRuntimeJob(runtime, { ...baseJob, status: 'completed', residency: 'cold' });
+ const afterResidency = await readRuntimeEvents(runtime);
+ const actorUpdate = afterResidency.find((e, idx) => idx >= afterStatus.length && e.type === 'actor.updated');
+ assert.ok(actorUpdate, 'expected compact actor.updated event');
+ assert.deepEqual(actorUpdate.data, {
+  id: 'pi:perf-mission',
+  changes: {},
+  metadataChanges: { residency: 'cold' },
+ });
+ assert.equal(afterResidency.filter(e => e.type === 'actor.registered' && e.data.id === 'pi:perf-mission').length, 1);
+
+ // Transitioning residency back to warm is not blocked by idempotency hash collisions.
+ await registerSubagentRuntimeJob(runtime, { ...baseJob, status: 'running', residency: 'warm' });
+ const snapshot = await readRuntimeSnapshot(runtime);
+ const actor = snapshot.actors.find(a => a.id === 'pi:perf-mission');
+ assert.equal(actor.metadata.residency, 'warm');
+});
