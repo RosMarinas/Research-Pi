@@ -1207,6 +1207,8 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			"Start or manage a context-isolated Runtime subagent through the Codex, Antigravity, or Pi backend.",
 			"Choose a role and normally omit backend/model/thinking to use the user's configured runner; explicit values override only this Action.",
 			"All Actors expose backend, role, model and thinking in Runtime, and user messages can reach them directly without passing through the Leader.",
+			"Use executor or systems-optimizer for code, experiments, and verification; draft or closely edit paper prose, narrative framing, and user-facing writing in the Leader (or pair with advisor/general under explicit conciseness constraints) rather than delegating prose directly to an executor.",
+			"Subagents belong to the Project rather than a single Session and survive session switches.",
 		].join(" "),
 		promptSnippet: "Delegate isolated design, implementation, systems optimization, environment, or alternate-model work to a Runtime subagent",
 		promptGuidelines: [
