@@ -2,7 +2,7 @@ import { runtimePerformance } from "./runtime-performance.mjs";
 import { RESEARCH_PRINCIPLES, researchRolePrompt } from "./research-prompts.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile, rename, realpath } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sanitizeBoundaryEnvironment } from "./project-boundary.mjs";
@@ -73,7 +73,52 @@ function publicJob(job) {
 		backendSessionId: job.backendSessionId,
 		conversationId: job.conversationId,
 		sessionId: job.sessionId,
+		resumeSessionFile: job.resumeSessionFile ?? null,
 		events: job.events.slice(-MAX_EVENTS),
+	};
+}
+
+function durableJob(job) {
+	return {
+		version: 1,
+		id: job.id,
+		actionId: job.actionId,
+		actorId: job.actorId,
+		backend: job.backend,
+		role: job.role,
+		fullAccess: Boolean(job.fullAccess),
+		leaderSessionId: job.leaderSessionId ?? null,
+		mission: job.mission ?? null,
+		model: job.model ?? "inherit",
+		thinking: job.thinking ?? "inherit",
+		cwd: job.cwd,
+		workspaceKey: job.workspaceKey ?? null,
+		projectKey: job.projectKey ?? null,
+		branchId: job.branchId ?? null,
+		researchTrackRef: job.researchTrackRef ?? "project:initial",
+		activityPath: job.activityPath ?? null,
+		status: job.status,
+		progress: job.progress ?? null,
+		createdAt: job.createdAt,
+		startedAt: job.startedAt ?? null,
+		finishedAt: job.finishedAt ?? null,
+		turn: job.turn ?? 0,
+		reportToLeader: job.reportToLeader !== false,
+		result: job.result ? {
+			...(job.result.summary !== undefined ? { summary: compact(job.result.summary, 1200) } : {}),
+			...(job.result.outcome !== undefined ? { outcome: job.result.outcome } : {}),
+			...(job.result.goal_satisfied !== undefined ? { goal_satisfied: job.result.goal_satisfied } : {}),
+		} : null,
+		resultPath: job.resultPath ?? null,
+		error: job.error ?? null,
+		backendSessionId: job.backendSessionId ?? null,
+		conversationId: job.conversationId ?? null,
+		sessionId: job.sessionId ?? null,
+		resumeSessionFile: job.resumeSessionFile ?? null,
+		residency: job.residency ?? (job.closed ? "closed" : "warm"),
+		closed: Boolean(job.closed),
+		retired: Boolean(job.retired),
+		idleSince: job.idleSince ?? null,
 	};
 }
 
@@ -158,6 +203,18 @@ export function createSubagentSessionManager(options = {}) {
 		await rename(temporary, path);
 		job.resultPath = path;
 	};
+	const persistJob = (job, overrides = null) => {
+		const path = join(stateRoot, "subagents", job.id, "job.json");
+		const payload = JSON.stringify(durableJob(overrides ? { ...job, ...overrides } : job), null, 2);
+		const write = async () => {
+			await mkdir(join(stateRoot, "subagents", job.id), { recursive: true, mode: 0o700 });
+			const temporary = `${path}.${randomUUID()}.tmp`;
+			await writeFile(temporary, payload, { mode: 0o600 });
+			await rename(temporary, path);
+		};
+		job.persistChain = (job.persistChain ?? Promise.resolve()).then(write, write);
+		return job.persistChain;
+	};
 	const trimClosed = job => {
 		job.events = []; job.stderr = ""; job.performance = undefined;
 		job.lastResponse = ""; job.lastModelError = undefined; job.child = null;
@@ -220,6 +277,7 @@ export function createSubagentSessionManager(options = {}) {
 		job.result = result;
 		job.error = error ? compact(error, 4000) : null;
 		job.progress = status === "completed" ? "turn completed" : status === "input_required" ? "waiting for input" : job.error ?? status;
+		await persistJob(job);
 		await emit(job, { type: status === "completed" ? "done" : status === "input_required" ? "input_required" : "error", summary: job.progress });
 		for (const waiter of job.waiters.splice(0)) waiter(publicJob(job));
 	};
@@ -244,6 +302,7 @@ export function createSubagentSessionManager(options = {}) {
 		job.cancelling = false;
 		job.lastResponse = ""; job.lastStopReason = null;
 		job.progress = `turn ${job.turn} running`;
+		await persistJob(job);
 		await emit(job, { type: "message", text: body, summary: compact(body, 300), source, messageId });
 		if (job.backend === "pi") {
 			writeRecord(job.child, { id: `prompt-${job.turn}`, type: "prompt", message: body, source });
@@ -256,6 +315,7 @@ export function createSubagentSessionManager(options = {}) {
 		await mkdir(sessionDir, { recursive: true, mode: 0o700 });
 		job.sessionId ??= randomUUID();
 		job.closed = false; job.residency = "warm";
+		await persistJob(job);
 		const args = buildPiRunnerArgs({ ...job, sessionDir, boundaryExtension, resumeSessionFile: job.resumeSessionFile });
 		const child = spawnProcess(process.execPath, [options.piRunner ?? fileURLToPath(new URL("./subagent-native-process.mjs", import.meta.url)), ...args], {
 			cwd: job.cwd,
@@ -286,8 +346,9 @@ export function createSubagentSessionManager(options = {}) {
 			void enqueue(job, async () => {
 				if (buffer.trim()) await handlePiRecord(job, buffer);
 				if (job.hibernateRequest?.accepted && !job.retired) {
-					job.residency = "cold";
 					trimClosed(job);
+					await persistJob(job, { residency: "cold" });
+					job.residency = "cold";
 					await emit(job, { type: "residency", summary: "Session saved; process hibernated" });
 					finishHibernate(job, true);
 					return;
@@ -297,7 +358,9 @@ export function createSubagentSessionManager(options = {}) {
 					const detail = job.stderr ? `: ${redactSensitiveText(job.stderr)}` : "";
 					await settle(job, job.cancelling ? "cancelled" : "failed", null, `Pi runner exited (${code ?? "?"}${signal ? `, ${signal}` : ""})${detail}`);
 				}
-				await saveResult(job); job.residency = "closed"; trimClosed(job);
+				await saveResult(job); trimClosed(job);
+				await persistJob(job, { residency: "closed" });
+				job.residency = "closed";
 				await emit(job, { type: "residency", summary: "Backend process closed" });
 			});
 		});
@@ -363,8 +426,12 @@ export function createSubagentSessionManager(options = {}) {
 			}
 		} else if (record.type === "response" && record.command === "get_state" && record.success) {
 			const model = record.data?.model;
-			if (model?.id) job.model = model.provider ? `${model.provider}/${model.id}` : model.id;
-			if (record.data?.thinkingLevel) job.thinking = record.data.thinkingLevel;
+			const nextModel = model?.id ? (model.provider ? `${model.provider}/${model.id}` : model.id) : job.model;
+			const nextThinking = record.data?.thinkingLevel ?? job.thinking;
+			const resolvedChanged = nextModel !== job.model || nextThinking !== job.thinking;
+			job.model = nextModel;
+			job.thinking = nextThinking;
+			if (resolvedChanged) await persistJob(job);
 			await emit(job, { type: "progress", summary: "runner model settings resolved" });
 		} else if (record.type === "extension_ui_cancel") {
 			job.approvals.get(record.id)?.abort(); job.approvals.delete(record.id);
@@ -431,6 +498,8 @@ export function createSubagentSessionManager(options = {}) {
 	};
 
 	const startAntigravity = async (job, task) => {
+		job.closed = false; job.residency = "warm";
+		await persistJob(job);
 		const child = spawnProcess(agyBin, buildAntigravityRunnerArgs(job), {
 			cwd: job.cwd,
 			env: sanitizeBoundaryEnvironment(process.env),
@@ -455,7 +524,9 @@ export function createSubagentSessionManager(options = {}) {
 			void enqueue(job, async () => {
 				if (buffer.trim()) await handleAntigravityRecord(job, buffer);
 				if (!FINAL_STATUSES.has(job.status)) await settle(job, job.cancelling ? "cancelled" : "failed", null, `Antigravity runner exited (${code ?? "?"}${signal ? `, ${signal}` : ""})`);
-				await saveResult(job); job.residency = "closed"; trimClosed(job);
+				await saveResult(job); trimClosed(job);
+				await persistJob(job, { residency: "closed" });
+				job.residency = "closed";
 				await emit(job, { type: "residency", summary: "Backend process closed" });
 			});
 		});
@@ -468,6 +539,7 @@ export function createSubagentSessionManager(options = {}) {
 		if (record.event === "init") {
 			job.conversationId = record.conversation_id ?? record.init?.conversation_id ?? null;
 			job.backendSessionId = job.conversationId;
+			await persistJob(job);
 			await emit(job, { type: "progress", summary: `Antigravity conversation ${job.conversationId ?? "started"}` });
 			return;
 		}
@@ -573,7 +645,7 @@ export function createSubagentSessionManager(options = {}) {
 			job.waking = (async () => {
 				const header = readSessionIdentity(job.resumeSessionFile);
 				if (header?.id !== job.sessionId || await realpath(header.cwd) !== await realpath(job.cwd)) throw new Error("Saved Session identity changed before wake");
-				const saved = JSON.parse(await readFile(job.resultPath, "utf8"));
+				const saved = job.resultPath ? JSON.parse(await readFile(job.resultPath, "utf8")) : {};
 				job.systemPrompt = saved.systemPrompt;
 				job.task = saved.task;
 				await startPi(job, body, { source: message.from ?? "user", messageId: message.id,
@@ -669,6 +741,96 @@ export function createSubagentSessionManager(options = {}) {
 		jobs.clear(); actorJobs.clear();
 	};
 
+	const rehydrate = async ({ projectKey, branchId, workspaceKey, cwd } = {}) => {
+		if (disposed) return [];
+		const subagentsRoot = join(stateRoot, "subagents");
+		let entries;
+		try {
+			entries = await readdir(subagentsRoot, { withFileTypes: true });
+		} catch (error) {
+			if (error.code === "ENOENT") return [];
+			throw error;
+		}
+		const loaded = [];
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			const jobPath = join(subagentsRoot, entry.name, "job.json");
+			let data;
+			try {
+				data = JSON.parse(await readFile(jobPath, "utf8"));
+			} catch {
+				continue;
+			}
+			if (!data || typeof data !== "object") continue;
+			if (data.backend !== "pi") continue;
+			if (data.retired || data.residency !== "cold") continue;
+			if (!data.id || !data.actorId || !data.sessionId || !data.resumeSessionFile || !data.cwd) continue;
+			if (projectKey !== undefined && data.projectKey && data.projectKey !== projectKey) continue;
+			if (branchId !== undefined && (data.branchId ?? null) !== (branchId ?? null)) continue;
+			if (workspaceKey !== undefined && data.workspaceKey && data.workspaceKey !== workspaceKey) continue;
+			if (!data.workspaceKey && cwd && resolve(data.cwd) !== resolve(cwd)) continue;
+			if (jobs.has(data.id) || actorJobs.has(data.actorId)) continue;
+			const resumeInfo = await stat(data.resumeSessionFile).catch(() => null);
+			if (!resumeInfo?.isFile()) continue;
+			if (jobs.has(data.id) || actorJobs.has(data.actorId)) continue;
+			const job = {
+				id: data.id,
+				actionId: data.actionId ?? `action:${data.id}:turn-${data.turn ?? 1}`,
+				actorId: data.actorId,
+				backend: "pi",
+				role: data.role ?? "general",
+				fullAccess: Boolean(data.fullAccess),
+				leaderSessionId: data.leaderSessionId ?? null,
+				mission: data.mission ?? null,
+				task: null,
+				model: data.model ?? "inherit",
+				thinking: data.thinking ?? "inherit",
+				cwd: resolve(data.cwd),
+				workspaceKey: data.workspaceKey ?? null,
+				projectKey: data.projectKey ?? null,
+				branchId: data.branchId ?? null,
+				researchTrackRef: data.researchTrackRef ?? "project:initial",
+				activityPath: data.activityPath ?? null,
+				systemPrompt: null,
+				status: data.status ?? "completed",
+				progress: data.progress ?? "Session saved; process hibernated",
+				createdAt: data.createdAt ?? now(),
+				startedAt: data.startedAt ?? null,
+				finishedAt: data.finishedAt ?? null,
+				turn: data.turn ?? 0,
+				reportToLeader: data.reportToLeader !== false,
+				result: data.result ?? null,
+				resultPath: data.resultPath ?? null,
+				error: data.error ?? null,
+				events: [],
+				records: Promise.resolve(),
+				approvals: new Map(),
+				waiters: [],
+				stderr: "",
+				cancelling: false,
+				child: null,
+				backendSessionId: data.backendSessionId ?? null,
+				conversationId: data.conversationId ?? null,
+				sessionId: data.sessionId,
+				resumeSessionFile: data.resumeSessionFile,
+				residency: "cold",
+				closed: true,
+				retired: false,
+				idleSince: data.idleSince ?? null,
+				lastResponse: "",
+				lastStopReason: null,
+				pendingRequest: null,
+				nativeBlocked: false,
+				nativeTerminal: null,
+				hibernateRequest: null,
+			};
+			jobs.set(job.id, job);
+			actorJobs.set(job.actorId, job.id);
+			loaded.push(publicJob(job));
+		}
+		return loaded;
+	};
+
 	return {
 		start,
 		retire: async (id) => {
@@ -681,7 +843,9 @@ export function createSubagentSessionManager(options = {}) {
 			job.child?.stdin?.end();
 			job.child?.kill("SIGTERM");
 			trimClosed(job); finishHibernate(job);
+			await persistJob(job);
 		},
+		rehydrate,
 		sweepIdle,
 		readResult: async id => {
 			const job = jobs.get(id);
