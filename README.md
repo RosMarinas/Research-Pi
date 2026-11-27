@@ -4,7 +4,7 @@
 
 > Session is not enough for research. Project is.
 
-近期更新：新增项目管理 skill，由 Leader 统一管理目录、Git 历史与临时 worktree。子代理启动和续接默认后台执行，Codex Executor 每工作区并发上限提高到 10。执行型子代理继承 full-access；Pi 与 Codex 在受限模式下通过 Leader 协调额外授权，Advisor 保持只读。更新后请重启 Runtime。
+**近期更新**　实验与写作可在同一分支按工作线分别保存进度，切换会话后仍可指挥原有子代理，后台作业按工作线回报结果，跨分支采纳的证据保留来源。
 
 面向 AI、机器人、通信、优化与仿真的科研 Agent Harness，基于 **Pi Core 1.4.0**，支持 macOS、Linux 与 WSL2。
 
