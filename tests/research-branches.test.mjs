@@ -259,3 +259,33 @@ test("branch CLI reads and initializes only the requested temporary state", asyn
  const overview = run("list"); assert.equal(overview.branches.length, 2);
  assert.equal(overview.branches.filter(branch => branch.current).length, 1);
 });
+
+test("research_branch_history branch='*' and import_research_evidence adopt sibling artifacts across worktrees", async t => {
+ const { repo, worktree, runtimeRoot } = await fixture(t);
+ const prior = process.env.RESEARCH_PI_RUNTIME_DIR;
+ process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+ t.after(() => { if (prior === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR; else process.env.RESEARCH_PI_RUNTIME_DIR = prior; });
+ const main = await initializeResearchRuntime(repo, { sessionId: "main-leader" }, { runtimeRoot, name: "main" });
+ const sibling = await initializeResearchRuntime(worktree, { sessionId: "ct-leader" }, { runtimeRoot, name: "continuous_training" });
+ await appendRuntimeEvent(sibling, "project.state.committed", { state: { researchQuestion: "Sibling question" } });
+ await recordRuntimeEvidence(sibling, {
+  id: "sibling-ev", question: "Does step1320 improve?", observation: "Yes",
+  contentFingerprint: "sibling-ev-fp", artifacts: ["runs/step1320/metrics.json"],
+  source: { sessionId: "ct-leader" },
+ });
+ const tools = new Map();
+ const { default: branches } = await import("../.pi/extensions/research-branches.ts");
+ branches({ registerTool: tool => tools.set(tool.name, tool) });
+ const ctx = { cwd: repo, sessionManager: { getSessionId: () => "main-leader" } };
+ const all = await tools.get("research_branch_history").execute("all", { branch: "*" }, undefined, undefined, ctx);
+ assert.equal(all.details.siblings.length, 1);
+ assert.equal(all.details.siblings[0].branchId, sibling.branchId);
+ assert.equal(all.details.siblings[0].currentQuestion, "Sibling question");
+ const adopted = await tools.get("import_research_evidence").execute("adopt", {
+  branch: "continuous_training", evidenceId: "sibling-ev", reason: "Adopt sibling artifact",
+  artifacts: [{ name: "step1320", path: "runs/step1320/ckpt.pt", kind: "checkpoint" }],
+ }, undefined, undefined, ctx);
+ assert.equal(adopted.details.artifacts.length, 2);
+ const snap = await readRuntimeSnapshot(main);
+ assert.equal(snap.evidence.find(e => e.id === adopted.details.id).artifacts[1].origin.branchId, sibling.branchId);
+});

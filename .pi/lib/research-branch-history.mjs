@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { lstat, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createResearchBranchBinding, listResearchBranches, readResearchBranchBinding, researchBranchBindingPath, researchBranchContext } from "./research-branches.mjs";
 import { appendRuntimeEvent, assertResearchBranchQuiescent, projectRuntimeEvents, readRuntimeEvents, readRuntimeSnapshot, resolveResearchRuntime, runtimeResearchTrack, withResearchBranchMutation } from "./research-runtime.mjs";
 import { compressResearchLedger, expandResearchLedger } from "./research-ledger-storage.mjs";
@@ -122,25 +122,116 @@ export async function rewindResearchBranch(runtime, input) {
 	});
 }
 
+const MAX_ADOPTED_ARTIFACTS = 8;
+
+function normalizeInputArtifacts(artifacts) {
+	if (artifacts === undefined || artifacts === null) return [];
+	if (!Array.isArray(artifacts)) throw new Error("Adopted artifacts must be an array");
+	if (artifacts.length > MAX_ADOPTED_ARTIFACTS) {
+		throw new Error(`Adopted artifacts may contain at most ${MAX_ADOPTED_ARTIFACTS} items`);
+	}
+	return artifacts.map((item, index) => {
+		if (!item || typeof item !== "object" || Array.isArray(item)) {
+			throw new Error(`Adopted artifact[${index}] must be an object with name and path`);
+		}
+		const name = text(item.name, `Adopted artifact[${index}] name`, 200);
+		const path = text(item.path, `Adopted artifact[${index}] path`, 1000);
+		const kind = item.kind !== undefined && item.kind !== null && String(item.kind).trim() !== ""
+			? text(item.kind, `Adopted artifact[${index}] kind`, 80)
+			: undefined;
+		const summary = item.summary !== undefined && item.summary !== null && String(item.summary).trim() !== ""
+			? text(item.summary, `Adopted artifact[${index}] summary`, 500)
+			: undefined;
+		return { name, path, ...(kind ? { kind } : {}), ...(summary ? { summary } : {}) };
+	});
+}
+
+function normalizeSourceArtifacts(artifacts) {
+	if (!Array.isArray(artifacts)) return [];
+	const normalized = [];
+	for (const item of artifacts) {
+		if (typeof item === "string") {
+			const path = item.trim().slice(0, 1000);
+			if (!path) continue;
+			normalized.push({ name: (basename(path) || path).slice(0, 200), path });
+		} else if (item && typeof item === "object" && !Array.isArray(item)) {
+			const path = String(item.path ?? "").trim().slice(0, 1000);
+			const name = String(item.name ?? (path ? basename(path) : "")).trim().slice(0, 200);
+			if (!path || !name) continue;
+			const kind = String(item.kind ?? "").trim().slice(0, 80);
+			const summary = String(item.summary ?? "").trim().slice(0, 500);
+			normalized.push({
+				name,
+				path,
+				...(kind ? { kind } : {}),
+				...(summary ? { summary } : {}),
+				...(item.origin ? { priorOrigin: item.origin } : {}),
+			});
+		}
+	}
+	return normalized;
+}
+
+function mergeAdoptedArtifacts(sourceArtifacts, inputArtifacts, artifactOrigin) {
+	const mergedByPath = new Map();
+	for (const item of normalizeSourceArtifacts(sourceArtifacts)) {
+		const { priorOrigin, ...rest } = item;
+		mergedByPath.set(item.path, {
+			...rest,
+			origin: priorOrigin ? { ...artifactOrigin, prior: priorOrigin } : artifactOrigin,
+		});
+	}
+	for (const item of inputArtifacts) {
+		const existing = mergedByPath.get(item.path);
+		mergedByPath.set(item.path, {
+			...item,
+			origin: existing?.origin ?? artifactOrigin,
+		});
+	}
+	return [...mergedByPath.values()].slice(0, MAX_ADOPTED_ARTIFACTS);
+}
+
 export async function importResearchEvidence(target, source, input) {
 	if (target.projectKey !== source.projectKey || target.branchId === source.branchId) throw new Error("Evidence import requires a different branch of the same project");
 	const reason = text(input.reason, "Adoption reason");
+	const inputArtifacts = normalizeInputArtifacts(input.artifacts);
 	const sourceState = input.checkpointId ? (await inspectResearchCheckpoint(source, input.checkpointId)).research : await readRuntimeSnapshot(source);
 	const evidence = sourceState.evidence.find(item => item.id === input.evidenceId);
 	if (!evidence) throw new Error(`Unknown source evidence ${input.evidenceId}`);
-	const origin = { projectKey: source.projectKey, branchId: source.branchId, evidenceId: evidence.id,
-		eventId: evidence.eventId ?? null, contentHash: hash(evidence), checkpointId: input.checkpointId ?? null,
-		...(evidence.origin ? { prior: evidence.origin } : {}) };
-	const id = `import-${hash([origin.branchId, origin.evidenceId, origin.contentHash]).slice(0, 24)}`;
+	const origin = {
+		projectKey: source.projectKey,
+		branchId: source.branchId,
+		branchName: source.branchName ?? null,
+		workspaceRoot: source.workspaceRoot ?? null,
+		evidenceId: evidence.id,
+		eventId: evidence.eventId ?? null,
+		contentHash: hash(evidence),
+		checkpointId: input.checkpointId ?? null,
+		...(evidence.origin ? { prior: evidence.origin } : {}),
+	};
+	const artifactOrigin = {
+		projectKey: source.projectKey,
+		branchId: source.branchId,
+		branchName: source.branchName ?? null,
+		workspaceRoot: source.workspaceRoot ?? null,
+		evidenceId: evidence.id,
+		eventId: evidence.eventId ?? null,
+		checkpointId: input.checkpointId ?? null,
+	};
+	const artifacts = mergeAdoptedArtifacts(evidence.artifacts, inputArtifacts, artifactOrigin);
+	const idInput = inputArtifacts.length
+		? [origin.branchId, origin.evidenceId, origin.contentHash, inputArtifacts]
+		: [origin.branchId, origin.evidenceId, origin.contentHash];
+	const id = `import-${hash(idInput).slice(0, 24)}`;
 	return await withResearchBranchMutation(target, input, async ({ snapshot, append }) => {
 		const existing = snapshot.evidence.find(item => item.id === id);
-		if (existing) return { id, duplicate: true, origin: existing.origin };
+		if (existing) return { id, duplicate: true, origin: existing.origin, artifacts: existing.artifacts ?? [] };
 		const track = runtimeResearchTrack(snapshot);
-		await append("evidence.imported", { ...evidence, id, origin, branchId: target.branchId,
+		await append("evidence.imported", { ...evidence, id, origin, artifacts, branchId: target.branchId,
 			trackRef: track.ref, trackLabel: track.label, sourceTrackRef: evidence.trackRef,
 			adoption: { reason, interpretation: input.interpretation ? text(input.interpretation, "Adoption interpretation") : "", sessionId: input.sessionId ?? null },
 			projectRevision: snapshot.revision }, `evidence:${id}`);
-		return { id, origin, duplicate: false };
+		return { id, origin, artifacts, duplicate: false };
 	});
 }
 
