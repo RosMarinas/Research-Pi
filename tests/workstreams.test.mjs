@@ -369,6 +369,10 @@ test("mailbox routing: experiments result does not wake paper workstream, counts
 
 	// Switch active workstream to "paper".
 	await harness.runCommand("workstream", "new paper Write introduction");
+	const afterPaperSwitchCount = harness.sentMessages.length;
+	assert.equal(afterPaperSwitchCount, 1);
+	assert.equal(harness.sentMessages[0].message.customType, "research-workstream-context");
+	assert.equal(harness.sentMessages[0].options.triggerTurn, false);
 
 	// Record an "experiments" result while active workstream is "paper".
 	const expResult = await recordSubagentRuntimeEvent(runtime, {
@@ -384,7 +388,7 @@ test("mailbox routing: experiments result does not wake paper workstream, counts
 	});
 
 	await harness.emit("agent_settled", {});
-	assert.equal(harness.sentMessages.length, 0, "experiments result must NOT wake Leader while active workstream is paper");
+	assert.equal(harness.sentMessages.length, afterPaperSwitchCount, "experiments result must NOT wake Leader while active workstream is paper");
 	assert.match(harness.statuses.get("research_runtime") ?? "", /1 other-ws/);
 
 	let snapshot = await readRuntimeSnapshot(runtime);
@@ -410,20 +414,24 @@ test("mailbox routing: experiments result does not wake paper workstream, counts
 	});
 
 	await harness.emit("agent_settled", {});
-	assert.equal(harness.sentMessages.length, 1, "blocking ask with requestId must surface even across workstreams");
-	assert.equal(harness.sentMessages[0].options.triggerTurn, true);
-	assert.equal(harness.sentMessages[0].message.details.messageId, blockingAsk.id);
-	assert.match(harness.sentMessages[0].message.content, /Request: req-exp-99/);
+	assert.equal(harness.sentMessages.length, afterPaperSwitchCount + 1, "blocking ask with requestId must surface even across workstreams");
+	const askDelivery = harness.sentMessages.at(-1);
+	assert.equal(askDelivery.options.triggerTurn, true);
+	assert.equal(askDelivery.message.details.messageId, blockingAsk.id);
+	assert.match(askDelivery.message.content, /Request: req-exp-99/);
 
 	// The non-blocking "experiments" result is still queued until we switch back to "experiments".
 	snapshot = await readRuntimeSnapshot(runtime);
 	assert.equal(snapshot.messages.find((m) => m.id === expResult.id).status, "queued");
 
 	// Switch back to "experiments": deferred result delivers immediately.
+	const beforeExpSwitchCount = harness.sentMessages.length;
 	await harness.runCommand("workstream", "use experiments");
-	assert.equal(harness.sentMessages.length, 2, "switching back to experiments should drain deferred experiments result immediately");
-	assert.equal(harness.sentMessages[1].options.triggerTurn, true);
-	assert.match(harness.sentMessages[1].message.content, /Rank 32 achieved 11\.9 PPL\./);
+	const expSwitchMessages = harness.sentMessages.slice(beforeExpSwitchCount);
+	const deliveredResult = expSwitchMessages.find((entry) => entry.message.customType === "research-runtime-message");
+	assert.ok(deliveredResult, "switching back to experiments should drain deferred experiments result immediately");
+	assert.equal(deliveredResult.options.triggerTurn, true);
+	assert.match(deliveredResult.message.content, /Rank 32 achieved 11\.9 PPL\./);
 	assert.doesNotMatch(harness.statuses.get("research_runtime") ?? "", /other-ws/);
 
 	snapshot = await readRuntimeSnapshot(runtime);
@@ -543,4 +551,103 @@ test("subagent started in experiments inherits workstreamId automatically via co
 	);
 	assert.ok(delivered, "switching back to experiments should deliver the deferred experiments subagent result");
 	assert.equal(delivered.options.triggerTurn, true);
+});
+
+test("P1-1: paper compaction completing after /workstream use default still commits to paper without overwriting Branch projectState", async (t) => {
+	const harness = await setupExtensionHarness(t, { sessionId: "session-p1-1" });
+	await harness.emit("session_start", { reason: "startup" });
+
+	await harness.emit("session_compact", {
+		compactionEntry: {
+			type: "compaction",
+			id: "cmp-default-base",
+			details: {
+				kind: RESEARCH_COMPACTION_KIND,
+				version: RESEARCH_COMPACTION_VERSION,
+				projectRevision: 0,
+				workstreamId: "default",
+				researchState: {
+					projectBrief: { overview: "Study", finalGoal: "Goal", overallApproach: "Ablations", userPriorities: [], previousPhases: [] },
+					researchQuestion: "Default baseline question",
+					currentClaim: "Default baseline claim",
+					hypotheses: [],
+					observations: [],
+					decisions: [],
+					unresolvedConfounders: [],
+					openQuestions: [],
+					nextExperiment: { question: "Run baseline", intervention: "python train.py", distinguishingOutcomes: [], validityChecks: [] },
+					criticalContext: [],
+				},
+			},
+		},
+	});
+
+	const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: "session-p1-1" }, { runtimeRoot: harness.runtimeRoot, attach: false });
+	let snapshot = await readRuntimeSnapshot(runtime);
+	const baseRevision = snapshot.revision;
+
+	// Switch to paper, then switch back to default while paper compaction is in flight.
+	await harness.runCommand("workstream", "use paper Draft paper");
+	await harness.runCommand("workstream", "use default");
+	assert.equal(resolveSessionWorkstream(harness.entries), "default");
+
+	// In-flight paper compaction finishes and carries details.workstreamId = "paper".
+	await harness.emit("session_compact", {
+		compactionEntry: {
+			type: "compaction",
+			id: "cmp-paper-inflight",
+			details: {
+				kind: RESEARCH_COMPACTION_KIND,
+				version: RESEARCH_COMPACTION_VERSION,
+				projectRevision: baseRevision,
+				workstreamId: "paper",
+				researchState: {
+					projectBrief: { overview: "Paper", finalGoal: "Submit", overallApproach: "Draft", userPriorities: [], previousPhases: [] },
+					researchQuestion: "Paper in-flight question",
+					currentClaim: "Paper section 2 drafted",
+					hypotheses: [],
+					observations: [],
+					decisions: [],
+					unresolvedConfounders: [],
+					openQuestions: ["Check appendix?"],
+					nextExperiment: { question: "Compile PDF", intervention: "make pdf", distinguishingOutcomes: [], validityChecks: [] },
+					criticalContext: [],
+				},
+			},
+		},
+	});
+
+	snapshot = await readRuntimeSnapshot(runtime);
+	assert.equal(snapshot.projectState.state.researchQuestion, "Default baseline question");
+	assert.equal(snapshot.revision, baseRevision);
+	const paperWs = snapshot.workstreams.find((w) => w.id === "paper");
+	assert.ok(paperWs, "paper workstream should receive the in-flight compaction");
+	assert.equal(paperWs.goal, "Paper in-flight question");
+	assert.match(paperWs.summary, /Paper section 2 drafted/);
+});
+
+test("P2-2: /workstream new with goal and switching back to empty default both emit research-workstream-context", async (t) => {
+	const harness = await setupExtensionHarness(t, { sessionId: "session-p2-2" });
+	await harness.emit("session_start", { reason: "startup" });
+
+	await harness.runCommand("workstream", "new paper Draft paper text");
+	const paperContext = harness.sentMessages.at(-1);
+	assert.ok(paperContext);
+	assert.equal(paperContext.options.triggerTurn, false);
+	assert.equal(paperContext.message.customType, "research-workstream-context");
+	assert.equal(paperContext.message.display, true);
+	assert.deepEqual(paperContext.message.details, { workstreamId: "paper", transient: false });
+	assert.match(paperContext.message.content, /\[Research Workstream: paper\]/);
+	assert.match(paperContext.message.content, /Draft paper text/);
+
+	// Switch back to an empty default (no stored memory or projectState yet).
+	const beforeDefaultCount = harness.sentMessages.length;
+	await harness.runCommand("workstream", "use default");
+	assert.equal(harness.sentMessages.length, beforeDefaultCount + 1);
+	const defaultContext = harness.sentMessages.at(-1);
+	assert.equal(defaultContext.options.triggerTurn, false);
+	assert.equal(defaultContext.message.customType, "research-workstream-context");
+	assert.equal(defaultContext.message.display, true);
+	assert.deepEqual(defaultContext.message.details, { workstreamId: "default", transient: false });
+	assert.match(defaultContext.message.content, /\[Research Workstream: default\]/);
 });

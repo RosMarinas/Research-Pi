@@ -265,6 +265,19 @@ function formatWorkstreamContextMessage(
 		].filter(Boolean);
 		if (parts.length) lines.push(`Next experiment: ${parts.join("; ")}`);
 	}
+	if (
+		!memory.goal
+		&& !memory.nextStep
+		&& !memory.summary
+		&& !memory.openQuestions?.length
+		&& !memory.nextExperiment
+	) {
+		lines.push(
+			workstreamId === DEFAULT_WORKSTREAM_ID
+				? "Note: Active workstream is the default branch track (no goal recorded yet)."
+				: "Note: Active workstream initialized with no stored memory or goal yet.",
+		);
+	}
 	return lines.join("\n");
 }
 
@@ -1724,10 +1737,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			if (ctx.hasUI) ctx.ui.notify("Research compact remained Session-local because Leader ownership changed before Project State commit.", "warning");
 			return;
 		}
-		if (activeWorkstreamId !== DEFAULT_WORKSTREAM_ID) {
+		const targetWorkstreamId = normalizeWorkstreamId(event.compactionEntry?.details?.workstreamId ?? activeWorkstreamId);
+		if (targetWorkstreamId !== DEFAULT_WORKSTREAM_ID) {
 			try {
 				const wsResult = await commitWorkstreamMemory(activeRuntime, {
-					workstreamId: activeWorkstreamId,
+					workstreamId: targetWorkstreamId,
 					compactionEntry: event.compactionEntry,
 					sessionId,
 					attachmentEpoch: attachment.epoch,
@@ -1735,7 +1749,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				});
 				if (wsResult?.status === "conflict" && ctx.hasUI) {
 					ctx.ui.notify(
-						`Workstream "${activeWorkstreamId}" compact preserved as Session history but conflicted with Project revision ${wsResult.revision}.`,
+						`Workstream "${targetWorkstreamId}" compact preserved as Session history but conflicted with Project revision ${wsResult.revision}.`,
 						"warning",
 					);
 				}
@@ -2177,38 +2191,29 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 						attachmentEpoch: attachment.epoch,
 					});
 				}
-				const workstreamGoal = goalText || existingWorkstream?.goal || "";
-				const workstreamNextStep = existingWorkstream?.nextStep || "";
-				const workstreamSummary = existingWorkstream?.summary || "";
-				const workstreamOpenQuestions = Array.isArray(existingWorkstream?.openQuestions)
+				const defaultState = nextId === DEFAULT_WORKSTREAM_ID ? snapshot.projectState?.state : null;
+				const workstreamGoal = goalText || existingWorkstream?.goal || defaultState?.researchQuestion || "";
+				const workstreamNextExperiment = existingWorkstream?.nextExperiment ?? defaultState?.nextExperiment ?? null;
+				const workstreamNextStep = existingWorkstream?.nextStep || workstreamNextExperiment?.question || "";
+				const workstreamSummary = existingWorkstream?.summary || defaultState?.currentClaim || "";
+				const workstreamOpenQuestions = Array.isArray(existingWorkstream?.openQuestions) && existingWorkstream.openQuestions.length
 					? existingWorkstream.openQuestions.filter(Boolean)
-					: [];
-				const workstreamNextExperiment = existingWorkstream?.nextExperiment ?? null;
-				if (
-					existingWorkstream && (
-						workstreamGoal
-						|| workstreamNextStep
-						|| workstreamSummary
-						|| workstreamOpenQuestions.length
-						|| workstreamNextExperiment
-					)
-				) {
-					pi.sendMessage(
-						{
-							customType: WORKSTREAM_CONTEXT_KIND,
-							content: formatWorkstreamContextMessage(nextId, {
-								goal: workstreamGoal,
-								nextStep: workstreamNextStep,
-								summary: workstreamSummary,
-								openQuestions: workstreamOpenQuestions,
-								nextExperiment: workstreamNextExperiment,
-							}),
-							display: true,
-							details: { workstreamId: nextId, transient: false },
-						},
-						{ triggerTurn: false },
-					);
-				}
+					: (Array.isArray(defaultState?.openQuestions) ? defaultState.openQuestions.filter(Boolean) : []);
+				pi.sendMessage(
+					{
+						customType: WORKSTREAM_CONTEXT_KIND,
+						content: formatWorkstreamContextMessage(nextId, {
+							goal: workstreamGoal,
+							nextStep: workstreamNextStep,
+							summary: workstreamSummary,
+							openQuestions: workstreamOpenQuestions,
+							nextExperiment: workstreamNextExperiment,
+						}),
+						display: true,
+						details: { workstreamId: nextId, transient: false },
+					},
+					{ triggerTurn: false },
+				);
 				if (attachment && sessionInheritancePolicy === "project") {
 					await deliverLeaderMailbox(activeRuntime, ctx, {
 						triggerTurn: true,

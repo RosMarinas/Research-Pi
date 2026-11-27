@@ -158,15 +158,16 @@ export default function (pi: ExtensionAPI) {
 			const evidence = inheritancePolicy === "clean"
 				? sessionEvidence
 				: mergeProjectRuntimeEvidence(sessionEvidence, runtimeSnapshot, { workstreamId });
-			const latestResearchCompaction = [...branchEntries].reverse().find((entry) =>
-				entry.type === "compaction"
-				&& entry.details?.kind === RESEARCH_COMPACTION_KIND
-				&& entry.details?.version === RESEARCH_COMPACTION_VERSION
-				&& (entry.details?.workstreamId ?? DEFAULT_WORKSTREAM_ID) === workstreamId,
+			const latestCompactionBelongsToOtherWorkstream = Boolean(
+				evidence.latestCompactionWorkstreamId && evidence.latestCompactionWorkstreamId !== workstreamId,
 			);
+			const latestCompaction = [...branchEntries].reverse().find((entry) => entry.type === "compaction");
 			const independentSessionSummary = inheritancePolicy === "project"
-				&& latestResearchCompaction?.type === "compaction"
-				&& ["clean", "analysis"].includes(latestResearchCompaction.details?.inheritancePolicy)
+				&& !latestCompactionBelongsToOtherWorkstream
+				&& latestCompaction?.type === "compaction"
+				&& latestCompaction.details?.kind === RESEARCH_COMPACTION_KIND
+				&& latestCompaction.details?.version === RESEARCH_COMPACTION_VERSION
+				&& ["clean", "analysis"].includes(latestCompaction.details?.inheritancePolicy)
 					? preparation.previousSummary
 					: undefined;
 			const conversationText = serializeConversation(
@@ -176,7 +177,9 @@ export default function (pi: ExtensionAPI) {
 			const prompt = buildResearchCompactionPrompt({
 				conversationText,
 				previousState: evidence.previousState,
-				legacyPreviousSummary: evidence.previousState ? undefined : preparation.previousSummary,
+				legacyPreviousSummary: evidence.previousState || latestCompactionBelongsToOtherWorkstream
+					? undefined
+					: preparation.previousSummary,
 				independentSessionSummary,
 				experiments: evidence.experiments,
 				checkpoints: evidence.checkpoints,

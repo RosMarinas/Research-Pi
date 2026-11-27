@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { DEFAULT_WORKSTREAM_ID, normalizeWorkstreamId } from "./research-workstreams.mjs";
+import { DEFAULT_WORKSTREAM_ID, WORKSTREAM_ENTRY_KIND, normalizeWorkstreamId } from "./research-workstreams.mjs";
 
 export const RESEARCH_COMPACTION_KIND = "research-pi-compaction";
 export const RESEARCH_COMPACTION_VERSION = 1;
@@ -313,40 +313,76 @@ function normalizeCheckpoint(data, ref, entryId) {
 	};
 }
 
+function parseTimestampMs(value) {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string" && value.trim()) {
+		const trimmed = value.trim();
+		if (/^\d+(\.\d+)?$/.test(trimmed)) {
+			const numeric = Number(trimmed);
+			if (Number.isFinite(numeric)) return numeric;
+		}
+		const parsed = Date.parse(trimmed);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return null;
+}
+
 export function collectResearchEvidence(branchEntries, sessionId, firstKeptEntryId, options = {}) {
 	const experiments = [];
 	const checkpoints = [];
 	const workstreamId = normalizeWorkstreamId(options.workstreamId ?? DEFAULT_WORKSTREAM_ID);
+	let currentHistoricalWorkstream = DEFAULT_WORKSTREAM_ID;
+	let latestCompactionWorkstreamId;
 	let previousState;
 	let previousCompactionEntryId;
 	let previousProjectRevision;
+	let previousCompactionTimestamp;
+	let previousCompactionSessionId;
 
 	for (const entry of branchEntries) {
+		const isWorkstreamEntry = (
+			(entry?.type === "custom" && entry.customType === WORKSTREAM_ENTRY_KIND)
+			|| entry?.customType === WORKSTREAM_ENTRY_KIND
+			|| entry?.type === WORKSTREAM_ENTRY_KIND
+		);
+		if (isWorkstreamEntry) {
+			const rawWs = entry?.data?.workstreamId ?? entry?.data?.id ?? entry?.workstreamId;
+			if (typeof rawWs === "string" && rawWs.trim()) {
+				currentHistoricalWorkstream = normalizeWorkstreamId(rawWs);
+			}
+			continue;
+		}
 		const ref = entry?.id ? refFor(sessionId, entry.id) : undefined;
 		if (entry?.type === "custom" && entry.customType === "research-experiment" && ref) {
 			experiments.push(normalizeExperiment(entry.data ?? {}, ref, entry.id));
 		} else if (entry?.type === "custom" && entry.customType === "research-checkpoint" && ref) {
 			checkpoints.push(normalizeCheckpoint(entry.data ?? {}, ref, entry.id));
-		} else if (
-			entry?.type === "compaction" &&
-			entry.details?.kind === RESEARCH_COMPACTION_KIND &&
-			entry.details?.version === RESEARCH_COMPACTION_VERSION &&
-			entry.details?.researchState
-		) {
-			const entryPolicy = ["clean", "analysis"].includes(entry.details.inheritancePolicy)
-				? entry.details.inheritancePolicy
-				: "project";
-			const requestedPolicy = ["clean", "analysis"].includes(options.inheritancePolicy)
-				? options.inheritancePolicy
-				: "project";
-			if (entryPolicy !== requestedPolicy) continue;
-			const entryWorkstreamId = normalizeWorkstreamId(entry.details.workstreamId ?? DEFAULT_WORKSTREAM_ID);
-			if (entryWorkstreamId !== workstreamId) continue;
-			previousState = entry.details.researchState;
-			previousCompactionEntryId = entry.id;
-			previousProjectRevision = Number.isInteger(entry.details.projectRevision)
-				? entry.details.projectRevision
-				: undefined;
+		} else if (entry?.type === "compaction") {
+			const entryWorkstreamId = entry.details?.workstreamId
+				? normalizeWorkstreamId(entry.details.workstreamId)
+				: currentHistoricalWorkstream;
+			latestCompactionWorkstreamId = entryWorkstreamId;
+			if (
+				entry.details?.kind === RESEARCH_COMPACTION_KIND &&
+				entry.details?.version === RESEARCH_COMPACTION_VERSION &&
+				entry.details?.researchState
+			) {
+				const entryPolicy = ["clean", "analysis"].includes(entry.details.inheritancePolicy)
+					? entry.details.inheritancePolicy
+					: "project";
+				const requestedPolicy = ["clean", "analysis"].includes(options.inheritancePolicy)
+					? options.inheritancePolicy
+					: "project";
+				if (entryPolicy !== requestedPolicy) continue;
+				if (entryWorkstreamId !== workstreamId) continue;
+				previousState = entry.details.researchState;
+				previousCompactionEntryId = entry.id;
+				previousProjectRevision = Number.isInteger(entry.details.projectRevision)
+					? entry.details.projectRevision
+					: undefined;
+				previousCompactionTimestamp = entry.timestamp ?? entry.details.generatedAt ?? undefined;
+				previousCompactionSessionId = entry.details.sessionId ?? undefined;
+			}
 		}
 	}
 
@@ -381,6 +417,9 @@ export function collectResearchEvidence(branchEntries, sessionId, firstKeptEntry
 		previousState,
 		previousCompactionEntryId,
 		previousProjectRevision,
+		previousCompactionTimestamp,
+		previousCompactionSessionId,
+		latestCompactionWorkstreamId,
 		sourceCatalog,
 		sourceCatalogCount: catalogCandidates.length,
 		validRefs,
@@ -424,12 +463,26 @@ export function mergeProjectRuntimeEvidence(evidence, runtimeSnapshot, options =
 			evidence.previousProjectRevision = runtimeSnapshot.projectState.revision ?? 0;
 			evidence.previousProjectStateEntryId = runtimeSnapshot.projectState.source?.entryId ?? evidence.previousProjectStateEntryId;
 		}
-	} else if (!evidence.previousState) {
+	} else {
 		const ws = (runtimeSnapshot?.workstreams ?? []).find(
 			(item) => normalizeWorkstreamId(item?.id ?? item?.workstreamId, null) === workstreamId,
 		);
 		const wsPreviousState = workstreamMemoryAsPreviousState(ws, runtimeSnapshot);
-		if (wsPreviousState) {
+		const wsUpdatedAtMs = parseTimestampMs(ws?.updatedAt ?? ws?.source?.generatedAt);
+		const localCompactMs = parseTimestampMs(evidence.previousCompactionTimestamp);
+		const sameLocalCompaction = Boolean(
+			evidence.previousCompactionEntryId
+			&& ws?.source?.entryId === evidence.previousCompactionEntryId
+			&& (!ws?.sessionId || !evidence.previousCompactionSessionId || ws.sessionId === evidence.previousCompactionSessionId)
+			&& (!ws?.goal || ws.goal === evidence.previousState?.researchQuestion)
+		);
+		const ledgerIsNewer = Boolean(
+			evidence.previousState
+			&& !sameLocalCompaction
+			&& wsUpdatedAtMs !== null
+			&& (localCompactMs === null || wsUpdatedAtMs > localCompactMs)
+		);
+		if ((!evidence.previousState || ledgerIsNewer) && wsPreviousState) {
 			evidence.previousState = wsPreviousState;
 			evidence.previousProjectRevision = Number.isInteger(ws?.source?.basedOnRevision)
 				? ws.source.basedOnRevision

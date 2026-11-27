@@ -538,8 +538,9 @@ async function main() {
 					const from = await registerCodexRuntimeJob(runtime, job);
 					const discussion = await createRuntimeMessage(runtime, {
 						type: "notify", from, to: RESEARCH_LEADER_ACTOR_ID,
+						workstreamId: job.workstreamId ?? undefined,
 						body: sourceField(args.question, 4000, "Discussion"),
-						metadata: { kind: "research_discussion", audience: args.audience ?? "leader", jobId: job.id, workspaceKey: job.workspaceKey },
+						metadata: { kind: "research_discussion", audience: args.audience ?? "leader", jobId: job.id, workspaceKey: job.workspaceKey, workstreamId: job.workstreamId ?? null },
 					});
 					send({ id: message.id, result: { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ messageId: discussion.id, status: "queued", replyTo: from }) }] } });
 					return;

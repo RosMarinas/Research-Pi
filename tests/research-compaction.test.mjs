@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
+import { mkdtemp as mkdtempAsync, mkdir as mkdirAsync, rm as rmAsync } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { setImmediate } from 'node:timers/promises';
 import { AgentSession } from '../node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js';
 import { isContextOverflow } from '../node_modules/@earendil-works/pi-ai/dist/utils/overflow.js';
@@ -321,4 +324,264 @@ test('adopted object artifact pointer ({ name, path, origin }) is preserved in c
  assert.match(imported.artifacts[0], /eval_metrics/);
  assert.match(imported.artifacts[0], /outputs\/continuous_training\/step1320\/eval\.json/);
  assert.match(imported.artifacts[0], /continuous_training\/ct-step1320/);
+});
+
+test('P1-3(a): default with no baseline does not receive paper preparation.previousSummary in compaction prompt', async (t) => {
+ const root = await mkdtempAsync(join(tmpdir(), 'pi-compact-p1-3-'));
+ t.after(() => rmAsync(root, { recursive: true, force: true }));
+ const runtimeRoot = join(root, 'runtime');
+ const cwd = join(root, 'project');
+ await mkdirAsync(cwd);
+ const priorRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+ process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+ t.after(() => {
+  if (priorRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+  else process.env.RESEARCH_PI_RUNTIME_DIR = priorRuntimeDir;
+ });
+
+ const { initializeResearchRuntime } = await import('../.pi/lib/research-runtime.mjs');
+ await initializeResearchRuntime(cwd, { sessionId: 'leader-p1-3' }, { runtimeRoot });
+
+ const handlers = new Map();
+ researchCompaction({
+  on(name, handler) { handlers.set(name, handler); },
+  registerCommand() {},
+ });
+
+ const prompts = [];
+ const validCompactionResponse = {
+  projectBrief: { overview: 'Overview', finalGoal: 'Goal', overallApproach: 'Approach', userPriorities: [], previousPhases: [] },
+  researchQuestion: 'Default question',
+  currentClaim: 'Default claim',
+  hypotheses: [],
+  observations: [],
+  decisions: [],
+  unresolvedConfounders: [],
+  openQuestions: [],
+  nextExperiment: { question: 'Next', intervention: 'echo ok', distinguishingOutcomes: [], validityChecks: [] },
+  criticalContext: [],
+ };
+ const ctx = {
+  cwd,
+  model,
+  hasUI: false,
+  ui: { notify() {} },
+  sessionManager: { getSessionId: () => 'leader-p1-3' },
+  modelRegistry: {
+   async complete(_model, req) {
+    prompts.push(req.messages[0].content[0].text);
+    return {
+     stopReason: 'stop',
+     usage: { input: 10, output: 10, totalTokens: 20 },
+     content: [{ type: 'toolCall', name: 'submit_research_state', arguments: validCompactionResponse }],
+    };
+   },
+  },
+ };
+
+ const branchEntries = [
+  { id: 'u1', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'start' }] } },
+  { id: 'ws-paper', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'paper' } },
+  {
+   id: 'cmp-paper-legacy',
+   type: 'compaction',
+   summary: 'PAPER SECRET SUMMARY',
+   details: {
+    kind: RESEARCH_COMPACTION_KIND,
+    version: RESEARCH_COMPACTION_VERSION,
+    workstreamId: 'paper',
+    researchState: { researchQuestion: 'Paper question', currentClaim: 'Paper claim' },
+   },
+  },
+  { id: 'ws-default', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'default' } },
+  { id: 'u2', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'default work' }] } },
+ ];
+
+ await handlers.get('session_before_compact')({
+  branchEntries,
+  customInstructions: '',
+  reason: 'manual',
+  signal: new AbortController().signal,
+  preparation: {
+   previousSummary: 'PAPER SECRET SUMMARY',
+   firstKeptEntryId: 'u2',
+   tokensBefore: 5000,
+   messagesToSummarize: [{ role: 'user', content: [{ type: 'text', text: 'default work' }] }],
+   turnPrefixMessages: [],
+   settings: { keepRecentTokens: 1000 },
+   fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+  },
+ }, ctx);
+
+ assert.equal(prompts.length, 1);
+ assert.doesNotMatch(prompts[0], /PAPER SECRET SUMMARY/);
+
+ // Also when the latest compaction in branchEntries is a legacy Pi compaction after ws-paper (without details.workstreamId).
+ const legacyPaperBranch = [
+  { id: 'u1', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'start' }] } },
+  { id: 'ws-paper', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'paper' } },
+  { id: 'cmp-paper-raw', type: 'compaction', summary: 'PAPER LEGACY RAW SUMMARY' },
+  { id: 'ws-default', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'default' } },
+  { id: 'u2', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'default work' }] } },
+ ];
+ await handlers.get('session_before_compact')({
+  branchEntries: legacyPaperBranch,
+  customInstructions: '',
+  reason: 'manual',
+  signal: new AbortController().signal,
+  preparation: {
+   previousSummary: 'PAPER LEGACY RAW SUMMARY',
+   firstKeptEntryId: 'u2',
+   tokensBefore: 5000,
+   messagesToSummarize: [{ role: 'user', content: [{ type: 'text', text: 'default work' }] }],
+   turnPrefixMessages: [],
+   settings: { keepRecentTokens: 1000 },
+   fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+  },
+ }, ctx);
+ assert.equal(prompts.length, 2);
+ assert.doesNotMatch(prompts[1], /PAPER LEGACY RAW SUMMARY/);
+
+ // Same-workstream legacy Pi compaction without researchState still provides legacyPreviousSummary.
+ const legacyDefaultBranch = [
+  { id: 'u1', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'start' }] } },
+  { id: 'cmp-default-raw', type: 'compaction', summary: 'DEFAULT LEGACY SUMMARY' },
+  { id: 'u2', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'default work' }] } },
+ ];
+ await handlers.get('session_before_compact')({
+  branchEntries: legacyDefaultBranch,
+  customInstructions: '',
+  reason: 'manual',
+  signal: new AbortController().signal,
+  preparation: {
+   previousSummary: 'DEFAULT LEGACY SUMMARY',
+   firstKeptEntryId: 'u2',
+   tokensBefore: 5000,
+   messagesToSummarize: [{ role: 'user', content: [{ type: 'text', text: 'default work' }] }],
+   turnPrefixMessages: [],
+   settings: { keepRecentTokens: 1000 },
+   fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+  },
+ }, ctx);
+ assert.equal(prompts.length, 3);
+ assert.match(prompts[2], /DEFAULT LEGACY SUMMARY/);
+});
+
+test('P1-3(b): legacy compaction without details.workstreamId after a paper switch entry is attributed to paper, not default', () => {
+ const paperState = {
+  projectBrief: { overview: 'Paper', finalGoal: 'Submit', overallApproach: 'Write', userPriorities: [], previousPhases: [] },
+  researchQuestion: 'Legacy paper question',
+  currentClaim: 'Legacy paper claim',
+  hypotheses: [],
+  observations: [],
+  decisions: [],
+  unresolvedConfounders: [],
+  openQuestions: [],
+  nextExperiment: { question: 'Build PDF', intervention: 'make pdf', distinguishingOutcomes: [], validityChecks: [] },
+  criticalContext: [],
+ };
+ const branchEntries = [
+  { id: 'u1', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'start' }] } },
+  { id: 'ws-paper', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'paper' } },
+  {
+   id: 'cmp-legacy-paper',
+   type: 'compaction',
+   timestamp: '2026-11-27T10:00:00.000Z',
+   details: {
+    kind: RESEARCH_COMPACTION_KIND,
+    version: RESEARCH_COMPACTION_VERSION,
+    projectRevision: 2,
+    researchState: paperState,
+   },
+  },
+  { id: 'ws-default', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'default' } },
+ ];
+
+ const defaultEv = collectResearchEvidence(branchEntries, 's1', 'u1', { workstreamId: 'default' });
+ assert.equal(defaultEv.previousState, undefined);
+ assert.equal(defaultEv.previousCompactionEntryId, undefined);
+ assert.equal(defaultEv.latestCompactionWorkstreamId, 'paper');
+
+ const paperEv = collectResearchEvidence(branchEntries, 's1', 'u1', { workstreamId: 'paper' });
+ assert.equal(paperEv.previousCompactionEntryId, 'cmp-legacy-paper');
+ assert.equal(paperEv.previousState.researchQuestion, 'Legacy paper question');
+});
+
+test('P1-3(c): A->B->A prefers B newer ledger workstream memory over A older local compaction while preserving same-session sequential compactions', () => {
+ const oldPaperState = {
+  projectBrief: { overview: 'Paper', finalGoal: 'Submit', overallApproach: 'Write', userPriorities: [], previousPhases: [] },
+  researchQuestion: 'Old A paper goal',
+  currentClaim: 'Old A paper claim',
+  hypotheses: [{ id: 'H-paper', statement: 'Keep full hypothesis when same compaction', status: 'active', predictions: [], rationale: '', evidenceRefs: [] }],
+  observations: [],
+  decisions: [],
+  unresolvedConfounders: [],
+  openQuestions: [],
+  nextExperiment: { question: 'Old A step', intervention: 'echo old', distinguishingOutcomes: [], validityChecks: [] },
+  criticalContext: [],
+ };
+ const branchEntries = [
+  { id: 'u1', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'paper' }] } },
+  { id: 'ws-paper', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'paper' } },
+  {
+   id: 'cmp-a-paper',
+   type: 'compaction',
+   timestamp: '2026-11-27T10:00:00.000Z',
+   details: {
+    kind: RESEARCH_COMPACTION_KIND,
+    version: RESEARCH_COMPACTION_VERSION,
+    generatedAt: '2026-11-27T10:00:00.000Z',
+    sessionId: 'session-a',
+    projectRevision: 4,
+    workstreamId: 'paper',
+    researchState: oldPaperState,
+   },
+  },
+ ];
+
+ const evFromA = collectResearchEvidence(branchEntries, 'session-a', 'u1', { workstreamId: 'paper' });
+ assert.equal(evFromA.previousCompactionTimestamp, '2026-11-27T10:00:00.000Z');
+ assert.equal(evFromA.previousCompactionSessionId, 'session-a');
+
+ const mergedWithNewerB = mergeProjectRuntimeEvidence(evFromA, {
+  revision: 4,
+  projectState: { revision: 4, state: { projectBrief: oldPaperState.projectBrief } },
+  workstreams: [
+   {
+    id: 'paper',
+    goal: 'New B paper goal',
+    nextStep: 'Check B figures',
+    summary: 'B updated section 4 in ledger',
+    openQuestions: ['Should B add Table 2?'],
+    updatedAt: '2026-11-27T11:00:00.000Z',
+    sessionId: 'session-b',
+    source: { sessionId: 'session-b', entryId: 'cmp-b-paper', generatedAt: '2026-11-27T11:00:00.000Z', basedOnRevision: 4 },
+   },
+  ],
+  evidence: [],
+  transitions: [],
+ }, { workstreamId: 'paper' });
+ assert.equal(mergedWithNewerB.previousState.researchQuestion, 'New B paper goal');
+ assert.equal(mergedWithNewerB.previousState.currentClaim, 'B updated section 4 in ledger');
+ assert.deepEqual(mergedWithNewerB.previousState.openQuestions, ['Should B add Table 2?']);
+
+ // Same session A compacting again (ledger updatedAt is slightly later from committing cmp-a-paper itself) keeps full local state.
+ const evSameSession = collectResearchEvidence(branchEntries, 'session-a', 'u1', { workstreamId: 'paper' });
+ const mergedSameSession = mergeProjectRuntimeEvidence(evSameSession, {
+  revision: 4,
+  workstreams: [
+   {
+    id: 'paper',
+    goal: 'Old A paper goal',
+    summary: 'Old A paper claim',
+    updatedAt: '2026-11-27T10:00:00.150Z',
+    sessionId: 'session-a',
+    source: { sessionId: 'session-a', entryId: 'cmp-a-paper', generatedAt: '2026-11-27T10:00:00.000Z', basedOnRevision: 4 },
+   },
+  ],
+  evidence: [],
+  transitions: [],
+ }, { workstreamId: 'paper' });
+ assert.equal(mergedSameSession.previousState.researchQuestion, 'Old A paper goal');
+ assert.equal(mergedSameSession.previousState.hypotheses.length, 1);
 });

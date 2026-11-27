@@ -548,3 +548,115 @@ test('subagent job records, publicJob/publicJobView, rehydrate, and queueSubagen
  // Codex publicJobView preserves workstreamId too.
  assert.equal(publicJobView({ id: 'codex-1', status: 'running', mode: 'executor', workstreamId: 'experiments' }).workstreamId, 'experiments');
 });
+
+test('P2-1: Pi message_leader notify inherits workstreamId from RESEARCH_PI_SUBAGENT and does not wake paper', async t => {
+ const root = await fixture(t), stateRoot = join(root, 'state'), cwd = join(root, 'project');
+ await mkdir(cwd);
+ const priorSubagentEnv = process.env.RESEARCH_PI_SUBAGENT;
+ process.env.RESEARCH_PI_SUBAGENT = JSON.stringify({
+  id: 'pi-exp-notify-job', actorId: 'pi:exp-worker', role: 'executor', stateRoot, workstreamId: 'experiments',
+ });
+ t.after(() => {
+  if (priorSubagentEnv === undefined) delete process.env.RESEARCH_PI_SUBAGENT;
+  else process.env.RESEARCH_PI_SUBAGENT = priorSubagentEnv;
+ });
+
+ const handlers = new Map(), tools = new Map(), commands = new Map();
+ const pi = {
+  on(name, handler) { handlers.set(name, [...handlers.get(name) ?? [], handler]); },
+  registerTool(tool) { tools.set(tool.name, tool); },
+  registerCommand(name, command) { commands.set(name, command); },
+ };
+ const runtime = await initializeResearchRuntime(cwd, { sessionId: 'leader' }, { runtimeRoot: join(stateRoot, 'runtime/projects') });
+ subagentConversationExtension(pi, { stateRoot, id: 'pi-exp-notify-job', actorId: 'pi:exp-worker', isObserved: () => false });
+ t.after(async () => { for (const handler of handlers.get('session_shutdown') ?? []) await handler(); });
+ const ctx = { cwd, ui: { setStatus() {}, notify() {} } };
+ for (const handler of handlers.get('session_start') ?? []) await handler({}, ctx);
+
+ await tools.get('message_leader').execute('progress', { message: 'Epoch 3 checkpoint saved.' });
+ const snapshot = await readRuntimeSnapshot(runtime);
+ assert.equal(snapshot.messages.length, 1);
+ assert.equal(snapshot.messages[0].workstreamId, 'experiments');
+ assert.equal(snapshot.messages[0].metadata.workstreamId, 'experiments');
+
+ const paperPlan = planLeaderMailboxBatch(snapshot.messages, { activeWorkstreamId: 'paper', wakeOnly: true });
+ assert.equal(paperPlan.shouldWake, false);
+ assert.deepEqual(paperPlan.deliverableMessages, []);
+ assert.deepEqual(paperPlan.deferredOtherWorkstreamMessages.map(m => m.id), [snapshot.messages[0].id]);
+});
+
+test('P2-1: Codex research_discussion (consult_research_pi) inherits job.workstreamId and does not wake paper', async t => {
+ const { writeFile, chmod } = await import('node:fs/promises');
+ const { execFile } = await import('node:child_process');
+ const { promisify } = await import('node:util');
+ const execFileAsync = promisify(execFile);
+
+ const root = await fixture(t), cwd = join(root, 'project'), runtimeRoot = join(root, 'runtime');
+ const jobRoot = join(root, 'codex-jobs'), jobId = 'codex-20261127T000000Z-a1b2c3d4', jobDir = join(jobRoot, jobId);
+ await mkdir(cwd);
+ await mkdir(jobDir, { recursive: true });
+ const runtime = await initializeResearchRuntime(cwd, { sessionId: 'leader' }, { runtimeRoot });
+
+ const fakeCodexPath = join(root, 'fake-codex.mjs');
+ await writeFile(fakeCodexPath, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
+let threadId = 'thread-ws-1', turnId = 'turn-ws-1', sentTool = false;
+rl.on('line', (line) => {
+ if (!line.trim()) return;
+ const msg = JSON.parse(line);
+ if (msg.method === 'initialize') { send({ id: msg.id, result: {} }); return; }
+ if (msg.method === 'thread/start') { send({ id: msg.id, result: { thread: { id: threadId } } }); return; }
+ if (msg.method === 'turn/start') {
+  send({ id: msg.id, result: { turn: { id: turnId } } });
+  setTimeout(() => {
+   send({ method: 'item/tool/call', id: 'tool-consult-1', params: {
+    threadId, turnId, tool: 'consult_research_pi',
+    arguments: { audience: 'leader', question: 'Experiments observation: rank 32 converged faster.' },
+   } });
+   sentTool = true;
+  }, 20);
+  return;
+ }
+ if (sentTool && msg.id === 'tool-consult-1') {
+  send({ method: 'item/agentMessage/delta', params: { itemId: 'msg-1', delta: 'Discussion queued.' } });
+  send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+ }
+});
+`);
+ await chmod(fakeCodexPath, 0o755);
+
+ const jobRecord = {
+  version: 5, id: jobId, actorId: 'codex:ws-discussion', actionId: `action:${jobId}`,
+  status: 'starting', mode: 'advisor', role: 'advisor', cwd,
+  workspaceRoot: runtime.workspaceRoot, workspaceKey: runtime.workspaceKey,
+  projectKey: runtime.projectKey, branchId: runtime.branchId, runtimeRoot,
+  workstreamId: 'experiments',
+ };
+ const schemaPath = join(jobDir, 'schema.json');
+ await writeFile(schemaPath, JSON.stringify({ type: 'object', properties: { summary: { type: 'string' } } }));
+ const requestRecord = {
+  version: 5, jobId, mode: 'advisor', role: 'advisor', cwd, boundaryRoot: cwd,
+  workspaceRoot: runtime.workspaceRoot, workspaceKey: runtime.workspaceKey,
+  projectKey: runtime.projectKey, branchId: runtime.branchId, runtimeRoot,
+  workstreamId: 'experiments', actorId: 'codex:ws-discussion', actionId: `action:${jobId}`,
+  prompt: 'Check convergence.', codexBin: fakeCodexPath, schemaPath, sandbox: 'read-only',
+  workerInstanceId: 'worker-ws-1', skipSandboxPreflight: true,
+ };
+ await writeFile(join(jobDir, 'job.json'), JSON.stringify(jobRecord));
+ await writeFile(join(jobDir, 'request.json'), JSON.stringify(requestRecord));
+
+ const workerPath = new URL('../.pi/lib/codex-job-worker.mjs', import.meta.url).pathname;
+ await execFileAsync(process.execPath, [workerPath, '--job-dir', jobDir], { timeout: 15_000 });
+
+ const snapshot = await readRuntimeSnapshot(runtime);
+ const discussion = snapshot.messages.find(m => m.metadata?.kind === 'research_discussion');
+ assert.ok(discussion, 'research_discussion message should be recorded');
+ assert.equal(discussion.workstreamId, 'experiments');
+ assert.equal(discussion.metadata.workstreamId, 'experiments');
+
+ const paperPlan = planLeaderMailboxBatch(snapshot.messages, { activeWorkstreamId: 'paper', wakeOnly: true });
+ assert.equal(paperPlan.shouldWake, false);
+ assert.ok(paperPlan.deferredOtherWorkstreamMessages.some(m => m.id === discussion.id));
+});
