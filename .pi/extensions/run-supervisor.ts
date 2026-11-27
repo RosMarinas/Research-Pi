@@ -143,7 +143,7 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 						workstreamId: params.workstreamId,
 						projectKey: runtime.projectKey,
 					})
-					: supervisor.list({
+					: await supervisor.listAll({
 						status: params.status,
 						kind: params.kind,
 						workstreamId: params.workstreamId,
@@ -189,6 +189,12 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 					workspaceKey: runtime.workspaceKey,
 				});
 				const cancelled = await supervisor.cancel(params.id);
+				if (!cancelled) {
+					throw new Error(`Watch ${params.id} is no longer active or was not found`);
+				}
+				if (cancelled.status !== "cancelled") {
+					throw new Error(`Watch ${params.id} already settled with status ${cancelled.status} and cannot be cancelled`);
+				}
 				return {
 					content: [{ type: "text", text: `Cancelled watch ${cancelled.id} (${cancelled.label}).` }],
 					details: { action: "cancel", watch: cancelled },

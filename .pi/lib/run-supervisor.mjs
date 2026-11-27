@@ -254,6 +254,7 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 		),
 	];
 
+	let sawOnceOnlyGrant = false;
 	for (const capSessionId of sessionIds) {
 		let capabilityContext;
 		try {
@@ -266,12 +267,18 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 			continue;
 		}
 		const grants = await listCapabilityGrants(capabilityContext).catch(() => []);
-		const matched = grants.find(
-			(grant) =>
-				grant?.kind === "external-read" &&
-				(grant.directory ? isWithinRoot(grant.target, info.resolvedPath) : grant.target === info.resolvedPath),
+		const matchesTarget = (grant) =>
+			grant?.kind === "external-read" &&
+			(grant.directory ? isWithinRoot(grant.target, info.resolvedPath) : grant.target === info.resolvedPath);
+		const persistentGrant = grants.find(
+			(grant) => matchesTarget(grant) && (grant.scope === "session" || grant.scope === "project"),
 		);
-		if (!matched) continue;
+		if (!persistentGrant) {
+			if (grants.some((grant) => matchesTarget(grant) && grant.scope === "once")) {
+				sawOnceOnlyGrant = true;
+			}
+			continue;
+		}
 		try {
 			await prepareCapabilityRequest(capabilityContext, { kind: "external-read", path: candidate });
 		} catch (error) {
@@ -282,7 +289,14 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 				};
 			}
 		}
-		return { allowed: true, grant: matched };
+		return { allowed: true, grant: persistentGrant };
+	}
+
+	if (sawOnceOnlyGrant) {
+		return {
+			allowed: false,
+			reason: `Read authorization denied for ${info.resolvedPath}: continuous file watches require a "session" or "project" external-read grant, not scope="once".`,
+		};
 	}
 
 	return {
@@ -456,31 +470,30 @@ export function createRunSupervisor(options = {}) {
 		}
 	};
 
-	const persistWatchChanges = ({ upserts = [], removeIds = [] } = {}) => {
-		const upsertSnapshots = upserts.filter(shouldPersistWatch).map(serializePersistedWatch);
-		const implicitRemoves = upserts.filter((watch) => !shouldPersistWatch(watch)).map((watch) => watch.id);
-		const deletes = new Set([...removeIds, ...implicitRemoves]);
-		if (!upsertSnapshots.length && !deletes.size) return persistChain;
-		const write = async () => {
+	const readMergedPersistedMap = async () => {
+		const existing = await readPersistedRecords();
+		const merged = new Map();
+		for (const item of existing) {
+			if (item && typeof item === "object" && item.id) {
+				merged.set(item.id, item);
+			}
+		}
+		return merged;
+	};
+
+	const writePersistedMap = async (merged) => {
+		const payload = JSON.stringify({ version: 1, watches: [...merged.values()] }, null, 2);
+		const temporary = `${watchesPath}.${process.pid}.${randomUUID()}.tmp`;
+		await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600 });
+		await rename(temporary, watchesPath);
+	};
+
+	const withPersistedWatchesLock = (operation) => {
+		const run = async () => {
 			await mkdir(dirname(watchesPath), { recursive: true, mode: 0o700 });
-			await withOwnerFileLock(lockPath, async () => {
-				const existing = await readPersistedRecords();
-				const merged = new Map();
-				for (const item of existing) {
-					if (item && typeof item === "object" && item.id) {
-						merged.set(item.id, item);
-					}
-				}
-				for (const id of deletes) {
-					merged.delete(id);
-				}
-				for (const record of upsertSnapshots) {
-					merged.set(record.id, record);
-				}
-				const payload = JSON.stringify({ version: 1, watches: [...merged.values()] }, null, 2);
-				const temporary = `${watchesPath}.${process.pid}.${randomUUID()}.tmp`;
-				await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600 });
-				await rename(temporary, watchesPath);
+			return await withOwnerFileLock(lockPath, async () => {
+				const merged = await readMergedPersistedMap();
+				return await operation(merged);
 			}, {
 				attempts: 250,
 				waitMs: 15,
@@ -488,8 +501,9 @@ export function createRunSupervisor(options = {}) {
 				timeoutMessage: `Timed out acquiring run-supervisor watches lock: ${lockPath}`,
 			});
 		};
-		persistChain = persistChain.then(write, write);
-		return persistChain;
+		const next = persistChain.then(run, run);
+		persistChain = next.then(() => undefined, () => undefined);
+		return next;
 	};
 
 	const stopTimer = () => {
@@ -768,16 +782,28 @@ export function createRunSupervisor(options = {}) {
 
 			if (outcome.settled) {
 				if (disposed || watch.status !== "watching") continue;
-				watch.status = outcome.status;
-				watch.settledAt = new Date(checkMs).toISOString();
-				watch.summary = outcome.summary;
-				watch.deliveryState = "pending";
-				newlySettled.push(watch);
+				const settledIso = new Date(checkMs).toISOString();
+				const claimed = await withPersistedWatchesLock(async (merged) => {
+					if (disposed || watch.status !== "watching") return false;
+					const diskRecord = merged.get(watch.id);
+					if (!diskRecord || diskRecord.status !== "watching") {
+						watch.deliveryState = null;
+						if (!diskRecord) watch.status = "cancelled";
+						watches.delete(watch.id);
+						return false;
+					}
+					watch.status = outcome.status;
+					watch.settledAt = settledIso;
+					watch.summary = outcome.summary;
+					watch.deliveryState = "pending";
+					merged.set(watch.id, serializePersistedWatch(watch));
+					await writePersistedMap(merged);
+					return true;
+				});
+				if (claimed) {
+					newlySettled.push(watch);
+				}
 			}
-		}
-
-		if (newlySettled.length) {
-			await persistWatchChanges({ upserts: newlySettled });
 		}
 
 		const pendingDelivery = [...watches.values()].filter(
@@ -790,6 +816,13 @@ export function createRunSupervisor(options = {}) {
 
 		for (const watch of pendingDelivery) {
 			if (disposed || watch.status === "cancelled" || watch.deliveryState !== "pending") continue;
+			const persistedNow = await readPersistedRecords();
+			const diskEntry = persistedNow.find((item) => item?.id === watch.id);
+			if (!diskEntry || diskEntry.status === "cancelled" || diskEntry.deliveryState !== "pending") {
+				watch.deliveryState = null;
+				watches.delete(watch.id);
+				continue;
+			}
 			const snapshot = publicWatch(watch);
 			if (onSettled) {
 				try {
@@ -797,17 +830,30 @@ export function createRunSupervisor(options = {}) {
 					watch.deliveryState = "delivered";
 					watch.lastError = null;
 					watch.updatedAt = new Date(clock()).toISOString();
-					await persistWatchChanges({ removeIds: [watch.id] });
+					await withPersistedWatchesLock(async (merged) => {
+						if (merged.delete(watch.id)) {
+							await writePersistedMap(merged);
+						}
+					});
 				} catch (error) {
 					watch.deliveryState = "pending";
 					watch.lastError = error instanceof Error ? error.message : String(error);
 					watch.updatedAt = new Date(clock()).toISOString();
-					await persistWatchChanges({ upserts: [watch] });
+					await withPersistedWatchesLock(async (merged) => {
+						if (merged.has(watch.id)) {
+							merged.set(watch.id, serializePersistedWatch(watch));
+							await writePersistedMap(merged);
+						}
+					});
 				}
 			} else {
 				watch.deliveryState = "delivered";
 				watch.updatedAt = new Date(clock()).toISOString();
-				await persistWatchChanges({ removeIds: [watch.id] });
+				await withPersistedWatchesLock(async (merged) => {
+					if (merged.delete(watch.id)) {
+						await writePersistedMap(merged);
+					}
+				});
 			}
 		}
 
@@ -842,8 +888,17 @@ export function createRunSupervisor(options = {}) {
 		if (!auth.allowed) {
 			throw new Error(auth.reason);
 		}
-		watches.set(watch.id, watch);
-		await persistWatchChanges({ upserts: [watch] });
+		await withPersistedWatchesLock(async (merged) => {
+			if (disposed) throw new Error("Run supervisor has been disposed");
+			if (watches.has(watch.id) || merged.has(watch.id)) {
+				throw new Error(`Watch ${watch.id} already exists`);
+			}
+			if (shouldPersistWatch(watch)) {
+				merged.set(watch.id, serializePersistedWatch(watch));
+				await writePersistedMap(merged);
+			}
+			watches.set(watch.id, watch);
+		});
 		ensureTimer();
 		return publicWatch(watch);
 	};
@@ -858,27 +913,41 @@ export function createRunSupervisor(options = {}) {
 	};
 
 	const listAll = async (filter = {}) => {
-		const byId = new Map();
-		for (const watch of watches.values()) {
-			if (matchesWatchFilter(watch, filter)) {
-				byId.set(watch.id, publicWatch(watch));
-			}
-		}
 		const persisted = await readPersistedRecords();
 		const nowMs = clock();
+		const persistedById = new Map();
 		for (const item of persisted) {
-			if (!item || typeof item !== "object" || !item.id || byId.has(item.id) || watches.has(item.id)) continue;
+			if (!item || typeof item !== "object" || !item.id) continue;
 			try {
 				const watch = buildWatchRecord({
 					...item,
 					createdAtMs: item.createdAt ? Date.parse(item.createdAt) : nowMs,
 					deadlineMs: item.deadlineAt ? Date.parse(item.deadlineAt) : undefined,
 				}, nowMs);
-				if (matchesWatchFilter(watch, filter)) {
-					byId.set(watch.id, publicWatch(watch));
-				}
+				persistedById.set(watch.id, watch);
 			} catch {
 				// Skip malformed persisted watch records.
+			}
+		}
+
+		const byId = new Map();
+		for (const watch of watches.values()) {
+			const diskWatch = persistedById.get(watch.id);
+			if (diskWatch) {
+				if (matchesWatchFilter(diskWatch, filter)) {
+					byId.set(diskWatch.id, publicWatch(diskWatch));
+				}
+				continue;
+			}
+			if (watch.status === "watching" || watch.deliveryState === "pending") continue;
+			if (matchesWatchFilter(watch, filter)) {
+				byId.set(watch.id, publicWatch(watch));
+			}
+		}
+		for (const watch of persistedById.values()) {
+			if (byId.has(watch.id)) continue;
+			if (matchesWatchFilter(watch, filter)) {
+				byId.set(watch.id, publicWatch(watch));
 			}
 		}
 		return [...byId.values()];
@@ -886,18 +955,64 @@ export function createRunSupervisor(options = {}) {
 
 	const cancel = async (id) => {
 		const normalized = normalizeWatchId(id);
-		const watch = watches.get(normalized);
-		if (!watch) return null;
-		if (watch.status !== "watching") return publicWatch(watch);
-		const nowIso = new Date(clock()).toISOString();
-		watch.status = "cancelled";
-		watch.deliveryState = null;
-		watch.updatedAt = nowIso;
-		watch.settledAt = nowIso;
-		watch.summary = `${watch.label} cancelled.`;
-		await persistWatchChanges({ removeIds: [watch.id] });
+		const result = await withPersistedWatchesLock(async (merged) => {
+			const localWatch = watches.get(normalized);
+			const diskRecord = merged.get(normalized);
+			if (!diskRecord) {
+				if (localWatch && localWatch.status !== "watching") {
+					return publicWatch(localWatch);
+				}
+				if (localWatch) {
+					localWatch.status = "cancelled";
+					localWatch.deliveryState = null;
+					watches.delete(normalized);
+				}
+				return null;
+			}
+			if (diskRecord.status !== "watching") {
+				if (localWatch && localWatch.status === "watching") {
+					localWatch.deliveryState = null;
+					watches.delete(normalized);
+				}
+				try {
+					const settledWatch = buildWatchRecord({
+						...diskRecord,
+						createdAtMs: diskRecord.createdAt ? Date.parse(diskRecord.createdAt) : clock(),
+						deadlineMs: diskRecord.deadlineAt ? Date.parse(diskRecord.deadlineAt) : undefined,
+					}, clock());
+					return publicWatch(settledWatch);
+				} catch {
+					return { ...diskRecord };
+				}
+			}
+
+			const nowIso = new Date(clock()).toISOString();
+			merged.delete(normalized);
+			await writePersistedMap(merged);
+
+			if (localWatch) {
+				localWatch.status = "cancelled";
+				localWatch.deliveryState = null;
+				localWatch.updatedAt = nowIso;
+				localWatch.settledAt = nowIso;
+				localWatch.summary = `${localWatch.label} cancelled.`;
+				return publicWatch(localWatch);
+			}
+
+			const cancelledWatch = buildWatchRecord({
+				...diskRecord,
+				createdAtMs: diskRecord.createdAt ? Date.parse(diskRecord.createdAt) : clock(),
+				deadlineMs: diskRecord.deadlineAt ? Date.parse(diskRecord.deadlineAt) : undefined,
+			}, clock());
+			cancelledWatch.status = "cancelled";
+			cancelledWatch.deliveryState = null;
+			cancelledWatch.updatedAt = nowIso;
+			cancelledWatch.settledAt = nowIso;
+			cancelledWatch.summary = `${cancelledWatch.label} cancelled.`;
+			return publicWatch(cancelledWatch);
+		});
 		if (!hasPendingWork()) stopTimer();
-		return publicWatch(watch);
+		return result;
 	};
 
 	const rehydrate = async (scope) => {
