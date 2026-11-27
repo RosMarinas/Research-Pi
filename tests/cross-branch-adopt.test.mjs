@@ -329,3 +329,86 @@ test("research_branch_history branch='*' and import_research_evidence extension 
 	assert.equal(adopted.details.artifacts.length, 2);
 	assert.match(adopted.content[0].text, /2 artifact pointer/);
 });
+
+test("importResearchEvidence throws explicit overflow error when merged artifacts exceed 8", async (t) => {
+	const { main, ct } = await createTwoBranchFixture(t);
+	const sourceArtifacts = Array.from({ length: 8 }, (_, i) => `outputs/source/artifact-${i}.json`);
+	await recordRuntimeEvidence(ct, {
+		id: "ev-eight",
+		question: "Eight source artifacts",
+		observation: "Recorded 8 artifacts",
+		validityJudgment: "valid",
+		conclusion: "All 8 artifacts present",
+		contentFingerprint: "ev-eight-fp",
+		artifacts: sourceArtifacts,
+		source: { sessionId: "leader-ct" },
+	});
+
+	await assert.rejects(
+		importResearchEvidence(main, ct, {
+			sessionId: "leader-main",
+			evidenceId: "ev-eight",
+			reason: "Adding a 9th artifact should fail instead of silently dropping",
+			artifacts: [{ name: "new-extra", path: "outputs/extra/artifact-8.json" }],
+		}),
+		/9 artifact pointers, exceeding the limit of 8/,
+	);
+	assert.equal((await readRuntimeSnapshot(main)).evidence.length, 0);
+
+	// Updating metadata on one of the 8 existing paths keeps count at 8 and succeeds.
+	const updated = await importResearchEvidence(main, ct, {
+		sessionId: "leader-main",
+		evidenceId: "ev-eight",
+		reason: "Enrich existing artifact pointer without exceeding limit",
+		artifacts: [{ name: "primary", path: "outputs/source/artifact-0.json", kind: "metrics" }],
+	});
+	assert.equal(updated.artifacts.length, 8);
+	assert.equal(updated.artifacts[0].name, "primary");
+	assert.equal(updated.artifacts[0].kind, "metrics");
+});
+
+test("research_branch_history branch='*' returns all 7 active siblings while default readSiblingBranchSummaries caps at 6", async (t) => {
+	const { root, mainDir, main, runtimeRoot } = await createTwoBranchFixture(t);
+	const prior = process.env.RESEARCH_PI_RUNTIME_DIR;
+	process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+	t.after(() => {
+		if (prior === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+		else process.env.RESEARCH_PI_RUNTIME_DIR = prior;
+	});
+
+	const expectedNames = ["continuous_training"];
+	for (let i = 2; i <= 7; i += 1) {
+		const name = `sibling_${i}`;
+		const dir = join(root, name);
+		git(mainDir, "worktree", "add", "-b", name, dir);
+		await initializeResearchRuntime(dir, { sessionId: `leader-${name}` }, { runtimeRoot, name });
+		expectedNames.push(name);
+	}
+
+	const preview = await readSiblingBranchSummaries(main);
+	assert.equal(preview.length, 6);
+
+	const unlimitedNull = await readSiblingBranchSummaries(main, { maxBranches: null });
+	assert.equal(unlimitedNull.length, 7);
+
+	const unlimitedInf = await readSiblingBranchSummaries(main, { maxBranches: Infinity });
+	assert.equal(unlimitedInf.length, 7);
+
+	const tools = new Map();
+	const { default: branchExtension } = await import("../.pi/extensions/research-branches.ts");
+	branchExtension({ registerTool: (tool) => tools.set(tool.name, tool) });
+
+	const mainCtx = { cwd: mainDir, sessionManager: { getSessionId: () => "leader-main" } };
+	const overview = await tools.get("research_branch_history").execute(
+		"hist-all-7",
+		{ branch: "*" },
+		undefined,
+		undefined,
+		mainCtx,
+	);
+	assert.equal(overview.details.siblings.length, 7);
+	assert.deepEqual(
+		overview.details.siblings.map((s) => s.branchName).sort(),
+		[...expectedNames].sort(),
+	);
+});

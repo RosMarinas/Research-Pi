@@ -188,7 +188,10 @@ function mergeAdoptedArtifacts(sourceArtifacts, inputArtifacts, artifactOrigin) 
 			origin: existing?.origin ?? artifactOrigin,
 		});
 	}
-	return [...mergedByPath.values()].slice(0, MAX_ADOPTED_ARTIFACTS);
+	if (mergedByPath.size > MAX_ADOPTED_ARTIFACTS) {
+		throw new Error(`Adopted evidence would contain ${mergedByPath.size} artifact pointers, exceeding the limit of ${MAX_ADOPTED_ARTIFACTS}`);
+	}
+	return [...mergedByPath.values()];
 }
 
 export async function importResearchEvidence(target, source, input) {

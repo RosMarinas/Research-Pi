@@ -21,7 +21,7 @@ export default function (pi: ExtensionAPI) {
 			const current = await resolveResearchRuntime(ctx.cwd);
 			if (params.branch === "*") {
 				if (params.checkpointId) throw new Error("checkpointId cannot be combined with branch \"*\"");
-				const siblings = await readSiblingBranchSummaries(current);
+				const siblings = await readSiblingBranchSummaries(current, { maxBranches: null });
 				const result = {
 					projectKey: current.projectKey,
 					branchId: current.branchId ?? null,

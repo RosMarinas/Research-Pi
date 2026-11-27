@@ -99,7 +99,11 @@ function summarizeSibling(branch, snapshot) {
 
 export async function readSiblingBranchSummaries(runtime, { maxBranches = 6 } = {}) {
 	if (!runtime?.projectKey || !runtime?.projectDir) return [];
-	const limit = Number.isInteger(maxBranches) && maxBranches >= 0 ? maxBranches : 6;
+	const limit = maxBranches === null || maxBranches === Infinity
+		? Infinity
+		: Number.isInteger(maxBranches) && maxBranches >= 0
+			? maxBranches
+			: 6;
 	if (limit === 0) return [];
 	let branches;
 	try {
