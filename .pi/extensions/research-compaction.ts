@@ -22,6 +22,7 @@ import {
 } from "../lib/research-compact.mjs";
 import { readRuntimeSnapshot, resolveResearchRuntime, runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
 import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
+import { DEFAULT_WORKSTREAM_ID, resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
 
 import { reserveRuntimeCompaction } from "../lib/runtime-compaction-gate.mjs";
 
@@ -148,17 +149,20 @@ export default function (pi: ExtensionAPI) {
 			policy.softTriggerTokens = thresholds.softTokens;
 			policy.hardTriggerTokens = thresholds.hardTokens;
 			const sessionId = ctx.sessionManager.getSessionId();
+			const workstreamId = resolveSessionWorkstream(branchEntries);
 			const sessionEvidence = collectResearchEvidence(branchEntries, sessionId, preparation.firstKeptEntryId, {
 				inheritancePolicy,
 				projectedEntries: buildSessionProjection(branchEntries).entries,
+				workstreamId,
 			});
 			const evidence = inheritancePolicy === "clean"
 				? sessionEvidence
-				: mergeProjectRuntimeEvidence(sessionEvidence, runtimeSnapshot);
+				: mergeProjectRuntimeEvidence(sessionEvidence, runtimeSnapshot, { workstreamId });
 			const latestResearchCompaction = [...branchEntries].reverse().find((entry) =>
 				entry.type === "compaction"
 				&& entry.details?.kind === RESEARCH_COMPACTION_KIND
-				&& entry.details?.version === RESEARCH_COMPACTION_VERSION,
+				&& entry.details?.version === RESEARCH_COMPACTION_VERSION
+				&& (entry.details?.workstreamId ?? DEFAULT_WORKSTREAM_ID) === workstreamId,
 			);
 			const independentSessionSummary = inheritancePolicy === "project"
 				&& latestResearchCompaction?.type === "compaction"
@@ -252,6 +256,7 @@ export default function (pi: ExtensionAPI) {
 				policy,
 				projectRevision,
 				inheritancePolicy,
+				workstreamId,
 			});
 
 			if (validationWarnings.length) {

@@ -80,6 +80,7 @@ async function setupExtensionHarness(t, { sessionId = "leader-ws-1", initialIdle
 		getContextUsage: () => null,
 		ui: {
 			setStatus(key, value) { statuses.set(key, value); },
+			setWorkingMessage() {},
 			notify(message, level) { notifications.push({ message, level }); },
 			setWidget(key, factory) { widgets.set(key, factory); },
 		},
@@ -427,4 +428,119 @@ test("mailbox routing: experiments result does not wake paper workstream, counts
 
 	snapshot = await readRuntimeSnapshot(runtime);
 	assert.equal(snapshot.messages.find((m) => m.id === expResult.id).status, "delivered");
+});
+
+test("/workstream use paper injects a model-visible research-workstream-context message with saved goal, nextStep, openQuestions, nextExperiment, and summary", async (t) => {
+	const harness = await setupExtensionHarness(t, { sessionId: "leader-ws-ctx", initialIdle: true });
+	await harness.emit("session_start", { reason: "startup" });
+	const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: "leader-ws-ctx" }, { runtimeRoot: harness.runtimeRoot, attach: false });
+	const attachment = runtimeActorAttachment(await readRuntimeSnapshot(runtime), RESEARCH_LEADER_ACTOR_ID, "leader-ws-ctx");
+
+	await commitWorkstreamMemory(runtime, {
+		workstreamId: "paper",
+		sessionId: "leader-ws-ctx",
+		attachmentEpoch: attachment.epoch,
+		researchState: {
+			researchQuestion: "Finalize NeurIPS Section 4 ablation narrative",
+			currentClaim: "Section 4 draft covers rank-16 and rank-32 comparisons.",
+			openQuestions: ["Move Table 3 to appendix?"],
+			nextExperiment: {
+				question: "Rebuild paper PDF and check 9-page limit",
+				intervention: "make paper.pdf",
+				distinguishingOutcomes: ["<= 9 pages"],
+				validityChecks: ["All references resolved"],
+			},
+		},
+	});
+
+	const beforeCount = harness.sentMessages.length;
+	await harness.runCommand("workstream", "use paper");
+	assert.equal(resolveSessionWorkstream(harness.entries), "paper");
+	assert.equal(harness.sentMessages.length, beforeCount + 1);
+	const injected = harness.sentMessages.at(-1);
+	assert.equal(injected.options.triggerTurn, false);
+	assert.equal(injected.message.customType, "research-workstream-context");
+	assert.equal(injected.message.display, true);
+	assert.deepEqual(injected.message.details, { workstreamId: "paper", transient: false });
+	assert.match(injected.message.content, /Finalize NeurIPS Section 4 ablation narrative/);
+	assert.match(injected.message.content, /Rebuild paper PDF and check 9-page limit/);
+	assert.match(injected.message.content, /Move Table 3 to appendix\?/);
+	assert.match(injected.message.content, /make paper\.pdf/);
+	assert.match(injected.message.content, /Section 4 draft covers rank-16 and rank-32 comparisons\./);
+});
+
+test("subagent started in experiments inherits workstreamId automatically via codex-delegate and does not wake paper", async (t) => {
+	const harness = await setupExtensionHarness(t, { sessionId: "leader-subagent-ws", initialIdle: true });
+	const { default: codexDelegateExtension } = await import("../.pi/extensions/codex-delegate.ts");
+	const { disposeAllSubagentRegistries, getSubagentRegistry } = await import("../.pi/lib/subagent-registry.mjs");
+	const { EventEmitter } = await import("node:events");
+	const { PassThrough } = await import("node:stream");
+
+	const children = [];
+	const registry = getSubagentRegistry({
+		stateRoot: join(harness.root, "state"),
+		managerOptions: {
+			spawn: () => {
+				const child = new EventEmitter();
+				child.stdout = new PassThrough();
+				child.stderr = new PassThrough();
+				child.stdin = new PassThrough();
+				child.kill = () => true;
+				children.push(child);
+				return child;
+			},
+		},
+	});
+	registry.ensureAdapters();
+	t.after(() => disposeAllSubagentRegistries());
+
+	const delegateTools = new Map();
+	codexDelegateExtension({
+		on() {},
+		registerTool(tool) { delegateTools.set(tool.name, tool); },
+		registerCommand() {},
+	});
+
+	await harness.emit("session_start", { reason: "startup" });
+	await harness.runCommand("workstream", "use experiments");
+
+	const subagentTool = delegateTools.get("subagent");
+	assert.ok(subagentTool, "subagent tool should be registered");
+	const started = await subagentTool.execute(
+		"tc-start-exp",
+		{ action: "start", backend: "pi", role: "general", task: "Run experiment sweep", background: true },
+		new AbortController().signal,
+		undefined,
+		harness.ctx,
+	);
+	assert.equal(started.details.workstreamId, "experiments");
+
+	// Switch to paper before the experiments subagent finishes.
+	await harness.runCommand("workstream", "new paper Draft paper");
+	const sentBeforeFinish = harness.sentMessages.length;
+
+	const child = children[0];
+	child.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: "Experiments sweep finished: rank 32 won.", stopReason: "stop" } }) + "\n");
+	child.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\n");
+	await registry.manager.wait(started.details.id);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	await harness.emit("agent_settled", {});
+
+	assert.equal(harness.sentMessages.length, sentBeforeFinish, "experiments subagent result must NOT wake paper");
+
+	const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: "leader-subagent-ws" }, { runtimeRoot: harness.runtimeRoot, attach: false });
+	const snapshot = await readRuntimeSnapshot(runtime);
+	const expMsg = snapshot.messages.find((m) => m.metadata?.jobId === started.details.id && m.type === "result");
+	assert.ok(expMsg, "terminal result should be recorded in runtime");
+	assert.equal(expMsg.workstreamId, "experiments");
+	assert.equal(expMsg.metadata.workstreamId, "experiments");
+	assert.equal(expMsg.status, "queued");
+
+	// Switching back to experiments delivers the deferred result immediately.
+	await harness.runCommand("workstream", "use experiments");
+	const delivered = harness.sentMessages.slice(sentBeforeFinish).find((entry) =>
+		entry.message.customType === "research-runtime-message" && /Experiments sweep finished: rank 32 won\./.test(entry.message.content),
+	);
+	assert.ok(delivered, "switching back to experiments should deliver the deferred experiments subagent result");
+	assert.equal(delivered.options.triggerTurn, true);
 });

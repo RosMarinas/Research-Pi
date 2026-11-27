@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { DEFAULT_WORKSTREAM_ID, normalizeWorkstreamId } from "./research-workstreams.mjs";
 
 export const RESEARCH_COMPACTION_KIND = "research-pi-compaction";
 export const RESEARCH_COMPACTION_VERSION = 1;
@@ -191,6 +192,38 @@ function list(value, maxItems = 20, maxChars = 1_000) {
 	return value.map((item) => text(item, maxChars)).filter(Boolean).slice(0, maxItems);
 }
 
+function conciseArtifactText(value, maxChars) {
+	if (typeof value !== "string") return "";
+	const normalized = value.replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
+	return normalized.length > maxChars ? `${normalized.slice(0, Math.max(0, maxChars - 3))}...` : normalized;
+}
+
+function normalizeArtifactItem(item, maxChars = 1_000) {
+	if (typeof item === "string") return text(item, maxChars);
+	if (!item || typeof item !== "object" || Array.isArray(item)) return "";
+	const name = conciseArtifactText(item.name, 200);
+	const path = conciseArtifactText(item.path ?? item.url ?? item.uri, 500);
+	const kind = conciseArtifactText(item.kind, 80);
+	const summary = conciseArtifactText(item.summary, 240);
+	const originBranch = conciseArtifactText(item.origin?.branchName ?? item.origin?.branchId, 120);
+	const originEvidence = conciseArtifactText(item.origin?.evidenceId, 160);
+	if (!name && !path && !summary) return "";
+	const base = name && path && name !== path ? `${name} (${path})` : (path || name);
+	const originRef = [originBranch, originEvidence].filter(Boolean).join("/");
+	const qualifiers = [
+		kind ? `[${kind}]` : "",
+		originRef ? `origin=${originRef}` : "",
+		summary ? `— ${summary}` : "",
+	].filter(Boolean);
+	const formatted = [base, ...qualifiers].filter(Boolean).join(" ");
+	return formatted.length > maxChars ? `${formatted.slice(0, Math.max(0, maxChars - 3))}...` : formatted;
+}
+
+function artifactList(value, maxItems = 20, maxChars = 1_000) {
+	if (!Array.isArray(value)) return [];
+	return value.map((item) => normalizeArtifactItem(item, maxChars)).filter(Boolean).slice(0, maxItems);
+}
+
 function messageText(entry) {
 	const content = entry?.message?.content;
 	if (typeof content === "string") return content;
@@ -256,7 +289,7 @@ function normalizeExperiment(data, ref, entryId) {
 		runId: text(data?.runId, 300) || undefined,
 		runGitCommit: text(data?.runGitCommit, 160) || undefined,
 		recordedAtGit: normalizeGitIdentity(data?.recordedAtGit ?? data?.git),
-		artifacts: list(data?.artifacts, 20, 1_000),
+		artifacts: artifactList(data?.artifacts, 20, 1_000),
 		trackRef: text(data?.trackRef, 300) || undefined,
 		trackLabel: text(data?.trackLabel, 600) || undefined,
 		contentHash: hash(JSON.stringify(data ?? {})),
@@ -283,6 +316,7 @@ function normalizeCheckpoint(data, ref, entryId) {
 export function collectResearchEvidence(branchEntries, sessionId, firstKeptEntryId, options = {}) {
 	const experiments = [];
 	const checkpoints = [];
+	const workstreamId = normalizeWorkstreamId(options.workstreamId ?? DEFAULT_WORKSTREAM_ID);
 	let previousState;
 	let previousCompactionEntryId;
 	let previousProjectRevision;
@@ -306,6 +340,8 @@ export function collectResearchEvidence(branchEntries, sessionId, firstKeptEntry
 				? options.inheritancePolicy
 				: "project";
 			if (entryPolicy !== requestedPolicy) continue;
+			const entryWorkstreamId = normalizeWorkstreamId(entry.details.workstreamId ?? DEFAULT_WORKSTREAM_ID);
+			if (entryWorkstreamId !== workstreamId) continue;
 			previousState = entry.details.researchState;
 			previousCompactionEntryId = entry.id;
 			previousProjectRevision = Number.isInteger(entry.details.projectRevision)
@@ -351,14 +387,54 @@ export function collectResearchEvidence(branchEntries, sessionId, firstKeptEntry
 	};
 }
 
-export function mergeProjectRuntimeEvidence(evidence, runtimeSnapshot) {
-	if (
-		runtimeSnapshot?.projectState?.state
-		&& (!evidence.previousState || (runtimeSnapshot.projectState.revision ?? 0) > (evidence.previousProjectRevision ?? -1))
-	) {
-		evidence.previousState = runtimeSnapshot.projectState.state;
-		evidence.previousProjectRevision = runtimeSnapshot.projectState.revision ?? 0;
-		evidence.previousProjectStateEntryId = runtimeSnapshot.projectState.source?.entryId ?? evidence.previousProjectStateEntryId;
+function workstreamMemoryAsPreviousState(ws, runtimeSnapshot) {
+	if (!ws || typeof ws !== "object") return undefined;
+	const mem = ws.memory && typeof ws.memory === "object" ? ws.memory : ws;
+	const goal = typeof mem.goal === "string" ? mem.goal.trim() : (typeof ws.goal === "string" ? ws.goal.trim() : "");
+	const nextStep = typeof mem.nextStep === "string" ? mem.nextStep.trim() : (typeof ws.nextStep === "string" ? ws.nextStep.trim() : "");
+	const summary = typeof mem.summary === "string" ? mem.summary.trim() : (typeof ws.summary === "string" ? ws.summary.trim() : "");
+	const openQuestions = Array.isArray(mem.openQuestions)
+		? mem.openQuestions.filter(Boolean)
+		: (Array.isArray(ws.openQuestions) ? ws.openQuestions.filter(Boolean) : []);
+	const nextExperiment = mem.nextExperiment ?? ws.nextExperiment ?? undefined;
+	if (!goal && !nextStep && !summary && !openQuestions.length && !nextExperiment) return undefined;
+	const branchBrief = runtimeSnapshot?.projectState?.state?.projectBrief;
+	return {
+		...(branchBrief ? { projectBrief: branchBrief } : {}),
+		workstreamId: ws.id ?? ws.workstreamId,
+		researchQuestion: goal,
+		currentClaim: summary,
+		openQuestions,
+		...(nextExperiment ? { nextExperiment } : {}),
+		...(nextStep ? { criticalContext: [nextStep] } : {}),
+		hypotheses: [],
+		observations: [],
+		decisions: [],
+	};
+}
+
+export function mergeProjectRuntimeEvidence(evidence, runtimeSnapshot, options = {}) {
+	const workstreamId = normalizeWorkstreamId(options.workstreamId ?? DEFAULT_WORKSTREAM_ID);
+	if (workstreamId === DEFAULT_WORKSTREAM_ID) {
+		if (
+			runtimeSnapshot?.projectState?.state
+			&& (!evidence.previousState || (runtimeSnapshot.projectState.revision ?? 0) > (evidence.previousProjectRevision ?? -1))
+		) {
+			evidence.previousState = runtimeSnapshot.projectState.state;
+			evidence.previousProjectRevision = runtimeSnapshot.projectState.revision ?? 0;
+			evidence.previousProjectStateEntryId = runtimeSnapshot.projectState.source?.entryId ?? evidence.previousProjectStateEntryId;
+		}
+	} else if (!evidence.previousState) {
+		const ws = (runtimeSnapshot?.workstreams ?? []).find(
+			(item) => normalizeWorkstreamId(item?.id ?? item?.workstreamId, null) === workstreamId,
+		);
+		const wsPreviousState = workstreamMemoryAsPreviousState(ws, runtimeSnapshot);
+		if (wsPreviousState) {
+			evidence.previousState = wsPreviousState;
+			evidence.previousProjectRevision = Number.isInteger(ws?.source?.basedOnRevision)
+				? ws.source.basedOnRevision
+				: (runtimeSnapshot?.projectState?.revision ?? 0);
+		}
 	}
 	const seen = new Map(evidence.experiments.map((item) => [item.id, item]));
 	for (const record of runtimeSnapshot?.evidence ?? []) {
@@ -403,7 +479,7 @@ export function mergeProjectRuntimeEvidence(evidence, runtimeSnapshot) {
 			runId: text(record.runId, 300) || undefined,
 			runGitCommit: text(record.runGitCommit, 160) || undefined,
 			recordedAtGit: normalizeGitIdentity(record.recordedAtGit),
-			artifacts: list(record.artifacts, 12, 1_000),
+			artifacts: artifactList(record.artifacts, 12, 1_000),
 			trackRef: text(record.trackRef, 300) || "project:initial",
 			trackLabel: text(record.trackLabel, 600) || "initial project track",
 			contentHash: hash(JSON.stringify(record)),
@@ -1035,6 +1111,7 @@ export function buildResearchCompactionDetails({
 	policy,
 	projectRevision,
 	inheritancePolicy = "project",
+	workstreamId = DEFAULT_WORKSTREAM_ID,
 }) {
 	return {
 		kind: RESEARCH_COMPACTION_KIND,
@@ -1046,6 +1123,7 @@ export function buildResearchCompactionDetails({
 		compactionPolicy: policy,
 		projectRevision: Number.isInteger(projectRevision) ? projectRevision : 0,
 		inheritancePolicy: ["clean", "analysis"].includes(inheritancePolicy) ? inheritancePolicy : "project",
+		workstreamId: normalizeWorkstreamId(workstreamId),
 		researchState: state,
 		evidenceLedger: {
 			experiments: evidence.experiments,

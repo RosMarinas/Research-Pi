@@ -10,6 +10,8 @@ import { formatLeaderMailboxDigest, subagentModelCard } from '../.pi/lib/subagen
 import { classifyLeaderMessage, deriveLeaderAttachmentReason, planLeaderMailboxBatch } from '../.pi/lib/runtime-mailbox-delivery.mjs';
 import { subagentConversationExtension } from '../.pi/lib/subagent-conversation-extension.mjs';
 import { createSubagentSessionManager } from '../.pi/lib/subagent-sessions.mjs';
+import { queueSubagentMessage } from '../.pi/lib/runtime-subagents.mjs';
+import { publicJobView } from '../.pi/lib/codex-jobs.mjs';
 import {
  initializeResearchRuntime, readRuntimeSnapshot, runtimeActorAttachment, claimRuntimeActorAttachment,
  recordSubagentRuntimeEvent, acknowledgeDirectSubagentTerminalResult, unconsumedRuntimeMessages,
@@ -499,4 +501,50 @@ test('planLeaderMailboxBatch defers mismatched workstream messages, preserves bl
  const includeAllPlan = planLeaderMailboxBatch([expNotify, expResult, paperResult], { activeWorkstreamId: 'paper', includeOtherWorkstreams: true });
  assert.deepEqual(includeAllPlan.deferredOtherWorkstreamMessages, []);
  assert.deepEqual(includeAllPlan.deliverableMessages.map((m) => m.id), ['ws-exp-r1', 'ws-paper-r1']);
+});
+
+test('subagent job records, publicJob/publicJobView, rehydrate, and queueSubagentMessage preserve workstreamId', async t => {
+ const root = await fixture(t), child = new EventEmitter();
+ child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.stdin = new PassThrough(); child.kill = () => true;
+ const manager = createSubagentSessionManager({ stateRoot: root, spawn: () => child });
+ t.after(() => manager.dispose());
+
+ const runtime = await initializeResearchRuntime(root, { sessionId: 'leader' }, { runtimeRoot: join(root, 'runtime') });
+ const job = await manager.start({
+  id: 'pi-ws-job', actorId: 'pi:ws-worker', backend: 'pi', role: 'executor',
+  cwd: root, workspaceKey: runtime.workspaceKey, projectKey: runtime.projectKey, branchId: runtime.branchId,
+  workstreamId: 'experiments', task: 'Run ablation',
+ });
+ assert.equal(job.workstreamId, 'experiments');
+
+ const { readFile, writeFile } = await import('node:fs/promises');
+ const jobJsonPath = join(root, 'subagents', 'pi-ws-job', 'job.json');
+ const savedJob = JSON.parse(await readFile(jobJsonPath, 'utf8'));
+ assert.equal(savedJob.workstreamId, 'experiments');
+
+ child.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: 'Done', stopReason: 'stop' } }) + '\n');
+ child.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\n');
+ await manager.wait(job.id);
+
+ // Simulate hibernated cold job rehydration preserving workstreamId.
+ const sessionFile = join(root, 'subagents', 'pi-ws-job', 'session.jsonl');
+ await writeFile(sessionFile, JSON.stringify({ type: 'session', id: savedJob.sessionId, cwd: root }) + '\n');
+ await writeFile(jobJsonPath, JSON.stringify({ ...savedJob, residency: 'cold', closed: true, status: 'completed', resumeSessionFile: sessionFile }) + '\n');
+
+ const freshManager = createSubagentSessionManager({ stateRoot: root, spawn: () => child });
+ t.after(() => freshManager.dispose());
+ const rehydrated = await freshManager.rehydrate({ projectKey: runtime.projectKey, branchId: runtime.branchId, workspaceKey: runtime.workspaceKey, cwd: root });
+ assert.equal(rehydrated.length, 1);
+ assert.equal(rehydrated[0].workstreamId, 'experiments');
+
+ // Register job and verify queueSubagentMessage inherits workstreamId from the registered actor/job.
+ await recordSubagentRuntimeEvent(runtime, { ...job, status: 'completed', turn: 1, result: { summary: 'Done' } });
+ const directed = await queueSubagentMessage(runtime, {
+  actorId: 'pi:ws-worker', jobId: 'pi-ws-job', from: RESEARCH_LEADER_ACTOR_ID, type: 'steer', body: 'Check variance.',
+ });
+ assert.equal(directed.workstreamId, 'experiments');
+ assert.equal(directed.metadata.workstreamId, 'experiments');
+
+ // Codex publicJobView preserves workstreamId too.
+ assert.equal(publicJobView({ id: 'codex-1', status: 'running', mode: 'executor', workstreamId: 'experiments' }).workstreamId, 'experiments');
 });

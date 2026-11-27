@@ -130,6 +130,7 @@ const ACP_GEMINI_LEADER_DELEGATION = [
 	"Use the Runtime job receipt and mailbox to track delegated work. Do not duplicate an active job, launch Codex from an Antigravity shell, or substitute an Antigravity-native worker. If dispatch fails, surface the blocker before taking on the delegated execution yourself. Review the worker's evidence and integrate the result.",
 ].join("\n\n");
 const RUNTIME_DOCK_KEY = "research_runtime_dock";
+const WORKSTREAM_CONTEXT_KIND = "research-workstream-context";
 const RUNTIME_MAILBOX_WATCH_INTERVAL_MS = 250;
 const UI_DENSITY = process.env.RESEARCH_PI_UI_DENSITY === "compact" ? "compact" : "balanced";
 const UI_RUNTIME_STRIP = ["auto", "always", "off"].includes(process.env.RESEARCH_PI_UI_RUNTIME_STRIP ?? "")
@@ -229,6 +230,42 @@ function sessionRoleContext(role: "analysis" | "leader", content: string): strin
 function compact(text: string, limit = 160): string {
 	const value = String(text ?? "").replace(/\s+/g, " ").trim();
 	return value.length <= limit ? value : `${value.slice(0, limit - 3)}...`;
+}
+
+function formatWorkstreamContextMessage(
+	workstreamId: string,
+	memory: {
+		goal?: string;
+		nextStep?: string;
+		openQuestions?: string[];
+		nextExperiment?: {
+			question?: string;
+			intervention?: string;
+			distinguishingOutcomes?: string[];
+			validityChecks?: string[];
+		} | null;
+		summary?: string;
+	},
+): string {
+	const lines = [`[Research Workstream: ${workstreamId}]`];
+	if (memory.goal) lines.push(`Goal: ${memory.goal}`);
+	if (memory.nextStep) lines.push(`Next step: ${memory.nextStep}`);
+	if (memory.summary) lines.push(`Summary: ${memory.summary}`);
+	if (memory.openQuestions?.length) {
+		lines.push("Open questions:");
+		for (const question of memory.openQuestions) lines.push(`- ${question}`);
+	}
+	if (memory.nextExperiment) {
+		const exp = memory.nextExperiment;
+		const parts = [
+			exp.question ? `question=${exp.question}` : "",
+			exp.intervention ? `intervention=${exp.intervention}` : "",
+			exp.distinguishingOutcomes?.length ? `outcomes=${exp.distinguishingOutcomes.join(" | ")}` : "",
+			exp.validityChecks?.length ? `checks=${exp.validityChecks.join(" | ")}` : "",
+		].filter(Boolean);
+		if (parts.length) lines.push(`Next experiment: ${parts.join("; ")}`);
+	}
+	return lines.join("\n");
 }
 
 function latestAssistantText(messages: any[]): string {
@@ -1202,6 +1239,18 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		return card;
 	});
 
+	pi.registerMessageRenderer<{ workstreamId?: string; transient?: boolean }>(WORKSTREAM_CONTEXT_KIND, (message, options, theme) => {
+		const details = message.details ?? {};
+		const content = typeof message.content === "string"
+			? message.content
+			: message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+		const card = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+		card.addChild(new Text(theme.fg("customMessageLabel", theme.bold(` WORKSTREAM / ${String(details.workstreamId ?? "default").toUpperCase()} `)), 0, 0));
+		card.addChild(new Text(compact(content, options.expanded ? 4000 : 320), 0, 0));
+		if (!options.expanded) card.addChild(new Text(theme.fg("dim", "Ctrl+O expands workstream context"), 0, 0));
+		return card;
+	});
+
 	pi.registerEntryRenderer<{
 		messageId: string;
 		type: string;
@@ -2110,6 +2159,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					throw new Error("Usage: /workstream <use|new> <id> [goal] (id must be a 1-48 char slug [a-z0-9_-])");
 				}
 				const goalText = parts.slice(2).join(" ").trim();
+				const existingWorkstream = (snapshot.workstreams ?? []).find((ws) => ws.id === nextId) ?? null;
 				activeWorkstreamId = nextId;
 				pi.appendEntry(WORKSTREAM_ENTRY_KIND, {
 					workstreamId: nextId,
@@ -2126,6 +2176,40 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 						sessionId,
 						attachmentEpoch: attachment.epoch,
 					});
+				}
+				const workstreamGoal = goalText || existingWorkstream?.goal || "";
+				const workstreamNextStep = existingWorkstream?.nextStep || "";
+				const workstreamSummary = existingWorkstream?.summary || "";
+				const workstreamOpenQuestions = Array.isArray(existingWorkstream?.openQuestions)
+					? existingWorkstream.openQuestions.filter(Boolean)
+					: [];
+				const workstreamNextExperiment = existingWorkstream?.nextExperiment ?? null;
+				if (
+					existingWorkstream && (
+						workstreamGoal
+						|| workstreamNextStep
+						|| workstreamSummary
+						|| workstreamOpenQuestions.length
+						|| workstreamNextExperiment
+					)
+				) {
+					pi.sendMessage(
+						{
+							customType: WORKSTREAM_CONTEXT_KIND,
+							content: formatWorkstreamContextMessage(nextId, {
+								goal: workstreamGoal,
+								nextStep: workstreamNextStep,
+								summary: workstreamSummary,
+								openQuestions: workstreamOpenQuestions,
+								nextExperiment: workstreamNextExperiment,
+							}),
+							display: true,
+							details: { workstreamId: nextId, transient: false },
+						},
+						{ triggerTurn: false },
+					);
+				}
+				if (attachment && sessionInheritancePolicy === "project") {
 					await deliverLeaderMailbox(activeRuntime, ctx, {
 						triggerTurn: true,
 						wakeOnly: false,

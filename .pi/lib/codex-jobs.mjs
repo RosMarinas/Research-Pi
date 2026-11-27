@@ -10,6 +10,7 @@ import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import { researchPiStateRoot } from "./runtime-paths.mjs";
 import { validateServiceTier } from "./model-settings.mjs";
 import { heldCodexResources, listCodexExternalRuns, normalizeResourceClaims, releaseCodexResources, reserveCodexResources } from "./codex-resources.mjs";
+import { normalizeWorkstreamId } from "./research-workstreams.mjs";
 import {
 	codexPermissionProfile,
 	prepareBoundaryRuntime,
@@ -726,6 +727,10 @@ export async function startCodexJob(options) {
 		const createdAt = now();
 		const workerInstanceId = randomUUID();
 		const sandbox = codexPermissionProfile(mode, { fullAccess });
+		const rawWorkstreamId = options.workstreamId ?? null;
+		const workstreamId = rawWorkstreamId && String(rawWorkstreamId).trim()
+			? normalizeWorkstreamId(rawWorkstreamId, null)
+			: null;
 		const prompt = buildDelegationPrompt({
 			mode,
 			role,
@@ -763,6 +768,7 @@ export async function startCodexJob(options) {
 			projectRevision: Number.isInteger(options.projectRevision) ? options.projectRevision : null,
 			researchTrackRef: options.researchTrackRef ?? "project:initial",
 			researchTrackLabel: options.researchTrackLabel ?? null,
+			workstreamId,
 			leaderActorId: options.leaderActorId ?? null,
 			actorId: options.actorId ?? `codex:${jobId.toLowerCase()}`,
 			actionId: options.actionId ?? `action:${jobId}`,
@@ -814,6 +820,7 @@ export async function startCodexJob(options) {
 			projectRevision: Number.isInteger(options.projectRevision) ? options.projectRevision : null,
 			researchTrackRef: options.researchTrackRef ?? "project:initial",
 			researchTrackLabel: options.researchTrackLabel ?? null,
+			workstreamId,
 			mission,
 			missionKey: mission ? missionKey(mission) : null,
 			writerRoot,
@@ -973,6 +980,7 @@ export async function listCodexJobs(options = {}) {
 			if (options.missionKey && job.missionKey !== options.missionKey) continue;
 			if (options.mode && job.mode !== options.mode) continue;
 			if (options.researchTrackRef && (job.researchTrackRef ?? "project:initial") !== options.researchTrackRef) continue;
+			if (options.workstreamId && (job.workstreamId ?? "default") !== normalizeWorkstreamId(options.workstreamId)) continue;
 			jobs.push(options.reconcile === false ? job : await readCodexJob(entry.name, { jobRoot }));
 		} catch {
 			// One damaged job must not prevent the remaining session jobs from reattaching.
@@ -1006,6 +1014,7 @@ export async function listCodexMissions(options) {
 			mode: job.mode,
 			researchTrackRef,
 			researchTrackLabel: job.researchTrackLabel ?? null,
+			workstreamId: job.workstreamId ?? null,
 			jobCount: (current?.jobCount ?? 0) + 1,
 			latestJobId: job.id,
 			threadId: job.threadId ?? current?.threadId ?? null,
@@ -1376,6 +1385,7 @@ export async function resumeCodexJob(jobId, options) {
 		projectRevision: Number.isInteger(options.projectRevision) ? options.projectRevision : previous.projectRevision,
 		researchTrackRef: options.researchTrackRef ?? previous.researchTrackRef ?? "project:initial",
 		researchTrackLabel: options.researchTrackLabel ?? previous.researchTrackLabel ?? null,
+		workstreamId: previous.workstreamId ?? (options.workstreamId && String(options.workstreamId).trim() ? normalizeWorkstreamId(options.workstreamId, null) : null),
 		leaderSessionId: options.leaderSessionId ?? previous.leaderSessionId,
 		leaderActorId: options.leaderActorId ?? previous.leaderActorId ?? null,
 		actorId: options.actorId ?? previous.actorId ?? null,
@@ -1427,6 +1437,7 @@ export function publicJobView(job) {
 		projectRevision: Number.isInteger(job.projectRevision) ? job.projectRevision : null,
 		researchTrackRef: job.researchTrackRef ?? "project:initial",
 		researchTrackLabel: job.researchTrackLabel ?? null,
+		workstreamId: job.workstreamId ?? null,
 		mission: job.mission ?? null,
 		missionKey: job.missionKey ?? null,
 		createdAt: job.createdAt,

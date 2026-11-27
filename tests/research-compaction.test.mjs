@@ -7,6 +7,14 @@ import { isContextOverflow } from '../node_modules/@earendil-works/pi-ai/dist/ut
 import { prepareOverflowSource } from '../scripts/prepare-pi.mjs';
 import { defaultResearchPiConfig, resolveResearchPiConfig } from '../.pi/lib/research-config.mjs';
 import { researchCompactionThresholds } from '../.pi/lib/research-compaction-policy.mjs';
+import {
+ buildResearchCompactionDetails,
+ collectResearchEvidence,
+ mergeProjectRuntimeEvidence,
+ RESEARCH_COMPACTION_KIND,
+ RESEARCH_COMPACTION_VERSION,
+} from '../.pi/lib/research-compact.mjs';
+import { WORKSTREAM_ENTRY_KIND } from '../.pi/lib/research-workstreams.mjs';
 import researchCompaction from '../.pi/extensions/research-compaction.ts';
 import { runtimeHealth } from '../.pi/extensions/research-runtime.ts';
 import { runtimeCompactionReserved } from '../.pi/lib/runtime-compaction-gate.mjs';
@@ -145,4 +153,172 @@ test('a later low-usage turn clears scheduling and a real threshold uses settled
  await new Promise(resolve => setTimeout(resolve, 0));
  assert.deepEqual(s.calls, ['Automatic research hard compaction at 560000 context tokens.']);
  assert.equal(runtimeCompactionReserved(s.ctx), false);
+});
+
+test('compacting paper then switching back to default at same revision does not pick paper compaction as default previousState', () => {
+ const defaultState = {
+  projectBrief: { overview: 'Study', finalGoal: 'Goal', overallApproach: 'Ablations', userPriorities: [], previousPhases: [] },
+  researchQuestion: 'Default experiments question',
+  currentClaim: 'Rank 16 achieves 12.4 PPL',
+  hypotheses: [{ id: 'H1', statement: 'Rank 32 helps', status: 'active', predictions: [], rationale: '', evidenceRefs: [] }],
+  observations: [],
+  decisions: [],
+  unresolvedConfounders: [],
+  openQuestions: [],
+  nextExperiment: { question: 'Run rank 32 sweep', intervention: 'python train.py --rank 32', distinguishingOutcomes: [], validityChecks: [] },
+  criticalContext: [],
+ };
+ const paperState = {
+  projectBrief: { overview: 'Paper', finalGoal: 'Submit', overallApproach: 'Write', userPriorities: [], previousPhases: [] },
+  researchQuestion: 'Paper writing question',
+  currentClaim: 'Section 3 draft is ready',
+  hypotheses: [],
+  observations: [],
+  decisions: [],
+  unresolvedConfounders: [],
+  openQuestions: ['Move Table 1?'],
+  nextExperiment: { question: 'Compile paper PDF', intervention: 'make paper.pdf', distinguishingOutcomes: [], validityChecks: [] },
+  criticalContext: [],
+ };
+
+ const branchEntries = [
+  { id: 'u1', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'start' }] } },
+  {
+   id: 'cmp-default',
+   type: 'compaction',
+   details: {
+    kind: RESEARCH_COMPACTION_KIND,
+    version: RESEARCH_COMPACTION_VERSION,
+    projectRevision: 5,
+    workstreamId: 'default',
+    researchState: defaultState,
+   },
+  },
+  { id: 'ws-paper', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'paper' } },
+  {
+   id: 'cmp-paper',
+   type: 'compaction',
+   details: {
+    kind: RESEARCH_COMPACTION_KIND,
+    version: RESEARCH_COMPACTION_VERSION,
+    projectRevision: 5,
+    workstreamId: 'paper',
+    researchState: paperState,
+   },
+  },
+  { id: 'ws-default', type: 'custom', customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: 'default' } },
+ ];
+
+ const runtimeSnapshot = {
+  revision: 5,
+  projectState: { revision: 5, state: defaultState, source: { entryId: 'cmp-default' } },
+  workstreams: [
+   { id: 'paper', label: 'paper', goal: 'Paper writing question', nextStep: 'Compile paper PDF', summary: 'Section 3 draft is ready', openQuestions: ['Move Table 1?'], nextExperiment: paperState.nextExperiment },
+  ],
+  evidence: [],
+  transitions: [],
+ };
+
+ // Switching back to default at the same Project revision must NOT pick paper's compaction.
+ const defaultSessionEv = collectResearchEvidence(branchEntries, 's1', 'u1', { workstreamId: 'default' });
+ assert.equal(defaultSessionEv.previousCompactionEntryId, 'cmp-default');
+ assert.equal(defaultSessionEv.previousState.researchQuestion, 'Default experiments question');
+ const defaultMerged = mergeProjectRuntimeEvidence(defaultSessionEv, runtimeSnapshot, { workstreamId: 'default' });
+ assert.equal(defaultMerged.previousState.researchQuestion, 'Default experiments question');
+
+ // Even with no prior default compaction on the branch, default must never pick paper's compaction.
+ const noDefaultBranch = branchEntries.filter((entry) => entry.id !== 'cmp-default');
+ const emptyDefaultEv = collectResearchEvidence(noDefaultBranch, 's1', 'u1', { workstreamId: 'default' });
+ assert.equal(emptyDefaultEv.previousState, undefined);
+ assert.equal(emptyDefaultEv.previousCompactionEntryId, undefined);
+
+ // Non-default workstream without session-local compaction uses its own stored memory from runtimeSnapshot.workstreams, never default's projectState.
+ const freshPaperEv = collectResearchEvidence(
+  [{ id: 'u2', type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'paper' }] } }],
+  's2',
+  'u2',
+  { workstreamId: 'paper' },
+ );
+ assert.equal(freshPaperEv.previousState, undefined);
+ const mergedPaper = mergeProjectRuntimeEvidence(freshPaperEv, runtimeSnapshot, { workstreamId: 'paper' });
+ assert.equal(mergedPaper.previousState.researchQuestion, 'Paper writing question');
+ assert.equal(mergedPaper.previousState.currentClaim, 'Section 3 draft is ready');
+ assert.deepEqual(mergedPaper.previousState.hypotheses, []);
+
+ // buildResearchCompactionDetails stores workstreamId cleanly.
+ const details = buildResearchCompactionDetails({
+  state: paperState,
+  evidence: mergedPaper,
+  warnings: [],
+  sessionId: 's2',
+  reason: 'manual',
+  tokensBefore: 1000,
+  fileOps: {},
+  policy: { version: 1, ordinal: 1 },
+  projectRevision: 5,
+  workstreamId: 'paper',
+ });
+ assert.equal(details.workstreamId, 'paper');
+});
+
+test('adopted object artifact pointer ({ name, path, origin }) is preserved in compaction evidence', () => {
+ const adoptedArtifact = {
+  name: 'eval_metrics',
+  path: 'outputs/continuous_training/step1320/eval.json',
+  kind: 'metrics',
+  summary: 'Eval loss 1.82',
+  origin: { branchName: 'continuous_training', branchId: 'br-ct', evidenceId: 'ct-step1320' },
+ };
+ const branchEntries = [
+  {
+   id: 'exp-1',
+   type: 'custom',
+   customType: 'research-experiment',
+   data: {
+    id: 'local-exp-1',
+    question: 'Does step 1320 generalize?',
+    hypothesis: 'Step 1320 improves eval',
+    intervention: 'evaluate checkpoint',
+    observation: 'Loss 1.82',
+    validityJudgment: 'valid',
+    conclusion: 'Improved',
+    nextStep: 'Compare step 1500',
+    artifacts: ['outputs/local/run.log', adoptedArtifact],
+   },
+  },
+ ];
+
+ const evidence = collectResearchEvidence(branchEntries, 's1', 'exp-1', { workstreamId: 'default' });
+ assert.equal(evidence.experiments.length, 1);
+ assert.equal(evidence.experiments[0].artifacts.length, 2);
+ assert.equal(evidence.experiments[0].artifacts[0], 'outputs/local/run.log');
+ assert.match(evidence.experiments[0].artifacts[1], /eval_metrics/);
+ assert.match(evidence.experiments[0].artifacts[1], /outputs\/continuous_training\/step1320\/eval\.json/);
+ assert.match(evidence.experiments[0].artifacts[1], /continuous_training\/ct-step1320/);
+
+ const merged = mergeProjectRuntimeEvidence(evidence, {
+  revision: 1,
+  evidence: [
+   {
+    id: 'imported-ev-1',
+    question: 'Imported step 1320',
+    hypothesis: 'H1',
+    intervention: 'Import',
+    observation: 'Observed 1.82',
+    validityJudgment: 'valid',
+    conclusion: 'Adopted',
+    nextStep: 'Verify',
+    artifacts: [adoptedArtifact],
+    origin: { branchName: 'continuous_training', evidenceId: 'ct-step1320' },
+   },
+  ],
+  transitions: [],
+ }, { workstreamId: 'default' });
+
+ const imported = merged.experiments.find((item) => item.id === 'imported-ev-1');
+ assert.ok(imported);
+ assert.equal(imported.artifacts.length, 1);
+ assert.match(imported.artifacts[0], /eval_metrics/);
+ assert.match(imported.artifacts[0], /outputs\/continuous_training\/step1320\/eval\.json/);
+ assert.match(imported.artifacts[0], /continuous_training\/ct-step1320/);
 });

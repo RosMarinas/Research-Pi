@@ -57,6 +57,7 @@ import {
 	subagentResultSection,
 } from "../lib/subagent-message.mjs";
 import { retireRuntimeSubagent, dispatchRuntimeSubagent, queueSubagentMessage, deliverSubagentMessage } from "../lib/runtime-subagents.mjs";
+import { resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
 
 // A mailbox jobId identifies the turn observed by the sender, not necessarily
 // the current turn of a durable Actor. Only follow actual continuation links.
@@ -448,6 +449,8 @@ async function leaderScope(ctx: ExtensionContext, options: { requireAttached?: b
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const track = runtimeResearchTrack(snapshot);
 	const leaderSessionId = ctx.sessionManager.getSessionId();
+	const branchEntries = ctx.sessionManager.getBranch?.() ?? [];
+	const workstreamId = resolveSessionWorkstream(branchEntries);
 	const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, leaderSessionId);
 	if (options.requireAttached && !attachment) {
 		throw new Error("This Pi Session is no longer the Leader Session; stop this run or explicitly take over before changing Codex work.");
@@ -459,12 +462,13 @@ async function leaderScope(ctx: ExtensionContext, options: { requireAttached?: b
 		projectRevision: snapshot.revision,
 		researchTrackRef: track.ref,
 		researchTrackLabel: track.label,
+		workstreamId,
 		leaderActorId: RESEARCH_LEADER_ACTOR_ID,
 		leaderSessionId,
 		attachmentEpoch: attachment?.epoch ?? null,
 		leaderBranchAnchorId: ctx.sessionManager.getLeafId(),
-		branchEntryIds: new Set(ctx.sessionManager.getBranch().map((entry) => entry.id)),
-		inheritancePolicy: runtimeSessionInheritancePolicy(ctx.sessionManager.getBranch(), snapshot, leaderSessionId),
+		branchEntryIds: new Set(branchEntries.map((entry) => entry.id)),
+		inheritancePolicy: runtimeSessionInheritancePolicy(branchEntries, snapshot, leaderSessionId),
 	};
 }
 
@@ -1018,6 +1022,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		start: async (input) => {
 			const owner = await leaderScope(input.ctx, { requireAttached: true });
 			return publicJobView(await withCurrentLeader(owner, () => startCodexJob({ ...input,
+				workstreamId: input.workstreamId ?? owner.workstreamId,
 				mode: input.role === "advisor" ? "advisor" : "executor", reasoningEffort: input.thinking,
 			})));
 		},
@@ -1025,6 +1030,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			const owner = await leaderScope(input.ctx, { requireAttached: true });
 			const scope = await jobManagementScope(input.ctx, input.jobId);
 			return publicJobView(await withCurrentLeader(owner, () => resumeCodexJob(input.jobId, { ...input, ...scope,
+				workstreamId: input.workstreamId ?? owner.workstreamId,
 				reasoningEffort: input.thinking,
 			})));
 		},
@@ -1074,6 +1080,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 							projectRevision: owner.projectRevision,
 							researchTrackRef: owner.researchTrackRef,
 							researchTrackLabel: owner.researchTrackLabel,
+							workstreamId: latest.workstreamId ?? owner.workstreamId,
 							background: true,
 							...ownerCheck,
 						});
@@ -1323,6 +1330,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				reuse: owner.inheritancePolicy === "clean" ? "never" : params.reuse,
 				projectKey: owner.projectKey, workspaceKey: owner.runtime.workspaceKey,
 				projectRevision: owner.projectRevision, researchTrackRef: owner.researchTrackRef, researchTrackLabel: owner.researchTrackLabel,
+				workstreamId: owner.workstreamId,
 				leaderSessionId: owner.leaderSessionId, leaderActorId: owner.leaderActorId, leaderBranchAnchorId: owner.leaderBranchAnchorId,
 				background: effectiveBackground,
 			});
@@ -1363,6 +1371,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						const jobId = requireText(params.jobId, "jobId");
 						job = await adapter.status({ jobId });
 						const message = await queueSubagentMessage(owner.runtime, { actorId: job.actorId, jobId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "steer", body: requireText(params.message, "message") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
 						job = await adapter.status({ jobId });
@@ -1403,6 +1412,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						if (job.pendingRequest?.id !== requestId) throw new Error("The Codex question is no longer pending; inspect the job before replying");
 						const actorId = await registerCodexRuntimeJob(owner.runtime, publicJobView(job));
 						const message = await queueSubagentMessage(owner.runtime, { actorId, jobId, requestId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "reply", answers: params.answers,
 							body: requireText(params.response ?? (params.answers ? JSON.stringify(params.answers) : null), "response or answers") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
@@ -1416,6 +1426,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						job = await readCodexJob(jobId, ownerCheck);
 						const actorId = await registerCodexRuntimeJob(owner.runtime, publicJobView(job));
 						const message = await queueSubagentMessage(owner.runtime, { actorId, jobId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "steer", body: requireText(params.message, "message") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
 						job = await readCodexJob(jobId, ownerCheck);

@@ -11,10 +11,17 @@ import { subagentModelCard, SUBAGENT_WORKSPACE_POLICY } from "./subagent-message
 import { runtimeMemoryPolicy, retainEvent } from "./runtime-memory-policy.mjs";
 import { idleSubagentCandidates } from "./subagent-idle.mjs";
 import { readSessionIdentity } from "./lazy-session-history.mjs";
+import { normalizeWorkstreamId } from "./research-workstreams.mjs";
 
 const FINAL_STATUSES = new Set(["completed", "failed", "cancelled", "input_required"]);
 const BACKENDS = new Set(["pi", "antigravity"]);
 const MAX_EVENTS = 240;
+
+function normalizeWs(value) {
+	if (value === null || value === undefined) return null;
+	const raw = String(value).trim();
+	return raw ? normalizeWorkstreamId(raw, null) : null;
+}
 
 function now() {
 	return new Date().toISOString();
@@ -60,6 +67,7 @@ function publicJob(job) {
 		workspaceKey: job.workspaceKey,
 		projectKey: job.projectKey,
 		branchId: job.branchId ?? null,
+		workstreamId: job.workstreamId ?? null,
 		researchTrackRef: job.researchTrackRef,
 		activityPath: job.activityPath,
 		nativeTerminal: job.closed ? null : job.nativeTerminal,
@@ -95,6 +103,7 @@ function durableJob(job) {
 		workspaceKey: job.workspaceKey ?? null,
 		projectKey: job.projectKey ?? null,
 		branchId: job.branchId ?? null,
+		workstreamId: job.workstreamId ?? null,
 		researchTrackRef: job.researchTrackRef ?? "project:initial",
 		activityPath: job.activityPath ?? null,
 		status: job.status,
@@ -320,7 +329,7 @@ export function createSubagentSessionManager(options = {}) {
 		const child = spawnProcess(process.execPath, [options.piRunner ?? fileURLToPath(new URL("./subagent-native-process.mjs", import.meta.url)), ...args], {
 			cwd: job.cwd,
 			env: { ...(options.environment ?? process.env),
-				RESEARCH_PI_SUBAGENT: JSON.stringify({ id: job.id, actorId: job.actorId, mission: job.mission, role: job.role, stateRoot }),
+				RESEARCH_PI_SUBAGENT: JSON.stringify({ id: job.id, actorId: job.actorId, mission: job.mission, role: job.role, stateRoot, workstreamId: job.workstreamId ?? null }),
 				RESEARCH_PI_FULL_ACCESS: job.fullAccess ? "1" : "0",
 				RESEARCH_PI_INITIAL_SESSION_MODE: job.role === "advisor" ? "analysis" : "project",
 				RESEARCH_PI_CAPABILITY_SESSION_ID: job.leaderSessionId ?? job.sessionId,
@@ -587,6 +596,7 @@ export function createSubagentSessionManager(options = {}) {
 			workspaceKey: input.workspaceKey ?? null,
 			projectKey: input.projectKey ?? null,
 			branchId: input.branchId ?? null,
+			workstreamId: normalizeWs(input.workstreamId),
 			researchTrackRef: input.researchTrackRef ?? "project:initial",
 			activityPath: input.activityPath ?? null,
 			systemPrompt: input.systemPrompt,
@@ -688,6 +698,7 @@ export function createSubagentSessionManager(options = {}) {
 			throw new Error("A live Pi/Antigravity session keeps its model settings; use reuse=never to choose another model or thinking level");
 		}
 		job.researchTrackRef = input.researchTrackRef ?? job.researchTrackRef;
+		job.workstreamId = job.workstreamId ?? normalizeWs(input.workstreamId);
 		await send(job.actorId, { body: input.followUp, from: "research-leader" }, { jobId: id, onReady: input.onReady });
 		return publicJob(job);
 	};
@@ -789,6 +800,7 @@ export function createSubagentSessionManager(options = {}) {
 				workspaceKey: data.workspaceKey ?? null,
 				projectKey: data.projectKey ?? null,
 				branchId: data.branchId ?? null,
+				workstreamId: normalizeWs(data.workstreamId),
 				researchTrackRef: data.researchTrackRef ?? "project:initial",
 				activityPath: data.activityPath ?? null,
 				systemPrompt: null,
