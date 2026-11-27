@@ -246,9 +246,9 @@ test("importResearchEvidence adopts evidence and step1320 artifact pointer idemp
 	await assert.rejects(
 		importResearchEvidence(main, ct, {
 			...adoptedInput,
-			artifacts: Array.from({ length: 9 }, (_, i) => ({ name: `a${i}`, path: `p/${i}` })),
+			artifacts: Array.from({ length: 13 }, (_, i) => ({ name: `a${i}`, path: `p/${i}` })),
 		}),
-		/at most 8/,
+		/at most 12/,
 	);
 	await assert.rejects(
 		importResearchEvidence(main, ct, {
@@ -330,39 +330,72 @@ test("research_branch_history branch='*' and import_research_evidence extension 
 	assert.match(adopted.content[0].text, /2 artifact pointer/);
 });
 
-test("importResearchEvidence throws explicit overflow error when merged artifacts exceed 8", async (t) => {
+test("importResearchEvidence adopts 9-12 source artifacts without dropping pointers and throws explicit overflow error above 12", async (t) => {
 	const { main, ct } = await createTwoBranchFixture(t);
-	const sourceArtifacts = Array.from({ length: 8 }, (_, i) => `outputs/source/artifact-${i}.json`);
+	const nineArtifacts = Array.from({ length: 9 }, (_, i) => `outputs/nine/artifact-${i}.json`);
 	await recordRuntimeEvidence(ct, {
-		id: "ev-eight",
-		question: "Eight source artifacts",
-		observation: "Recorded 8 artifacts",
+		id: "ev-nine",
+		question: "Nine source artifacts",
+		observation: "Recorded 9 artifacts",
 		validityJudgment: "valid",
-		conclusion: "All 8 artifacts present",
-		contentFingerprint: "ev-eight-fp",
-		artifacts: sourceArtifacts,
+		conclusion: "All 9 artifacts present",
+		contentFingerprint: "ev-nine-fp",
+		artifacts: nineArtifacts,
 		source: { sessionId: "leader-ct" },
 	});
+	const adoptedNine = await importResearchEvidence(main, ct, {
+		sessionId: "leader-main",
+		evidenceId: "ev-nine",
+		reason: "Adopt all 9 legal source artifacts",
+	});
+	assert.equal(adoptedNine.artifacts.length, 9);
+	assert.deepEqual(
+		adoptedNine.artifacts.map((a) => a.path),
+		nineArtifacts,
+	);
+
+	const twelveArtifacts = Array.from({ length: 12 }, (_, i) => `outputs/source/artifact-${i}.json`);
+	await recordRuntimeEvidence(ct, {
+		id: "ev-twelve",
+		question: "Twelve source artifacts",
+		observation: "Recorded 12 artifacts",
+		validityJudgment: "valid",
+		conclusion: "All 12 artifacts present",
+		contentFingerprint: "ev-twelve-fp",
+		artifacts: twelveArtifacts,
+		source: { sessionId: "leader-ct" },
+	});
+
+	const adoptedTwelve = await importResearchEvidence(main, ct, {
+		sessionId: "leader-main",
+		evidenceId: "ev-twelve",
+		reason: "Adopt all 12 legal source artifacts",
+	});
+	assert.equal(adoptedTwelve.artifacts.length, 12);
+	assert.deepEqual(
+		adoptedTwelve.artifacts.map((a) => a.path),
+		twelveArtifacts,
+	);
 
 	await assert.rejects(
 		importResearchEvidence(main, ct, {
 			sessionId: "leader-main",
-			evidenceId: "ev-eight",
-			reason: "Adding a 9th artifact should fail instead of silently dropping",
-			artifacts: [{ name: "new-extra", path: "outputs/extra/artifact-8.json" }],
+			evidenceId: "ev-twelve",
+			reason: "Adding a 13th artifact should fail instead of silently dropping",
+			artifacts: [{ name: "new-extra", path: "outputs/extra/artifact-12.json" }],
 		}),
-		/9 artifact pointers, exceeding the limit of 8/,
+		/13 artifact pointers, exceeding the limit of 12/,
 	);
-	assert.equal((await readRuntimeSnapshot(main)).evidence.length, 0);
+	assert.equal((await readRuntimeSnapshot(main)).evidence.length, 2);
 
-	// Updating metadata on one of the 8 existing paths keeps count at 8 and succeeds.
+	// Updating metadata on one of the 12 existing paths keeps count at 12 and succeeds.
 	const updated = await importResearchEvidence(main, ct, {
 		sessionId: "leader-main",
-		evidenceId: "ev-eight",
+		evidenceId: "ev-twelve",
 		reason: "Enrich existing artifact pointer without exceeding limit",
 		artifacts: [{ name: "primary", path: "outputs/source/artifact-0.json", kind: "metrics" }],
 	});
-	assert.equal(updated.artifacts.length, 8);
+	assert.equal(updated.artifacts.length, 12);
 	assert.equal(updated.artifacts[0].name, "primary");
 	assert.equal(updated.artifacts[0].kind, "metrics");
 });

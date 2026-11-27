@@ -122,7 +122,7 @@ export async function rewindResearchBranch(runtime, input) {
 	});
 }
 
-const MAX_ADOPTED_ARTIFACTS = 8;
+const MAX_ADOPTED_ARTIFACTS = 12;
 
 function normalizeInputArtifacts(artifacts) {
 	if (artifacts === undefined || artifacts === null) return [];

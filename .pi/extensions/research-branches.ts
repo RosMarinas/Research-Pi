@@ -44,7 +44,7 @@ export default function (pi: ExtensionAPI) {
 			reason: Type.String({ maxLength: 3000 }),
 			checkpointId: Type.Optional(Type.String()),
 			interpretation: Type.Optional(Type.String({ maxLength: 3000 })),
-			artifacts: Type.Optional(Type.Array(ArtifactPointerSchema, { maxItems: 8 })),
+			artifacts: Type.Optional(Type.Array(ArtifactPointerSchema, { maxItems: 12 })),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const target = await resolveResearchRuntime(ctx.cwd);
