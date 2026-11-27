@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import runSupervisorExtension, { RUN_SUPERVISOR_ACTOR_ID } from "../.pi/extensions/run-supervisor.ts";
+import { createCapabilityGrant, resolveCapabilityContext } from "../.pi/lib/host-capabilities.mjs";
 import { researchPiExtensions } from "../.pi/lib/research-extensions.mjs";
 import {
 	RESEARCH_LEADER_ACTOR_ID,
@@ -13,6 +14,7 @@ import {
 	readRuntimeSnapshot,
 	unconsumedRuntimeMessages,
 } from "../.pi/lib/research-runtime.mjs";
+import { WORKSTREAM_ENTRY_KIND } from "../.pi/lib/research-workstreams.mjs";
 import { createRunSupervisor, disposeAllRunSupervisors, getRunSupervisor } from "../.pi/lib/run-supervisor.mjs";
 import { classifyLeaderMessage } from "../.pi/lib/runtime-mailbox-delivery.mjs";
 
@@ -430,4 +432,428 @@ test("watch_run enforces Leader gating, allows Analysis read-only list, survives
 
 	const cancelled = await piRestarted.tool("watch_run").execute("t8", { action: "cancel", id: secondId }, undefined, undefined, leaderCtx);
 	assert.equal(cancelled.details.watch.status, "cancelled");
+});
+
+test("P1-1: watch_run(action='start') inherits active session workstream when workstreamId is omitted", async (t) => {
+	const root = await fixture(t);
+	const stateRoot = join(root, "state");
+	const runtimeRoot = join(stateRoot, "runtime", "projects");
+	const cwd = join(root, "workspace");
+	await mkdir(cwd, { recursive: true });
+
+	const priorStateDir = process.env.RESEARCH_PI_STATE_DIR;
+	const priorRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+	process.env.RESEARCH_PI_STATE_DIR = stateRoot;
+	process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+	t.after(async () => {
+		await disposeAllRunSupervisors();
+		if (priorStateDir === undefined) delete process.env.RESEARCH_PI_STATE_DIR;
+		else process.env.RESEARCH_PI_STATE_DIR = priorStateDir;
+		if (priorRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+		else process.env.RESEARCH_PI_RUNTIME_DIR = priorRuntimeDir;
+	});
+
+	const runtime = await initializeResearchRuntime(cwd, { sessionId: "leader-ws" }, { runtimeRoot });
+	const branchEntries = [
+		{ type: "custom", customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: "experiments" } },
+	];
+	const leaderCtx = fakeCtx(cwd, "leader-ws", branchEntries);
+
+	const pi = createFakePiApi();
+	runSupervisorExtension(pi);
+	await pi.emit("session_start", {}, leaderCtx);
+
+	const outFile = join(cwd, "run.done");
+	const started = await pi.tool("watch_run").execute(
+		"ws-1",
+		{ action: "start", kind: "file", path: "run.done", label: "inherited-ws" },
+		undefined,
+		undefined,
+		leaderCtx,
+	);
+	assert.equal(started.details.watch.workstreamId, "experiments");
+
+	await writeFile(outFile, "ok\n", "utf8");
+	await getRunSupervisor({ stateRoot }).pollOnce();
+
+	const snapshot = await readRuntimeSnapshot(runtime);
+	const inbox = unconsumedRuntimeMessages(snapshot, { to: RESEARCH_LEADER_ACTOR_ID });
+	assert.equal(inbox.length, 1);
+	assert.equal(inbox[0].metadata.workstreamId, "experiments");
+});
+
+test("P1-3: two independent supervisors sharing stateRoot merge watches via lock and respect scope ownership", async (t) => {
+	const root = await fixture(t);
+	const stateRoot = join(root, "state");
+	const fileA = join(root, "a.done");
+	const fileB = join(root, "b.done");
+	await writeFile(fileA, "ready\n", "utf8");
+	await writeFile(fileB, "ready\n", "utf8");
+
+	const settledA = [];
+	const settledB = [];
+	const supA = createRunSupervisor({
+		stateRoot,
+		intervalMs: 60_000,
+		onSettled: async (w) => settledA.push(w),
+	});
+	const supB = createRunSupervisor({
+		stateRoot,
+		intervalMs: 60_000,
+		onSettled: async (w) => settledB.push(w),
+	});
+	t.after(async () => {
+		await supA.dispose();
+		await supB.dispose();
+	});
+
+	supA.registerScope({ projectKey: "proj-1", branchId: "branch-a", workspaceKey: "ws-a" });
+	supB.registerScope({ projectKey: "proj-1", branchId: "branch-b", workspaceKey: "ws-b" });
+
+	const [wA, wB] = await Promise.all([
+		supA.start({ kind: "file", path: fileA, projectKey: "proj-1", branchId: "branch-a", workspaceKey: "ws-a" }),
+		supB.start({ kind: "file", path: fileB, projectKey: "proj-1", branchId: "branch-b", workspaceKey: "ws-b" }),
+	]);
+
+	await supA.dispose();
+	await supB.dispose();
+
+	const third = createRunSupervisor({ stateRoot, intervalMs: 60_000 });
+	t.after(() => third.dispose());
+	const allLoaded = await third.rehydrate();
+	assert.deepEqual(
+		new Set(allLoaded.map((item) => item.id)),
+		new Set([wA.id, wB.id]),
+	);
+	await third.dispose();
+
+	const hostAOnly = createRunSupervisor({
+		stateRoot,
+		intervalMs: 60_000,
+		onSettled: async (w) => settledA.push(w),
+	});
+	t.after(() => hostAOnly.dispose());
+	const loadedForA = await hostAOnly.rehydrate({ projectKey: "proj-1", branchId: "branch-a", workspaceKey: "ws-a" });
+	assert.deepEqual(loadedForA.map((item) => item.id), [wA.id]);
+
+	const doneForA = await hostAOnly.pollOnce();
+	assert.deepEqual(doneForA.map((item) => item.id), [wA.id]);
+	assert.equal(settledA.length, 1);
+	assert.equal(settledB.length, 0);
+
+	const persistedAfterA = JSON.parse(await readFile(join(stateRoot, "supervisor", "watches.json"), "utf8"));
+	assert.deepEqual(persistedAfterA.watches.map((item) => item.id), [wB.id]);
+});
+
+test("P1-4: two-phase pending-delivery persistence retries on onSettled failure across pollOnce and rehydrate", async (t) => {
+	const root = await fixture(t);
+	const stateRoot = join(root, "state");
+	const watchesFile = join(stateRoot, "supervisor", "watches.json");
+	const targetFile = join(root, "done.txt");
+	await writeFile(targetFile, "done\n", "utf8");
+
+	let failDelivery = true;
+	let sawPendingBeforeCallback = false;
+	const delivered = [];
+
+	const first = createRunSupervisor({
+		stateRoot,
+		intervalMs: 60_000,
+		onSettled: async (watch) => {
+			const persisted = JSON.parse(await readFile(watchesFile, "utf8"));
+			const entry = persisted.watches.find((item) => item.id === watch.id);
+			if (entry?.deliveryState === "pending") sawPendingBeforeCallback = true;
+			if (failDelivery) throw new Error("transient mailbox failure");
+			delivered.push(watch);
+		},
+	});
+	t.after(() => first.dispose());
+
+	const w = await first.start({ kind: "file", path: targetFile, label: "retry-me" });
+	const settledNow = await first.pollOnce();
+	assert.equal(settledNow.length, 1);
+	assert.equal(sawPendingBeforeCallback, true, "watches.json must persist deliveryState='pending' before onSettled");
+
+	const afterFailedDelivery = JSON.parse(await readFile(watchesFile, "utf8"));
+	assert.equal(afterFailedDelivery.watches.length, 1);
+	assert.equal(afterFailedDelivery.watches[0].id, w.id);
+	assert.equal(afterFailedDelivery.watches[0].status, "completed");
+	assert.equal(afterFailedDelivery.watches[0].deliveryState, "pending");
+	assert.match(afterFailedDelivery.watches[0].lastError, /transient mailbox failure/);
+	assert.equal(delivered.length, 0);
+
+	// Still failing on a second pollOnce keeps pending on disk
+	await first.pollOnce();
+	assert.equal(delivered.length, 0);
+	const stillPending = JSON.parse(await readFile(watchesFile, "utf8"));
+	assert.equal(stillPending.watches[0].deliveryState, "pending");
+
+	await first.dispose();
+
+	// Restart in a fresh supervisor instance and succeed delivery
+	failDelivery = false;
+	const second = createRunSupervisor({
+		stateRoot,
+		intervalMs: 60_000,
+		onSettled: async (watch) => {
+			delivered.push(watch);
+		},
+	});
+	t.after(() => second.dispose());
+
+	const rehydrated = await second.rehydrate();
+	assert.equal(rehydrated.length, 1);
+	assert.equal(rehydrated[0].deliveryState, "pending");
+
+	await second.pollOnce();
+	assert.equal(delivered.length, 1);
+	assert.equal(delivered[0].id, w.id);
+	assert.equal(delivered[0].status, "completed");
+
+	const afterSuccess = JSON.parse(await readFile(watchesFile, "utf8"));
+	assert.deepEqual(afterSuccess.watches, []);
+});
+
+test("P1-5: --no-full-access denies out-of-project and sensitive watches at start and after rehydrate unless granted", async (t) => {
+	const root = await fixture(t);
+	const stateRoot = join(root, "state");
+	const runtimeRoot = join(stateRoot, "runtime", "projects");
+	const capDir = join(stateRoot, "capabilities");
+	const cwd = join(root, "workspace");
+	const outsideDir = join(root, "outside");
+	const outsideFile = join(outsideDir, "external.log");
+	const sensitiveFile = join(cwd, ".env");
+	await mkdir(cwd, { recursive: true });
+	await mkdir(outsideDir, { recursive: true });
+	await writeFile(outsideFile, "secret-run=ok\n", "utf8");
+	await writeFile(sensitiveFile, "API_KEY=123\n", "utf8");
+
+	const priorStateDir = process.env.RESEARCH_PI_STATE_DIR;
+	const priorRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+	const priorCapDir = process.env.PI_RESEARCH_CAPABILITY_DIR;
+	const priorFullAccess = process.env.RESEARCH_PI_FULL_ACCESS;
+	process.env.RESEARCH_PI_STATE_DIR = stateRoot;
+	process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+	process.env.PI_RESEARCH_CAPABILITY_DIR = capDir;
+	process.env.RESEARCH_PI_FULL_ACCESS = "0";
+	t.after(async () => {
+		await disposeAllRunSupervisors();
+		if (priorStateDir === undefined) delete process.env.RESEARCH_PI_STATE_DIR;
+		else process.env.RESEARCH_PI_STATE_DIR = priorStateDir;
+		if (priorRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+		else process.env.RESEARCH_PI_RUNTIME_DIR = priorRuntimeDir;
+		if (priorCapDir === undefined) delete process.env.PI_RESEARCH_CAPABILITY_DIR;
+		else process.env.PI_RESEARCH_CAPABILITY_DIR = priorCapDir;
+		if (priorFullAccess === undefined) delete process.env.RESEARCH_PI_FULL_ACCESS;
+		else process.env.RESEARCH_PI_FULL_ACCESS = priorFullAccess;
+	});
+
+	await initializeResearchRuntime(cwd, { sessionId: "leader-sec" }, { runtimeRoot });
+	const leaderCtx = fakeCtx(cwd, "leader-sec");
+	const pi = createFakePiApi();
+	runSupervisorExtension(pi);
+	await pi.emit("session_start", {}, leaderCtx);
+	const watchTool = pi.tool("watch_run");
+
+	await assert.rejects(
+		() => watchTool.execute("sec-1", { action: "start", kind: "file", path: outsideFile }, undefined, undefined, leaderCtx),
+		/Read authorization denied/,
+	);
+	await assert.rejects(
+		() => watchTool.execute("sec-2", { action: "start", kind: "file", path: ".env" }, undefined, undefined, leaderCtx),
+		/sensitive project path/,
+	);
+	await assert.rejects(
+		() => watchTool.execute("sec-3", { action: "start", kind: "pid", pid: 999999, exitCodeFile: outsideFile }, undefined, undefined, leaderCtx),
+		/Read authorization denied/,
+	);
+
+	// Persist watches under full access, then switch back to --no-full-access and rehydrate
+	process.env.RESEARCH_PI_FULL_ACCESS = "1";
+	const startedOutside = await watchTool.execute("sec-4", { action: "start", kind: "file", path: outsideFile }, undefined, undefined, leaderCtx);
+	const startedSensitive = await watchTool.execute("sec-5", { action: "start", kind: "file", path: ".env" }, undefined, undefined, leaderCtx);
+	await disposeAllRunSupervisors();
+
+	process.env.RESEARCH_PI_FULL_ACCESS = "0";
+	let probeCalls = 0;
+	const settledDenied = [];
+	const guarded = createRunSupervisor({
+		stateRoot,
+		intervalMs: 60_000,
+		probes: {
+			async stat(path) {
+				probeCalls += 1;
+				return await stat(path);
+			},
+			async readFile(path) {
+				probeCalls += 1;
+				return await readFile(path, "utf8");
+			},
+		},
+		onSettled: async (w) => settledDenied.push(w),
+	});
+	t.after(() => guarded.dispose());
+
+	await guarded.rehydrate();
+	const polled = await guarded.pollOnce();
+	assert.equal(probeCalls, 0, "probes must not read unauthorized files after rehydrate");
+	assert.equal(polled.length, 2);
+	assert.ok(polled.every((item) => item.status === "failed"));
+	assert.ok(settledDenied.some((item) => item.id === startedOutside.details.watch.id && item.status === "failed"));
+	assert.ok(settledDenied.some((item) => item.id === startedSensitive.details.watch.id && item.status === "failed"));
+
+	// Now grant external-read capability for outsideFile and verify start + probe succeed under --no-full-access
+	const capCtx = await resolveCapabilityContext(cwd, "leader-sec", { stateRoot: capDir });
+	await createCapabilityGrant(capCtx, { kind: "external-read", target: outsideFile, directory: false }, "session");
+
+	await disposeAllRunSupervisors();
+	const piGranted = createFakePiApi();
+	runSupervisorExtension(piGranted);
+	await piGranted.emit("session_start", {}, leaderCtx);
+	const grantedWatch = await piGranted.tool("watch_run").execute(
+		"sec-6",
+		{ action: "start", kind: "file", path: outsideFile },
+		undefined,
+		undefined,
+		leaderCtx,
+	);
+	assert.equal(grantedWatch.details.watch.status, "watching");
+	const grantedDone = await getRunSupervisor({ stateRoot }).pollOnce();
+	assert.equal(grantedDone.length, 1);
+	assert.equal(grantedDone[0].id, grantedWatch.details.watch.id);
+	assert.equal(grantedDone[0].status, "completed");
+
+	// Verify injectable authorizePath works deterministically
+	const injected = createRunSupervisor({
+		stateRoot: join(root, "state-injected"),
+		intervalMs: 60_000,
+		authorizePath: async (targetPath) => ({
+			allowed: !targetPath.endsWith("blocked.log"),
+			reason: "blocked by injectable policy",
+		}),
+	});
+	t.after(() => injected.dispose());
+	await assert.rejects(
+		() => injected.start({ kind: "file", path: join(root, "blocked.log") }),
+		/blocked by injectable policy/,
+	);
+});
+
+test("P1-6: branch-scoped cancel rejects sibling branches and list(allScopes=true) stays project-scoped", async (t) => {
+	const root = await fixture(t);
+	const stateRoot = join(root, "state");
+	const runtimeRoot = join(stateRoot, "runtime", "projects");
+	const repoA = join(root, "repo-proj1");
+	const worktreeB = join(root, "repo-proj1-branchB");
+	const repoOther = join(root, "repo-proj2");
+
+	const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	await mkdir(repoA, { recursive: true });
+	git(repoA, "init", "-b", "main");
+	git(repoA, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "init");
+	git(repoA, "worktree", "add", "-b", "branch-b", worktreeB);
+
+	await mkdir(repoOther, { recursive: true });
+	git(repoOther, "init", "-b", "main");
+	git(repoOther, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "other-init");
+
+	const priorStateDir = process.env.RESEARCH_PI_STATE_DIR;
+	const priorRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+	process.env.RESEARCH_PI_STATE_DIR = stateRoot;
+	process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+	t.after(async () => {
+		await disposeAllRunSupervisors();
+		if (priorStateDir === undefined) delete process.env.RESEARCH_PI_STATE_DIR;
+		else process.env.RESEARCH_PI_STATE_DIR = priorStateDir;
+		if (priorRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+		else process.env.RESEARCH_PI_RUNTIME_DIR = priorRuntimeDir;
+	});
+
+	const rtA = await initializeResearchRuntime(repoA, { sessionId: "leader-a" }, { runtimeRoot });
+	const rtB = await initializeResearchRuntime(worktreeB, { sessionId: "leader-b" }, { runtimeRoot });
+	const rtOther = await initializeResearchRuntime(repoOther, { sessionId: "leader-other" }, { runtimeRoot });
+	assert.equal(rtA.projectKey, rtB.projectKey);
+	assert.notEqual(rtA.branchId, rtB.branchId);
+	assert.notEqual(rtA.projectKey, rtOther.projectKey);
+
+	const ctxA = fakeCtx(repoA, "leader-a");
+	const ctxB = fakeCtx(worktreeB, "leader-b");
+	const ctxOther = fakeCtx(repoOther, "leader-other");
+
+	const piA = createFakePiApi();
+	runSupervisorExtension(piA);
+	await piA.emit("session_start", {}, ctxA);
+
+	const piB = createFakePiApi();
+	runSupervisorExtension(piB);
+	await piB.emit("session_start", {}, ctxB);
+
+	const piOther = createFakePiApi();
+	runSupervisorExtension(piOther);
+	await piOther.emit("session_start", {}, ctxOther);
+
+	const wA = await piA.tool("watch_run").execute("b-a", { action: "start", kind: "slurm", jobId: "111" }, undefined, undefined, ctxA);
+	const wB = await piB.tool("watch_run").execute("b-b", { action: "start", kind: "slurm", jobId: "222" }, undefined, undefined, ctxB);
+	const wOther = await piOther.tool("watch_run").execute("b-o", { action: "start", kind: "slurm", jobId: "333" }, undefined, undefined, ctxOther);
+
+	// Simulate fresh Host on branch A where only branch A's watches are rehydrated in memory
+	await disposeAllRunSupervisors();
+	const piARestarted = createFakePiApi();
+	runSupervisorExtension(piARestarted);
+	await piARestarted.emit("session_start", {}, ctxA);
+
+	const listDefault = await piARestarted.tool("watch_run").execute("l-1", { action: "list" }, undefined, undefined, ctxA);
+	assert.deepEqual(listDefault.details.watches.map((item) => item.id), [wA.details.watch.id]);
+
+	const listAllScopes = await piARestarted.tool("watch_run").execute("l-2", { action: "list", allScopes: true }, undefined, undefined, ctxA);
+	const allIds = new Set(listAllScopes.details.watches.map((item) => item.id));
+	assert.ok(allIds.has(wA.details.watch.id));
+	assert.ok(allIds.has(wB.details.watch.id));
+	assert.ok(!allIds.has(wOther.details.watch.id), "list(allScopes=true) must never leak another project's watches");
+
+	await assert.rejects(
+		() => piARestarted.tool("watch_run").execute("c-1", { action: "cancel", id: wB.details.watch.id }, undefined, undefined, ctxA),
+		/sibling branch/,
+	);
+	await assert.rejects(
+		() => piARestarted.tool("watch_run").execute("c-2", { action: "cancel", id: wOther.details.watch.id }, undefined, undefined, ctxA),
+		/another project/,
+	);
+});
+
+test("P2-2: cancel() while evaluateWatch is in flight keeps watch cancelled and never calls onSettled", async (t) => {
+	const root = await fixture(t);
+	const stateRoot = join(root, "state");
+	let probeStartedResolve;
+	const probeStarted = new Promise((resolve) => { probeStartedResolve = resolve; });
+	let releaseProbeResolve;
+	const releaseProbe = new Promise((resolve) => { releaseProbeResolve = resolve; });
+	const settled = [];
+
+	const supervisor = createRunSupervisor({
+		stateRoot,
+		intervalMs: 60_000,
+		probes: {
+			async file() {
+				probeStartedResolve();
+				await releaseProbe;
+				return { settled: true, status: "completed", summary: "completed late" };
+			},
+		},
+		onSettled: async (watch) => settled.push(watch),
+	});
+	t.after(() => supervisor.dispose());
+
+	const watch = await supervisor.start({ kind: "file", path: join(root, "race.txt"), label: "race-watch" });
+	const pollPromise = supervisor.pollOnce();
+	await probeStarted;
+
+	const cancelled = await supervisor.cancel(watch.id);
+	assert.equal(cancelled.status, "cancelled");
+
+	releaseProbeResolve();
+	const pollResult = await pollPromise;
+	assert.deepEqual(pollResult, []);
+	assert.equal(settled.length, 0, "cancelled watch must never emit onSettled");
+	assert.equal(supervisor.list({ status: "all" })[0].status, "cancelled");
 });

@@ -3,6 +3,20 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import {
+	isForbiddenCredentialRead,
+	listCapabilityGrants,
+	prepareCapabilityRequest,
+	resolveCapabilityContext,
+} from "./host-capabilities.mjs";
+import { withOwnerFileLock } from "./owner-file-lock.mjs";
+import {
+	isSensitiveProjectPath,
+	isWithinRoot,
+	researchPiFullAccessEnabled,
+	resolveBoundaryPath,
+	resolveProjectRoot,
+} from "./project-boundary.mjs";
 
 const execFile = promisify(execFileCallback);
 
@@ -95,6 +109,7 @@ function publicWatch(watch) {
 		id: watch.id,
 		kind: watch.kind,
 		status: watch.status,
+		deliveryState: watch.deliveryState ?? null,
 		label: watch.label,
 		workstreamId: watch.workstreamId ?? null,
 		summary: watch.summary ?? null,
@@ -135,6 +150,147 @@ function publicWatch(watch) {
 	};
 }
 
+function serializePersistedWatch(watch) {
+	const record = publicWatch(watch);
+	if (watch.capabilitySessionId) record.capabilitySessionId = watch.capabilitySessionId;
+	if (watch.projectRoot) record.projectRoot = watch.projectRoot;
+	return record;
+}
+
+function shouldPersistWatch(watch) {
+	return watch.status === "watching" || watch.deliveryState === "pending";
+}
+
+function watchReadPaths(watch) {
+	if (watch.kind === "file") return watch.path ? [watch.path] : [];
+	if (watch.kind === "pid") return [watch.exitCodeFile, watch.successFile].filter(Boolean);
+	return [];
+}
+
+function normalizeScope(scope) {
+	if (!scope || typeof scope !== "object") return null;
+	const projectKey = scope.projectKey ? String(scope.projectKey) : null;
+	const branchId = scope.branchId !== undefined ? (scope.branchId ? String(scope.branchId) : null) : undefined;
+	const workspaceKey = scope.workspaceKey ? String(scope.workspaceKey) : null;
+	if (!projectKey && !workspaceKey) return null;
+	return { projectKey, branchId, workspaceKey };
+}
+
+function scopeKey(scope) {
+	if (scope.projectKey) {
+		const branchPart = scope.branchId === undefined ? "*" : (scope.branchId ?? "");
+		const wsPart = scope.branchId == null && scope.workspaceKey ? scope.workspaceKey : "";
+		return `project:${scope.projectKey}:${branchPart}:${wsPart}`;
+	}
+	return `workspace:${scope.workspaceKey}`;
+}
+
+function watchMatchesScope(watch, scope) {
+	if (!scope) return true;
+	if (scope.projectKey) {
+		if (watch.projectKey !== scope.projectKey) return false;
+		if (scope.branchId !== undefined && (watch.branchId ?? null) !== (scope.branchId ?? null)) return false;
+		if (scope.branchId == null && scope.workspaceKey && watch.workspaceKey && watch.workspaceKey !== scope.workspaceKey) {
+			return false;
+		}
+		return true;
+	}
+	if (scope.workspaceKey) {
+		return watch.workspaceKey === scope.workspaceKey;
+	}
+	return false;
+}
+
+function matchesWatchFilter(watch, filter = {}) {
+	if (filter.status && filter.status !== "all" && watch.status !== filter.status) return false;
+	if (filter.activeOnly && watch.status !== "watching") return false;
+	if (filter.kind && watch.kind !== filter.kind) return false;
+	if (filter.workstreamId !== undefined && watch.workstreamId !== filter.workstreamId) return false;
+	if (filter.projectKey !== undefined && (watch.projectKey ?? null) !== (filter.projectKey ?? null)) return false;
+	if (filter.branchId !== undefined && (watch.branchId ?? null) !== (filter.branchId ?? null)) return false;
+	if (filter.workspaceKey !== undefined && (watch.workspaceKey ?? null) !== (filter.workspaceKey ?? null)) return false;
+	return true;
+}
+
+/**
+ * Authorize reading a target watch path against the project boundary,
+ * sensitive-file rules, and external-read capability grants.
+ */
+export async function authorizeWatchReadPath(targetPath, watch = {}, options = {}) {
+	const env = options.env ?? process.env;
+	if (researchPiFullAccessEnabled(env)) return { allowed: true };
+	const rawRoot = watch.projectRoot ?? watch.cwd ?? options.projectRoot ?? options.cwd;
+	if (!rawRoot) return { allowed: true };
+
+	const projectRoot = await resolveProjectRoot(rawRoot);
+	const candidate = watch.cwd ? resolve(watch.cwd, targetPath) : resolve(projectRoot, targetPath);
+	const info = await resolveBoundaryPath(projectRoot, candidate);
+
+	if (info.inside) {
+		if (info.sensitive || isSensitiveProjectPath(info.root, info.resolvedPath)) {
+			return {
+				allowed: false,
+				reason: `Read authorization denied for sensitive project path: ${info.resolvedPath}`,
+			};
+		}
+		return { allowed: true };
+	}
+
+	if (isForbiddenCredentialRead(info.lexicalPath) || isForbiddenCredentialRead(info.resolvedPath)) {
+		return {
+			allowed: false,
+			reason: `Read authorization denied for credential path: ${info.resolvedPath}`,
+		};
+	}
+
+	const sessionIds = [
+		...new Set(
+			[
+				watch.capabilitySessionId,
+				options.sessionId,
+				env.RESEARCH_PI_CAPABILITY_SESSION_ID,
+				"run-supervisor",
+			].filter(Boolean),
+		),
+	];
+
+	for (const capSessionId of sessionIds) {
+		let capabilityContext;
+		try {
+			capabilityContext = await resolveCapabilityContext(
+				info.root,
+				capSessionId,
+				options.capabilityStateRoot ? { stateRoot: options.capabilityStateRoot } : {},
+			);
+		} catch {
+			continue;
+		}
+		const grants = await listCapabilityGrants(capabilityContext).catch(() => []);
+		const matched = grants.find(
+			(grant) =>
+				grant?.kind === "external-read" &&
+				(grant.directory ? isWithinRoot(grant.target, info.resolvedPath) : grant.target === info.resolvedPath),
+		);
+		if (!matched) continue;
+		try {
+			await prepareCapabilityRequest(capabilityContext, { kind: "external-read", path: candidate });
+		} catch (error) {
+			if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") {
+				return {
+					allowed: false,
+					reason: error instanceof Error ? error.message : String(error),
+				};
+			}
+		}
+		return { allowed: true, grant: matched };
+	}
+
+	return {
+		allowed: false,
+		reason: `Read authorization denied for out-of-project path without external-read grant: ${info.resolvedPath}. Ask the user to run /boundary grant-read ${JSON.stringify(info.resolvedPath)}`,
+	};
+}
+
 function buildWatchRecord(spec, nowMs) {
 	const kind = String(spec?.kind ?? "").trim();
 	if (!WATCH_KINDS.has(kind)) {
@@ -160,11 +316,16 @@ function buildWatchRecord(spec, nowMs) {
 	const deadlineMs = Number.isFinite(spec.deadlineMs)
 		? spec.deadlineMs
 		: (timeoutMs !== null ? createdAtMs + timeoutMs : null);
+	const status = spec.status === "watching" || !spec.status ? "watching" : String(spec.status);
+	const deliveryState = spec.deliveryState === "pending" || spec.deliveryState === "delivered"
+		? spec.deliveryState
+		: null;
 
 	const base = {
 		id,
 		kind,
-		status: spec.status === "watching" || !spec.status ? "watching" : String(spec.status),
+		status,
+		deliveryState,
 		label: String(spec.label ?? "").trim() || defaultLabel({ ...spec, kind }),
 		workstreamId: spec.workstreamId ? String(spec.workstreamId).trim() : null,
 		summary: spec.summary ?? null,
@@ -176,11 +337,13 @@ function buildWatchRecord(spec, nowMs) {
 		deadlineMs,
 		deadlineAt: deadlineMs !== null ? new Date(deadlineMs).toISOString() : null,
 		cwd,
+		projectRoot: spec.projectRoot ? resolve(String(spec.projectRoot)) : null,
 		projectKey: spec.projectKey ?? null,
 		branchId: spec.branchId ?? null,
 		workspaceKey: spec.workspaceKey ?? null,
 		runtimeRoot: spec.runtimeRoot ?? null,
 		researchTrackRef: spec.researchTrackRef ?? null,
+		capabilitySessionId: spec.capabilitySessionId ? String(spec.capabilitySessionId) : null,
 		lastError: spec.lastError ?? null,
 	};
 
@@ -243,8 +406,16 @@ export function createRunSupervisor(options = {}) {
 	const stateRoot = resolve(options.stateRoot ?? process.env.RESEARCH_PI_STATE_DIR ?? ".pi");
 	const intervalMs = Number.isFinite(options.intervalMs) && options.intervalMs > 0 ? options.intervalMs : 5000;
 	const watchesPath = join(stateRoot, "supervisor", "watches.json");
+	const lockPath = join(stateRoot, "supervisor", "watches.lock");
 	const clock = options.now ?? (() => Date.now());
 	let onSettled = typeof options.onSettled === "function" ? options.onSettled : null;
+	const authorizePath = typeof options.authorizePath === "function"
+		? options.authorizePath
+		: (targetPath, watch) => authorizeWatchReadPath(targetPath, watch, {
+			env: options.env,
+			capabilityStateRoot: options.capabilityStateRoot,
+			sessionId: options.sessionId,
+		});
 
 	const probeOverrides = options.probes ?? {};
 	const probeStat = probeOverrides.stat ?? stat;
@@ -253,22 +424,69 @@ export function createRunSupervisor(options = {}) {
 	const probeExec = probeOverrides.exec ?? defaultExec;
 
 	const watches = new Map();
+	const registeredScopes = new Map();
 	let timer = null;
 	let disposed = false;
 	let persistChain = Promise.resolve();
 	let pollQueue = Promise.resolve();
 	let inFlightPoll = null;
 
-	const persistActiveWatches = () => {
-		const active = [...watches.values()]
-			.filter((watch) => watch.status === "watching")
-			.map((watch) => publicWatch(watch));
-		const payload = JSON.stringify({ version: 1, watches: active }, null, 2);
+	const registerScope = (scope) => {
+		const normalized = normalizeScope(scope);
+		if (!normalized) return null;
+		registeredScopes.set(scopeKey(normalized), normalized);
+		return normalized;
+	};
+
+	const matchesRegisteredScopes = (watch) => {
+		if (registeredScopes.size === 0) return true;
+		for (const scope of registeredScopes.values()) {
+			if (watchMatchesScope(watch, scope)) return true;
+		}
+		return false;
+	};
+
+	const readPersistedRecords = async () => {
+		try {
+			const parsed = JSON.parse(await readFile(watchesPath, "utf8"));
+			return Array.isArray(parsed?.watches) ? parsed.watches : [];
+		} catch (error) {
+			if (error?.code === "ENOENT") return [];
+			return [];
+		}
+	};
+
+	const persistWatchChanges = ({ upserts = [], removeIds = [] } = {}) => {
+		const upsertSnapshots = upserts.filter(shouldPersistWatch).map(serializePersistedWatch);
+		const implicitRemoves = upserts.filter((watch) => !shouldPersistWatch(watch)).map((watch) => watch.id);
+		const deletes = new Set([...removeIds, ...implicitRemoves]);
+		if (!upsertSnapshots.length && !deletes.size) return persistChain;
 		const write = async () => {
 			await mkdir(dirname(watchesPath), { recursive: true, mode: 0o700 });
-			const temporary = `${watchesPath}.${randomUUID()}.tmp`;
-			await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600 });
-			await rename(temporary, watchesPath);
+			await withOwnerFileLock(lockPath, async () => {
+				const existing = await readPersistedRecords();
+				const merged = new Map();
+				for (const item of existing) {
+					if (item && typeof item === "object" && item.id) {
+						merged.set(item.id, item);
+					}
+				}
+				for (const id of deletes) {
+					merged.delete(id);
+				}
+				for (const record of upsertSnapshots) {
+					merged.set(record.id, record);
+				}
+				const payload = JSON.stringify({ version: 1, watches: [...merged.values()] }, null, 2);
+				const temporary = `${watchesPath}.${process.pid}.${randomUUID()}.tmp`;
+				await writeFile(temporary, payload, { encoding: "utf8", mode: 0o600 });
+				await rename(temporary, watchesPath);
+			}, {
+				attempts: 250,
+				waitMs: 15,
+				staleMs: 30_000,
+				timeoutMessage: `Timed out acquiring run-supervisor watches lock: ${lockPath}`,
+			});
 		};
 		persistChain = persistChain.then(write, write);
 		return persistChain;
@@ -280,20 +498,47 @@ export function createRunSupervisor(options = {}) {
 		timer = null;
 	};
 
-	const hasActiveWatches = () => {
+	const hasPendingWork = () => {
 		for (const watch of watches.values()) {
-			if (watch.status === "watching") return true;
+			if (!matchesRegisteredScopes(watch)) continue;
+			if (watch.status === "watching" || watch.deliveryState === "pending") return true;
 		}
 		return false;
 	};
 
 	const ensureTimer = () => {
-		if (disposed || timer || !hasActiveWatches()) return;
+		if (disposed || timer || !hasPendingWork()) return;
 		timer = setInterval(() => {
 			if (disposed || inFlightPoll) return;
 			void pollOnce().catch(() => undefined);
 		}, intervalMs);
 		timer.unref?.();
+	};
+
+	const checkWatchAuthorization = async (watch) => {
+		const paths = watchReadPaths(watch);
+		if (!paths.length) return { allowed: true };
+		const snapshot = serializePersistedWatch(watch);
+		for (const targetPath of paths) {
+			let result;
+			try {
+				result = await authorizePath(targetPath, snapshot);
+			} catch (error) {
+				return {
+					allowed: false,
+					reason: error instanceof Error ? error.message : String(error),
+				};
+			}
+			if (result === false || (result && typeof result === "object" && result.allowed === false)) {
+				return {
+					allowed: false,
+					reason: result && typeof result === "object" && result.reason
+						? String(result.reason)
+						: `Read authorization denied for path: ${targetPath}`,
+				};
+			}
+		}
+		return { allowed: true };
 	};
 
 	const probeFileWatch = async (watch) => {
@@ -474,6 +719,17 @@ export function createRunSupervisor(options = {}) {
 	};
 
 	const evaluateWatch = async (watch) => {
+		if (watch.kind === "file" || watch.kind === "pid") {
+			const auth = await checkWatchAuthorization(watch);
+			if (!auth.allowed) {
+				return {
+					settled: true,
+					status: "failed",
+					summary: auth.reason,
+					authError: auth.reason,
+				};
+			}
+		}
 		let rawOutcome;
 		if (watch.kind === "file") rawOutcome = await probeFileWatch(watch);
 		else if (watch.kind === "pid") rawOutcome = await probePidWatch(watch);
@@ -483,8 +739,9 @@ export function createRunSupervisor(options = {}) {
 
 	const runPollPass = async () => {
 		if (disposed) return [];
-		const currentMs = clock();
-		const active = [...watches.values()].filter((watch) => watch.status === "watching");
+		const active = [...watches.values()].filter(
+			(watch) => watch.status === "watching" && matchesRegisteredScopes(watch),
+		);
 		const newlySettled = [];
 
 		for (const watch of active) {
@@ -492,8 +749,10 @@ export function createRunSupervisor(options = {}) {
 			let outcome = { settled: false };
 			try {
 				outcome = await evaluateWatch(watch);
-				watch.lastError = null;
+				if (disposed || watch.status !== "watching") continue;
+				watch.lastError = outcome.authError ?? null;
 			} catch (error) {
+				if (disposed || watch.status !== "watching") continue;
 				watch.lastError = error instanceof Error ? error.message : String(error);
 			}
 			const checkMs = clock();
@@ -508,29 +767,51 @@ export function createRunSupervisor(options = {}) {
 			}
 
 			if (outcome.settled) {
+				if (disposed || watch.status !== "watching") continue;
 				watch.status = outcome.status;
 				watch.settledAt = new Date(checkMs).toISOString();
 				watch.summary = outcome.summary;
+				watch.deliveryState = "pending";
 				newlySettled.push(watch);
 			}
 		}
 
 		if (newlySettled.length) {
-			await persistActiveWatches();
-			for (const watch of newlySettled) {
-				if (disposed) break;
-				const snapshot = publicWatch(watch);
-				if (onSettled) {
-					try {
-						await onSettled(snapshot);
-					} catch {
-						// Do not let notification failure interrupt other settled watches.
-					}
+			await persistWatchChanges({ upserts: newlySettled });
+		}
+
+		const pendingDelivery = [...watches.values()].filter(
+			(watch) =>
+				watch.deliveryState === "pending" &&
+				TERMINAL_STATUSES.has(watch.status) &&
+				watch.status !== "cancelled" &&
+				matchesRegisteredScopes(watch),
+		);
+
+		for (const watch of pendingDelivery) {
+			if (disposed || watch.status === "cancelled" || watch.deliveryState !== "pending") continue;
+			const snapshot = publicWatch(watch);
+			if (onSettled) {
+				try {
+					await onSettled(snapshot);
+					watch.deliveryState = "delivered";
+					watch.lastError = null;
+					watch.updatedAt = new Date(clock()).toISOString();
+					await persistWatchChanges({ removeIds: [watch.id] });
+				} catch (error) {
+					watch.deliveryState = "pending";
+					watch.lastError = error instanceof Error ? error.message : String(error);
+					watch.updatedAt = new Date(clock()).toISOString();
+					await persistWatchChanges({ upserts: [watch] });
 				}
+			} else {
+				watch.deliveryState = "delivered";
+				watch.updatedAt = new Date(clock()).toISOString();
+				await persistWatchChanges({ removeIds: [watch.id] });
 			}
 		}
 
-		if (!hasActiveWatches()) stopTimer();
+		if (!hasPendingWork()) stopTimer();
 		else ensureTimer();
 
 		return newlySettled.map((watch) => publicWatch(watch));
@@ -557,8 +838,12 @@ export function createRunSupervisor(options = {}) {
 		if (watches.has(watch.id)) {
 			throw new Error(`Watch ${watch.id} already exists`);
 		}
+		const auth = await checkWatchAuthorization(watch);
+		if (!auth.allowed) {
+			throw new Error(auth.reason);
+		}
 		watches.set(watch.id, watch);
-		await persistActiveWatches();
+		await persistWatchChanges({ upserts: [watch] });
 		ensureTimer();
 		return publicWatch(watch);
 	};
@@ -566,16 +851,37 @@ export function createRunSupervisor(options = {}) {
 	const list = (filter = {}) => {
 		const results = [];
 		for (const watch of watches.values()) {
-			if (filter.status && filter.status !== "all" && watch.status !== filter.status) continue;
-			if (filter.activeOnly && watch.status !== "watching") continue;
-			if (filter.kind && watch.kind !== filter.kind) continue;
-			if (filter.workstreamId !== undefined && watch.workstreamId !== filter.workstreamId) continue;
-			if (filter.projectKey !== undefined && watch.projectKey && watch.projectKey !== filter.projectKey) continue;
-			if (filter.branchId !== undefined && (watch.branchId ?? null) !== (filter.branchId ?? null)) continue;
-			if (filter.workspaceKey !== undefined && watch.workspaceKey && watch.workspaceKey !== filter.workspaceKey) continue;
+			if (!matchesWatchFilter(watch, filter)) continue;
 			results.push(publicWatch(watch));
 		}
 		return results;
+	};
+
+	const listAll = async (filter = {}) => {
+		const byId = new Map();
+		for (const watch of watches.values()) {
+			if (matchesWatchFilter(watch, filter)) {
+				byId.set(watch.id, publicWatch(watch));
+			}
+		}
+		const persisted = await readPersistedRecords();
+		const nowMs = clock();
+		for (const item of persisted) {
+			if (!item || typeof item !== "object" || !item.id || byId.has(item.id) || watches.has(item.id)) continue;
+			try {
+				const watch = buildWatchRecord({
+					...item,
+					createdAtMs: item.createdAt ? Date.parse(item.createdAt) : nowMs,
+					deadlineMs: item.deadlineAt ? Date.parse(item.deadlineAt) : undefined,
+				}, nowMs);
+				if (matchesWatchFilter(watch, filter)) {
+					byId.set(watch.id, publicWatch(watch));
+				}
+			} catch {
+				// Skip malformed persisted watch records.
+			}
+		}
+		return [...byId.values()];
 	};
 
 	const cancel = async (id) => {
@@ -585,28 +891,26 @@ export function createRunSupervisor(options = {}) {
 		if (watch.status !== "watching") return publicWatch(watch);
 		const nowIso = new Date(clock()).toISOString();
 		watch.status = "cancelled";
+		watch.deliveryState = null;
 		watch.updatedAt = nowIso;
 		watch.settledAt = nowIso;
 		watch.summary = `${watch.label} cancelled.`;
-		await persistActiveWatches();
-		if (!hasActiveWatches()) stopTimer();
+		await persistWatchChanges({ removeIds: [watch.id] });
+		if (!hasPendingWork()) stopTimer();
 		return publicWatch(watch);
 	};
 
-	const rehydrate = async () => {
+	const rehydrate = async (scope) => {
 		if (disposed) return [];
-		let parsed;
-		try {
-			parsed = JSON.parse(await readFile(watchesPath, "utf8"));
-		} catch (error) {
-			if (error?.code === "ENOENT") return [];
-			return [];
-		}
-		const records = Array.isArray(parsed?.watches) ? parsed.watches : [];
+		if (scope !== undefined) registerScope(scope);
+		const records = await readPersistedRecords();
 		const loaded = [];
 		const nowMs = clock();
 		for (const item of records) {
-			if (!item || typeof item !== "object" || item.status !== "watching") continue;
+			if (!item || typeof item !== "object") continue;
+			const isActive = item.status === "watching";
+			const isPendingDelivery = item.deliveryState === "pending" && TERMINAL_STATUSES.has(item.status) && item.status !== "cancelled";
+			if (!isActive && !isPendingDelivery) continue;
 			if (!item.id || watches.has(item.id)) continue;
 			try {
 				const watch = buildWatchRecord({
@@ -614,13 +918,14 @@ export function createRunSupervisor(options = {}) {
 					createdAtMs: item.createdAt ? Date.parse(item.createdAt) : nowMs,
 					deadlineMs: item.deadlineAt ? Date.parse(item.deadlineAt) : undefined,
 				}, nowMs);
+				if (!matchesRegisteredScopes(watch)) continue;
 				watches.set(watch.id, watch);
 				loaded.push(publicWatch(watch));
 			} catch {
 				// Skip malformed persisted watch records.
 			}
 		}
-		if (hasActiveWatches()) ensureTimer();
+		if (hasPendingWork()) ensureTimer();
 		return loaded;
 	};
 
@@ -632,6 +937,7 @@ export function createRunSupervisor(options = {}) {
 		await pollQueue.catch(() => undefined);
 		await persistChain.catch(() => undefined);
 		watches.clear();
+		registeredScopes.clear();
 	};
 
 	const api = {
@@ -639,8 +945,10 @@ export function createRunSupervisor(options = {}) {
 		watchesPath,
 		start,
 		list,
+		listAll,
 		cancel,
 		rehydrate,
+		registerScope,
 		pollOnce,
 		dispose,
 		setOnSettled(handler) {

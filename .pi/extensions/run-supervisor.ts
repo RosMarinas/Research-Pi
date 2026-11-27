@@ -11,7 +11,8 @@ import {
 	runtimeScopeOptions,
 	runtimeSessionInheritancePolicy,
 } from "../lib/research-runtime.mjs";
-import { getRunSupervisor } from "../lib/run-supervisor.mjs";
+import { resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
+import { authorizeWatchReadPath, getRunSupervisor } from "../lib/run-supervisor.mjs";
 
 export const RUN_SUPERVISOR_ACTOR_ID = "run-supervisor";
 
@@ -76,7 +77,20 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		if (ctx?.cwd) lastCwd = ctx.cwd;
+		if (ctx?.cwd) {
+			lastCwd = ctx.cwd;
+			try {
+				const runtime = await resolveResearchRuntime(ctx.cwd);
+				await supervisor.rehydrate({
+					projectKey: runtime.projectKey,
+					branchId: runtime.branchId ?? null,
+					workspaceKey: runtime.workspaceKey,
+				});
+				return;
+			} catch {
+				// Fall back to unscoped rehydrate if runtime cannot be resolved.
+			}
+		}
 		await supervisor.rehydrate();
 	});
 
@@ -122,13 +136,14 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 			const snapshot = await readRuntimeSnapshot(runtime);
 
 			if (params.action === "list") {
-				const watches = supervisor.list(params.allScopes
-					? {
+				const watches = params.allScopes
+					? await supervisor.listAll({
 						status: params.status,
 						kind: params.kind,
 						workstreamId: params.workstreamId,
-					}
-					: {
+						projectKey: runtime.projectKey,
+					})
+					: supervisor.list({
 						status: params.status,
 						kind: params.kind,
 						workstreamId: params.workstreamId,
@@ -157,11 +172,22 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 
 			if (params.action === "cancel") {
 				if (!params.id) throw new Error("watch_run action='cancel' requires id");
-				const existing = supervisor.list({ allScopes: true }).find((item: any) => item.id === params.id);
+				const allWatches = await supervisor.listAll();
+				const existing = allWatches.find((item: any) => item.id === params.id);
 				if (!existing) throw new Error(`Unknown watch: ${params.id}`);
-				if (existing.projectKey && existing.projectKey !== runtime.projectKey) {
+				if ((existing.projectKey ?? null) !== runtime.projectKey) {
 					throw new Error(`Watch ${params.id} belongs to another project`);
 				}
+				if ((existing.branchId ?? null) !== (runtime.branchId ?? null)) {
+					throw new Error(
+						`Watch ${params.id} belongs to sibling branch ${existing.branchId ?? "default"} and cannot be cancelled from branch ${runtime.branchId ?? "default"}`,
+					);
+				}
+				await supervisor.rehydrate({
+					projectKey: runtime.projectKey,
+					branchId: runtime.branchId ?? null,
+					workspaceKey: runtime.workspaceKey,
+				});
 				const cancelled = await supervisor.cancel(params.id);
 				return {
 					content: [{ type: "text", text: `Cancelled watch ${cancelled.id} (${cancelled.label}).` }],
@@ -170,11 +196,42 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 			}
 
 			if (!params.kind) throw new Error("watch_run action='start' requires kind ('file' | 'pid' | 'slurm')");
+			const targetCwd = runtime.workspaceRoot ?? ctx.cwd;
+			const capabilitySessionId = process.env.RESEARCH_PI_CAPABILITY_SESSION_ID ?? sessionId;
+			const pathsToAuthorize = params.kind === "file"
+				? [params.path].filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+				: params.kind === "pid"
+					? [params.exitCodeFile, params.successFile].filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+					: [];
+			for (const targetPath of pathsToAuthorize) {
+				const auth = await authorizeWatchReadPath(
+					targetPath,
+					{
+						cwd: targetCwd,
+						projectRoot: targetCwd,
+						capabilitySessionId,
+					},
+					{ sessionId: capabilitySessionId },
+				);
+				if (!auth.allowed) {
+					throw new Error(auth.reason ?? `Read authorization denied for path: ${targetPath}`);
+				}
+			}
+
+			const explicitWorkstreamId = typeof params.workstreamId === "string" && params.workstreamId.trim()
+				? params.workstreamId.trim()
+				: null;
+			const workstreamId = explicitWorkstreamId ?? resolveSessionWorkstream(ctx.sessionManager.getBranch?.() ?? []);
 			const track = runtimeResearchTrack(snapshot);
+			supervisor.registerScope({
+				projectKey: runtime.projectKey,
+				branchId: runtime.branchId ?? null,
+				workspaceKey: runtime.workspaceKey,
+			});
 			const watch = await supervisor.start({
 				kind: params.kind,
 				label: params.label,
-				workstreamId: params.workstreamId,
+				workstreamId,
 				timeoutMs: params.timeoutMs,
 				path: params.path,
 				nonEmpty: params.nonEmpty,
@@ -183,12 +240,14 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 				exitCodeFile: params.exitCodeFile,
 				successFile: params.successFile,
 				jobId: params.jobId,
-				cwd: runtime.workspaceRoot ?? ctx.cwd,
+				cwd: targetCwd,
+				projectRoot: targetCwd,
 				projectKey: runtime.projectKey,
 				branchId: runtime.branchId ?? null,
 				workspaceKey: runtime.workspaceKey,
 				runtimeRoot: runtime.runtimeRoot,
 				researchTrackRef: track.ref,
+				capabilitySessionId,
 			});
 			return {
 				content: [{ type: "text", text: `Started watch ${watch.id} (${watch.kind}: ${watch.label}).` }],
