@@ -6,12 +6,14 @@ import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { runtimeMessageContextText } from '../.pi/lib/research-context.mjs';
-import { subagentModelCard } from '../.pi/lib/subagent-message.mjs';
+import { formatLeaderMailboxDigest, subagentModelCard } from '../.pi/lib/subagent-message.mjs';
+import { classifyLeaderMessage, deriveLeaderAttachmentReason, planLeaderMailboxBatch } from '../.pi/lib/runtime-mailbox-delivery.mjs';
 import { subagentConversationExtension } from '../.pi/lib/subagent-conversation-extension.mjs';
 import { createSubagentSessionManager } from '../.pi/lib/subagent-sessions.mjs';
 import {
  initializeResearchRuntime, readRuntimeSnapshot, runtimeActorAttachment, claimRuntimeActorAttachment,
  recordSubagentRuntimeEvent, acknowledgeDirectSubagentTerminalResult, unconsumedRuntimeMessages,
+ createRuntimeMessage, ensureRuntimeActor, RESEARCH_LEADER_ACTOR_ID,
 } from '../.pi/lib/research-runtime.mjs';
 
 async function fixture(t) {
@@ -155,4 +157,249 @@ test('a passive note during an active mission keeps its final reporting obligati
  assert.equal((await finish()).reportToLeader, true);
  await manager.send(job.actorId, { from: 'user', type: 'notify', body: 'Discuss this with me.' });
  assert.equal((await finish()).reportToLeader, false);
+});
+
+async function setupLeaderRuntimeExtension(t, { sessionId = 'leader-1', initialIdle = true } = {}) {
+ const root = await fixture(t);
+ const runtimeRoot = join(root, 'runtime');
+ const cwd = join(root, 'project');
+ await mkdir(cwd);
+ const priorRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+ process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+ t.after(() => {
+  if (priorRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+  else process.env.RESEARCH_PI_RUNTIME_DIR = priorRuntimeDir;
+ });
+ const { default: researchRuntimeExtension } = await import('../.pi/extensions/research-runtime.ts');
+ const handlers = new Map();
+ const entries = [];
+ const sentMessages = [];
+ let idle = initialIdle;
+ let currentSessionId = sessionId;
+ const pi = {
+  on(name, handler) { handlers.set(name, [...handlers.get(name) ?? [], handler]); },
+  registerTool() {},
+  registerCommand() {},
+  registerMessageRenderer() {},
+  registerEntryRenderer() {},
+  getActiveTools: () => [],
+  appendEntry(customType, data) { entries.push({ type: 'custom', id: `entry-${entries.length}`, customType, data }); },
+  sendMessage(message, options) { sentMessages.push({ message, options }); },
+ };
+ researchRuntimeExtension(pi);
+ const ctx = {
+  cwd,
+  hasUI: false,
+  isIdle: () => idle,
+  abort() {},
+  getContextUsage: () => null,
+  sessionManager: {
+   getSessionId: () => currentSessionId,
+   getLeafId: () => null,
+   getSessionFile: () => undefined,
+   getBranch: () => entries,
+  },
+ };
+ const emit = async (name, event = {}) => {
+  let result;
+  for (const handler of handlers.get(name) ?? []) result = await handler(event, ctx);
+  return result;
+ };
+ t.after(async () => { await emit('session_shutdown', {}); });
+ return {
+  root, runtimeRoot, cwd, entries, sentMessages, ctx, emit,
+  setIdle(value) { idle = value; },
+  setSessionId(value) { currentSessionId = value; },
+ };
+}
+
+test('classifyLeaderMessage, formatLeaderMailboxDigest, and deriveLeaderAttachmentReason work cleanly', () => {
+ assert.equal(classifyLeaderMessage({ type: 'ask' }), 'waking');
+ assert.equal(classifyLeaderMessage({ type: 'result' }), 'waking');
+ assert.equal(classifyLeaderMessage({ type: 'steer' }), 'waking');
+ assert.equal(classifyLeaderMessage({ type: 'notify', metadata: { kind: 'analysis_handoff' } }), 'waking');
+ assert.equal(classifyLeaderMessage({ type: 'notify', metadata: { kind: 'research_discussion' } }), 'passive');
+ assert.equal(classifyLeaderMessage({ type: 'notify' }), 'passive');
+ assert.equal(classifyLeaderMessage({ type: 'reply' }), 'passive');
+
+ const digest = formatLeaderMailboxDigest([
+  { id: 'm1', type: 'result', from: 'codex:exec', body: 'Result: Build passed.', metadata: { jobId: 'job-1', status: 'completed', originSessionId: 'other-session', researchTrackRef: 'track-b' } },
+  { id: 'm2', type: 'ask', from: 'codex:rev', body: 'Question: Approve migration?', metadata: { jobId: 'job-2', requestId: 'req-9' } },
+ ], {
+  actors: [{ id: 'codex:exec', label: 'codex · executor' }],
+  currentSessionId: 'leader-session',
+ });
+ assert.match(digest, /^RUNTIME MAILBOX DIGEST \(2 updates\)/);
+ assert.match(digest, /codex · executor \(codex:exec\)/);
+ assert.match(digest, /job=job-1/);
+ assert.match(digest, /originSession=other-session/);
+ assert.match(digest, /track=track-b/);
+ assert.match(digest, /action=respond, jobId=job-2, requestId=req-9/);
+
+ assert.equal(deriveLeaderAttachmentReason('startup', { attachments: [] }, 's1'), 'initial_attach');
+ assert.equal(deriveLeaderAttachmentReason('resume', { attachments: [] }, 's1'), 'session_resume');
+ assert.equal(deriveLeaderAttachmentReason('new', { attachments: [] }, 's1'), 'session_new');
+ assert.equal(deriveLeaderAttachmentReason('startup', { attachments: [{ actorId: 'research-leader', sessionId: 'other' }] }, 's1'), 'session_switch');
+ assert.equal(deriveLeaderAttachmentReason('resume', { attachments: [{ actorId: 'research-leader', sessionId: 'other' }] }, 's1'), 'session_switch');
+});
+
+test('5 notify (research_discussion) + 2 result messages queued while busy supersede older notifies and coalesce into ONE digest triggering at most ONE turn', async t => {
+ const harness = await setupLeaderRuntimeExtension(t, { initialIdle: false });
+ await harness.emit('session_start', { reason: 'startup' });
+ const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: 'leader-1' }, { runtimeRoot: harness.runtimeRoot, attach: false });
+ await ensureRuntimeActor(runtime, { id: 'pi:worker-1', kind: 'subagent', label: 'pi · worker-1' });
+ await ensureRuntimeActor(runtime, { id: 'pi:worker-2', kind: 'subagent', label: 'pi · worker-2' });
+ await ensureRuntimeActor(runtime, { id: 'pi:worker-3', kind: 'subagent', label: 'pi · worker-3' });
+
+ for (let i = 1; i <= 3; i++) {
+  await createRuntimeMessage(runtime, {
+   id: `msg-n1-${i}`, type: 'notify', from: 'pi:worker-1', to: RESEARCH_LEADER_ACTOR_ID,
+   body: `Discussion update 1.${i}`, metadata: { kind: 'research_discussion', jobId: 'job-w1' },
+  });
+ }
+ for (let i = 1; i <= 2; i++) {
+  await createRuntimeMessage(runtime, {
+   id: `msg-n3-${i}`, type: 'notify', from: 'pi:worker-3', to: RESEARCH_LEADER_ACTOR_ID,
+   body: `Discussion update 3.${i}`, metadata: { kind: 'research_discussion', jobId: 'job-w3' },
+  });
+ }
+ await recordSubagentRuntimeEvent(runtime, {
+  id: 'job-w1', actorId: 'pi:worker-1', backend: 'pi', status: 'completed', turn: 1,
+  branchId: runtime.branchId, cwd: harness.cwd, result: { summary: 'Worker 1 finished cleanly.' },
+ });
+ await recordSubagentRuntimeEvent(runtime, {
+  id: 'job-w2', actorId: 'pi:worker-2', backend: 'pi', status: 'completed', turn: 1,
+  branchId: runtime.branchId, cwd: harness.cwd, result: { summary: 'Worker 2 finished cleanly.' },
+ });
+
+ assert.equal(harness.sentMessages.length, 0);
+ harness.setIdle(true);
+ await harness.emit('agent_settled', {});
+
+ assert.equal(harness.sentMessages.length, 1, 'should emit exactly one coalesced digest');
+ const delivered = harness.sentMessages[0];
+ assert.equal(delivered.options.triggerTurn, true, 'should trigger at most one turn');
+ assert.match(delivered.message.content, /RUNTIME MAILBOX DIGEST \(3 updates\)/);
+ assert.equal(delivered.message.details.messageIds.length, 3);
+ assert.ok(!delivered.message.details.messageIds.includes('msg-n1-1'));
+ assert.ok(!delivered.message.details.messageIds.includes('msg-n3-1'));
+ assert.ok(delivered.message.details.messageIds.includes('msg-n3-2'));
+
+ const snapshot = await readRuntimeSnapshot(runtime);
+ const byId = new Map(snapshot.messages.map(m => [m.id, m]));
+ for (const id of ['msg-n1-1', 'msg-n1-2', 'msg-n1-3']) {
+  assert.equal(byId.get(id).status, 'superseded');
+  assert.equal(byId.get(id).reason, 'superseded_by_terminal_result');
+ }
+ assert.equal(byId.get('msg-n3-1').status, 'superseded');
+ assert.equal(byId.get('msg-n3-1').reason, 'coalesced_newer_notify');
+ assert.equal(byId.get('msg-n3-2').status, 'delivered');
+});
+
+test('passive notify alone when idle does NOT trigger a Leader turn and attaches only on genuine user input', async t => {
+ const harness = await setupLeaderRuntimeExtension(t, { initialIdle: true });
+ await harness.emit('session_start', { reason: 'startup' });
+ const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: 'leader-1' }, { runtimeRoot: harness.runtimeRoot, attach: false });
+ await ensureRuntimeActor(runtime, { id: 'pi:worker', kind: 'subagent', label: 'pi · worker' });
+
+ await createRuntimeMessage(runtime, {
+  id: 'msg-passive-1', type: 'notify', from: 'pi:worker', to: RESEARCH_LEADER_ACTOR_ID,
+  body: 'Mid-discussion note.', metadata: { kind: 'research_discussion', jobId: 'job-p1' },
+ });
+
+ await harness.emit('agent_settled', {});
+ assert.equal(harness.sentMessages.length, 0, 'idle watcher/settlement must not wake for passive notify');
+ assert.equal((await readRuntimeSnapshot(runtime)).messages[0].status, 'queued');
+
+ await harness.emit('input', { source: 'interactive', text: 'What is the status?' });
+ assert.equal(harness.sentMessages.length, 1);
+ assert.equal(harness.sentMessages[0].options.triggerTurn, false, 'user turn attaches passive notify without extra wake');
+ assert.equal((await readRuntimeSnapshot(runtime)).messages[0].status, 'delivered');
+});
+
+test('ask with requestId inside a digest is NOT auto-consumed until answered while sibling result and notify ARE consumed', async t => {
+ const harness = await setupLeaderRuntimeExtension(t, { initialIdle: true });
+ await harness.emit('session_start', { reason: 'startup' });
+ const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: 'leader-1' }, { runtimeRoot: harness.runtimeRoot, attach: false });
+ await ensureRuntimeActor(runtime, { id: 'pi:other', kind: 'subagent', label: 'pi · other' });
+
+ const askMsg = await recordSubagentRuntimeEvent(runtime, {
+  id: 'codex-ask-job', actorId: 'codex:asker', backend: 'codex', status: 'input_required', turn: 1,
+  branchId: runtime.branchId, cwd: harness.cwd,
+  pendingRequest: { id: 'req-42', kind: 'decision', question: 'Proceed with option A?' },
+ });
+ const resultMsg = await recordSubagentRuntimeEvent(runtime, {
+  id: 'pi-done-job', actorId: 'pi:finisher', backend: 'pi', status: 'completed', turn: 1,
+  branchId: runtime.branchId, cwd: harness.cwd, result: { summary: 'Sibling finished.' },
+ });
+ const notifyMsg = await createRuntimeMessage(runtime, {
+  id: 'msg-sibling-notify', type: 'notify', from: 'pi:other', to: RESEARCH_LEADER_ACTOR_ID,
+  body: 'FYI progress note.', metadata: { jobId: 'job-other' },
+ });
+
+ await harness.emit('agent_settled', {});
+ assert.equal(harness.sentMessages.length, 1);
+ const digestMsg = harness.sentMessages[0].message;
+ assert.deepEqual(digestMsg.details.messageIds, [askMsg.id, resultMsg.id, notifyMsg.id]);
+
+ await harness.emit('context', {
+  messages: [{ role: 'custom', customType: digestMsg.customType, content: digestMsg.content, details: digestMsg.details }],
+ });
+ await harness.emit('agent_end', { messages: [] });
+
+ const snapshot = await readRuntimeSnapshot(runtime);
+ const byId = new Map(snapshot.messages.map(m => [m.id, m]));
+ assert.equal(byId.get(askMsg.id).status, 'delivered', 'blocking ask with requestId must stay unconsumed until answered');
+ assert.equal(byId.get(resultMsg.id).status, 'consumed', 'sibling result must be consumed on agent_end');
+ assert.equal(byId.get(notifyMsg.id).status, 'consumed', 'sibling notify must be consumed on agent_end');
+});
+
+test('already-observed terminal jobId is auto-consumed without re-delivery and attachment reasons reflect session lifecycle', async t => {
+ const harness = await setupLeaderRuntimeExtension(t, { sessionId: 'session-a', initialIdle: true });
+ await harness.emit('session_start', { reason: 'startup' });
+ const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: 'session-a' }, { runtimeRoot: harness.runtimeRoot, attach: false });
+ let snapshot = await readRuntimeSnapshot(runtime);
+ assert.equal(runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, 'session-a').reason, 'initial_attach');
+
+ await harness.emit('tool_execution_start', { toolCallId: 'tc-1', toolName: 'subagent', args: { action: 'result', jobId: 'pi-observed-1' } });
+ await harness.emit('tool_execution_end', {
+  toolCallId: 'tc-1', toolName: 'subagent', isError: false,
+  result: { details: { id: 'pi-observed-1', status: 'completed' } },
+ });
+
+ await ensureRuntimeActor(runtime, { id: 'pi:obs', kind: 'subagent', label: 'pi · obs' });
+ const earlierNotify = await createRuntimeMessage(runtime, {
+  id: 'msg-obs-notify', type: 'notify', from: 'pi:obs', to: RESEARCH_LEADER_ACTOR_ID,
+  body: 'Working on it...', metadata: { jobId: 'pi-observed-1' },
+ });
+ const dupResult = await recordSubagentRuntimeEvent(runtime, {
+  id: 'pi-observed-1', actorId: 'pi:obs', backend: 'pi', status: 'completed', turn: 1,
+  branchId: runtime.branchId, cwd: harness.cwd, result: { summary: 'Already seen by Leader.' },
+ });
+
+ await harness.emit('agent_settled', {});
+ assert.equal(harness.sentMessages.length, 0, 'observed terminal result must not be re-delivered');
+ snapshot = await readRuntimeSnapshot(runtime);
+ const byId = new Map(snapshot.messages.map(m => [m.id, m]));
+ assert.equal(byId.get(dupResult.id).status, 'consumed');
+ assert.equal(byId.get(earlierNotify.id).status, 'superseded');
+ assert.equal(byId.get(earlierNotify.id).reason, 'superseded_by_terminal_result');
+
+ // Verify attachment reasons across shutdown -> resume / new / switch
+ await harness.emit('session_shutdown', {});
+ await harness.emit('session_start', { reason: 'resume' });
+ snapshot = await readRuntimeSnapshot(runtime);
+ assert.equal(runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, 'session-a').reason, 'session_resume');
+
+ await harness.emit('session_shutdown', {});
+ harness.setSessionId('session-b');
+ await harness.emit('session_start', { reason: 'new' });
+ snapshot = await readRuntimeSnapshot(runtime);
+ assert.equal(runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, 'session-b').reason, 'session_new');
+
+ // Pure planLeaderMailboxBatch check for observedTerminalJobIds without extension state
+ const purePlan = planLeaderMailboxBatch([earlierNotify, dupResult], { observedTerminalJobIds: new Set(['pi-observed-1']) });
+ assert.equal(purePlan.consumeDirectly.length, 1);
+ assert.equal(purePlan.superseded.length, 1);
+ assert.equal(purePlan.deliverableMessages.length, 0);
 });

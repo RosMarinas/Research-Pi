@@ -37,7 +37,8 @@ import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
 import { normalizeCodexAnalysisHandoff } from "../lib/research-analysis-bridge.mjs";
 import { runtimeCompactionReserved } from "../lib/runtime-compaction-gate.mjs";
 import { createRuntimeMailboxWatcher } from "../lib/runtime-mailbox-watch.mjs";
-import { projectResearchContextMessages, runtimeMessageContextText } from "../lib/research-context.mjs";
+import { deriveLeaderAttachmentReason, planLeaderMailboxBatch } from "../lib/runtime-mailbox-delivery.mjs";
+import { projectResearchContextMessages } from "../lib/research-context.mjs";
 import { retireRuntimeSubagent, deliverSubagentMessage, drainSubagentMailbox } from "../lib/runtime-subagents.mjs";
 import { openSubagentWatch } from "../lib/subagent-watch-ui.mjs";
 import {
@@ -485,7 +486,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	let localAttachmentEpoch: string | undefined;
 	let activeActivationId: string | undefined;
 	const supersededMessageIds = new Set<string>();
-	const deliveringMessageIds = new Set<string>();
+	const observedTerminalJobIds = new Set<string>();
+	let leaderDeliveryChain: Promise<unknown> = Promise.resolve();
 	const materializedMessages = new Map<string, {
 		attachmentEpoch: string | null;
 		requestId: string | null;
@@ -543,11 +545,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	const getRuntime = async (
 		ctx: ExtensionContext,
-		options: { claim?: boolean; force?: boolean; onlyIfUnattached?: boolean; reason?: string } = {},
+		options: { claim?: boolean; force?: boolean; onlyIfUnattached?: boolean; reason?: string; eventReason?: string } = {},
 	): Promise<RuntimeContext> => {
 		const sessionId = ctx.sessionManager.getSessionId();
+		let claimSnapshot: RuntimeSnapshot | undefined;
 		if (runtime && runtimeInputCwd === ctx.cwd && localSessionId === sessionId) {
-			if ((await readRuntimeSnapshot(runtime)).generation !== localResearchGeneration) throw new Error("This branch was rewound. Open a new Session to avoid resuming superseded research context.");
+			claimSnapshot = await readRuntimeSnapshot(runtime);
+			if (claimSnapshot.generation !== localResearchGeneration) throw new Error("This branch was rewound. Open a new Session to avoid resuming superseded research context.");
 			if (!options.claim || await isRuntimeActorAttached(runtime, RESEARCH_LEADER_ACTOR_ID, sessionId)) return runtime;
 		} else {
 			const resolved = await resolveResearchRuntime(ctx.cwd);
@@ -580,14 +584,23 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			localSessionId = sessionId;
 			localResearchGeneration = resolvedSnapshot.generation;
 			const snapshot = await readRuntimeSnapshot(runtime);
+			claimSnapshot = snapshot;
 			const existingAttachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID);
 			if (existingAttachment?.sessionId === sessionId) localAttachmentEpoch = existingAttachment.epoch ?? undefined;
 		}
 		if (options.claim && !(await isRuntimeActorAttached(runtime, RESEARCH_LEADER_ACTOR_ID, sessionId))) {
+			const snapshotForReason = claimSnapshot ?? await readRuntimeSnapshot(runtime);
+			const reason = options.reason ?? (
+				options.force
+					? "explicit takeover"
+					: "eventReason" in options
+						? deriveLeaderAttachmentReason(options.eventReason, snapshotForReason, sessionId)
+						: "user activity"
+			);
 			const claim = await claimRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, {
 				sessionId,
 				branchAnchorId: ctx.sessionManager.getLeafId(),
-				reason: options.reason ?? (options.force ? "explicit takeover" : "user activity"),
+				reason,
 			}, { force: options.force === true, onlyIfUnattached: options.onlyIfUnattached === true });
 			if (claim.status === "occupied" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(null, claim.attachment?.sessionId);
 			if (claim.status === "busy" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(claim.activation);
@@ -725,10 +738,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		refresh: async (ctx: ExtensionContext, options: { backend?: string; jobs?: any[]; codexJobs?: any[] } = {}) => refreshDock(ctx, options),
 		deliver: async (ctx: ExtensionContext, options: { messageId: string }) => {
 			const activeRuntime = await getRuntime(ctx);
-			return await deliverLeaderMailboxMessage(activeRuntime, options.messageId, ctx, {
+			const outcome = await deliverLeaderMailbox(activeRuntime, ctx, {
+				messageId: options.messageId,
 				triggerTurn: true,
 				deferWhenBusy: true,
+				wakeOnly: true,
 			});
+			return outcome.targetStatus;
 		},
 	});
 
@@ -773,115 +789,182 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		});
 	};
 
-	const deliverToCurrentLeader = async (
-		message: RuntimeMessage,
-		attachment: NonNullable<ReturnType<typeof runtimeActorAttachment>>,
+	type LeaderDeliveryOutcome = {
+		status: "delivered" | "deferred" | "handled";
+		targetStatus: "delivered" | "deferred" | "handled";
+		deliveredCount: number;
+		consumedCount: number;
+		supersededCount: number;
+		deferredWaking: boolean;
+		deferredPassiveCount: number;
+		attachmentEpoch: string | null;
+	};
+
+	const runDeliverLeaderMailbox = async (
+		activeRuntime: RuntimeContext,
 		ctx: ExtensionContext,
-		options: { preempt?: boolean; triggerTurn?: boolean; deferWhenBusy?: boolean } = {},
-	) => {
-		if (options.preempt && !ctx.isIdle()) ctx.abort();
-		const idle = ctx.isIdle();
-		if (!idle && options.deferWhenBusy) {
-			return { status: "queued" as const, detail: "The Leader is still running; delivery remains in the Runtime mailbox" };
+		options: {
+			messageId?: string;
+			snapshot?: RuntimeSnapshot;
+			preempt?: boolean;
+			triggerTurn?: boolean;
+			deferWhenBusy?: boolean;
+			wakeOnly?: boolean;
+		} = {},
+	): Promise<LeaderDeliveryOutcome> => {
+		const emptyOutcome = (
+			status: LeaderDeliveryOutcome["status"],
+			overrides: Partial<LeaderDeliveryOutcome> = {},
+		): LeaderDeliveryOutcome => ({
+			status,
+			targetStatus: status,
+			deliveredCount: 0,
+			consumedCount: 0,
+			supersededCount: 0,
+			deferredWaking: false,
+			deferredPassiveCount: 0,
+			attachmentEpoch: null,
+			...overrides,
+		});
+		if (runtimeCompactionReserved(ctx)) {
+			return emptyOutcome("deferred", { deferredWaking: true });
 		}
-		const needsResponse = message.type !== "notify" || ["analysis_handoff", "research_discussion"].includes(String(message.metadata?.kind));
-		const triggerTurn = needsResponse && (options.triggerTurn ?? true);
-		pi.sendMessage(
-			{
-				customType: RUNTIME_MESSAGE_KIND,
-				content: runtimeMessageContextText(message),
-				display: true,
-				details: {
-					messageId: message.id,
-					type: message.type,
-					from: message.from,
-					to: message.to,
-					requestId: message.metadata?.requestId ?? null,
-					jobId: message.metadata?.jobId ?? null,
-					backend: message.metadata?.backend ?? null,
-					status: message.metadata?.status ?? message.status ?? null,
-					requestKind: message.metadata?.requestKind ?? null,
-					secret: message.metadata?.secret === true,
-					transient: true,
+		const sessionId = ctx.sessionManager.getSessionId();
+		let snapshot = await readRuntimeSnapshot(activeRuntime);
+		snapshot = await reconcileStaleCodexMailbox(activeRuntime, snapshot);
+		for (const message of snapshot.messages) {
+			if (message.status === "superseded") supersededMessageIds.add(message.id);
+		}
+		const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, sessionId);
+		if (!attachment) {
+			return emptyOutcome("deferred", { deferredWaking: true });
+		}
+		const openMessages = unconsumedRuntimeMessages(snapshot, {
+			to: RESEARCH_LEADER_ACTOR_ID,
+			forSessionId: sessionId,
+			forAttachmentEpoch: attachment.epoch,
+		});
+		if (!openMessages.length) {
+			return emptyOutcome("handled", { attachmentEpoch: attachment.epoch ?? null });
+		}
+		const plan = planLeaderMailboxBatch(openMessages, {
+			observedTerminalJobIds,
+			wakeOnly: options.wakeOnly === true,
+			triggerTurn: options.triggerTurn !== false,
+			actors: snapshot.actors,
+			currentSessionId: sessionId,
+		});
+		if (options.deferWhenBusy && !options.preempt && !ctx.isIdle()) {
+			const hasTarget = !options.messageId || openMessages.some((message) => message.id === options.messageId);
+			return emptyOutcome(hasTarget ? "deferred" : "handled", {
+				status: "deferred",
+				targetStatus: hasTarget ? "deferred" : "handled",
+				deferredWaking: plan.shouldWake || (!options.wakeOnly && openMessages.length > 0),
+				deferredPassiveCount: plan.passiveMessages.length,
+				attachmentEpoch: attachment.epoch ?? null,
+			});
+		}
+		for (const item of plan.superseded) {
+			await settleRuntimeMessage(activeRuntime, item.message.id, "superseded", {
+				actorId: RESEARCH_LEADER_ACTOR_ID,
+				sessionId,
+				attachmentEpoch: attachment.epoch ?? null,
+				reason: item.reason,
+			});
+			supersededMessageIds.add(item.message.id);
+		}
+		if (plan.consumeDirectly.length) {
+			await consumeRuntimeMessagesForAttachment(
+				activeRuntime,
+				plan.consumeDirectly.map((message) => message.id),
+				{
+					sessionId,
+					actorId: RESEARCH_LEADER_ACTOR_ID,
 					attachmentEpoch: attachment.epoch ?? null,
 				},
-			},
-			idle
-				? { triggerTurn }
-				: { triggerTurn: false, deliverAs: "followUp" },
-		);
+			);
+		}
+		let deliveredCount = 0;
+		if (plan.delivery) {
+			if (options.preempt && !ctx.isIdle()) ctx.abort();
+			const idle = ctx.isIdle();
+			if (!idle && options.deferWhenBusy) {
+				return emptyOutcome("deferred", {
+					consumedCount: plan.consumeDirectly.length,
+					supersededCount: plan.superseded.length,
+					deferredWaking: plan.shouldWake,
+					deferredPassiveCount: plan.passiveMessages.length,
+					attachmentEpoch: attachment.epoch ?? null,
+				});
+			}
+			pi.sendMessage(
+				{
+					customType: RUNTIME_MESSAGE_KIND,
+					content: plan.delivery.content,
+					display: true,
+					details: {
+						...plan.delivery.details,
+						attachmentEpoch: attachment.epoch ?? null,
+					},
+				},
+				idle
+					? { triggerTurn: plan.triggerTurn }
+					: { triggerTurn: false, deliverAs: "followUp" },
+			);
+			for (const message of plan.deliverableMessages) {
+				await settleRuntimeMessage(activeRuntime, message.id, "delivered", {
+					sessionId,
+					actorId: RESEARCH_LEADER_ACTOR_ID,
+					attachmentEpoch: attachment.epoch ?? null,
+				});
+				deliveredCount += 1;
+			}
+		}
+		const status: LeaderDeliveryOutcome["status"] = deliveredCount > 0
+			? "delivered"
+			: plan.deferredPassiveMessages.length > 0
+				? "deferred"
+				: "handled";
+		const targetStatus: LeaderDeliveryOutcome["status"] = options.messageId
+			? plan.deliverableMessages.some((message) => message.id === options.messageId)
+				? "delivered"
+				: plan.deferredPassiveMessages.some((message) => message.id === options.messageId)
+					? "deferred"
+					: "handled"
+			: status;
 		return {
-			status: "delivered" as const,
-			detail: idle
-				? triggerTurn ? "started a leader turn" : "attached to the next genuine user turn without waking the Leader"
-				: "queued for the next safe leader turn",
+			status,
+			targetStatus,
+			deliveredCount,
+			consumedCount: plan.consumeDirectly.length,
+			supersededCount: plan.superseded.length,
+			deferredWaking: false,
+			deferredPassiveCount: plan.deferredPassiveMessages.length,
 			attachmentEpoch: attachment.epoch ?? null,
 		};
 	};
 
-	const deliverLeaderMailboxMessage = async (
+	const deliverLeaderMailbox = (
 		activeRuntime: RuntimeContext,
-		messageId: string,
 		ctx: ExtensionContext,
-		options: { preempt?: boolean; triggerTurn?: boolean; deferWhenBusy?: boolean } = {},
-	): Promise<"delivered" | "deferred" | "handled"> => {
-		if (runtimeCompactionReserved(ctx) || (options.deferWhenBusy && !options.preempt && !ctx.isIdle())) return "deferred";
-		if (deliveringMessageIds.has(messageId)) return "deferred";
-		deliveringMessageIds.add(messageId);
-		try {
-			const sessionId = ctx.sessionManager.getSessionId();
-			// Re-read immediately before send. The message may have been answered
-			// and consumed after an earlier monitor snapshot was taken.
-			const snapshot = await readRuntimeSnapshot(activeRuntime);
-			const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, sessionId);
-			if (!attachment) return "deferred";
-			const message = unconsumedRuntimeMessages(snapshot, {
-				to: RESEARCH_LEADER_ACTOR_ID,
-				forSessionId: sessionId,
-				forAttachmentEpoch: attachment?.epoch,
-			}).find((candidate) => candidate.id === messageId);
-			if (!message) return "handled";
-			const result = await deliverToCurrentLeader(message, attachment, ctx, options);
-			if (result.status !== "delivered") return "deferred";
-			await settleRuntimeMessage(activeRuntime, message.id, "delivered", {
-				sessionId,
-				actorId: RESEARCH_LEADER_ACTOR_ID,
-				attachmentEpoch: result.attachmentEpoch,
-			});
-			return "delivered";
-		} finally {
-			deliveringMessageIds.delete(messageId);
-		}
-	};
-
-	const deliverOpenLeaderMessages = async (
-		activeRuntime: RuntimeContext,
-		snapshot: RuntimeSnapshot,
-		ctx: ExtensionContext,
-		options: { triggerTurn?: boolean; deferWhenBusy?: boolean } = {},
-	) => {
-		const sessionId = ctx.sessionManager.getSessionId();
-		const currentSnapshot = await reconcileStaleCodexMailbox(activeRuntime, snapshot);
-		for (const message of currentSnapshot.messages) {
-			if (message.status === "superseded") supersededMessageIds.add(message.id);
-		}
-		let delivered = 0;
-		const attachment = runtimeActorAttachment(currentSnapshot, RESEARCH_LEADER_ACTOR_ID, sessionId);
-		for (const message of unconsumedRuntimeMessages(currentSnapshot, {
-			to: RESEARCH_LEADER_ACTOR_ID,
-			forSessionId: sessionId,
-			forAttachmentEpoch: attachment?.epoch,
-		})) {
-			const result = await deliverLeaderMailboxMessage(activeRuntime, message.id, ctx, options);
-			if (result === "delivered") delivered += 1;
-		}
-		return delivered;
+		options: {
+			messageId?: string;
+			snapshot?: RuntimeSnapshot;
+			preempt?: boolean;
+			triggerTurn?: boolean;
+			deferWhenBusy?: boolean;
+			wakeOnly?: boolean;
+		} = {},
+	): Promise<LeaderDeliveryOutcome> => {
+		const next = leaderDeliveryChain.then(() => runDeliverLeaderMailbox(activeRuntime, ctx, options));
+		leaderDeliveryChain = next.catch(() => undefined);
+		return next;
 	};
 
 	const drainLeaderMailboxIfAttached = async (
 		activeRuntime: RuntimeContext,
 		ctx: ExtensionContext,
-		options: { triggerTurn?: boolean; deferWhenBusy?: boolean } = {},
+		options: { triggerTurn?: boolean; deferWhenBusy?: boolean; wakeOnly?: boolean } = {},
 	) => {
 		if (sessionInheritancePolicy !== "project") return null;
 		const snapshot = await readRuntimeSnapshot(activeRuntime);
@@ -897,13 +980,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			forSessionId: sessionId,
 			forAttachmentEpoch: attachment.epoch,
 		});
-		if (!open.length) return { delivered: subagentDeliveries, pending };
-		const delivered = subagentDeliveries + await deliverOpenLeaderMessages(activeRuntime, snapshot, ctx, options);
-		const latest = await readRuntimeSnapshot(activeRuntime);
-		pending ||= unconsumedRuntimeMessages(latest, {
-			to: RESEARCH_LEADER_ACTOR_ID, forSessionId: sessionId, forAttachmentEpoch: attachment.epoch,
-		}).length > 0;
-		return { delivered, pending };
+		if (!open.length) return { delivered: subagentDeliveries, pending, cleaned: 0 };
+		const outcome = await deliverLeaderMailbox(activeRuntime, ctx, { ...options, snapshot });
+		const delivered = subagentDeliveries + outcome.deliveredCount;
+		pending ||= outcome.deferredWaking;
+		return { delivered, pending, cleaned: outcome.consumedCount + outcome.supersededCount };
 	};
 
 	const runtimeMailboxWatcher = createRuntimeMailboxWatcher({
@@ -914,6 +995,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			return await drainLeaderMailboxIfAttached(activeRuntime, ctx, {
 				triggerTurn: true,
 				deferWhenBusy: true,
+				wakeOnly: true,
 			});
 		},
 		onDelivered: async (ctx) => await refreshStatus(ctx),
@@ -933,16 +1015,19 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	) => {
 		if (!actor) throw new Error("Runtime Actor is unavailable");
 		if (actor.id === RESEARCH_LEADER_ACTOR_ID) {
-			const delivery = await deliverLeaderMailboxMessage(activeRuntime, message.id, ctx, {
+			const outcome = await deliverLeaderMailbox(activeRuntime, ctx, {
+				messageId: message.id,
 				preempt: options.preempt,
 				triggerTurn: true,
+				wakeOnly: false,
 			});
-			return delivery === "deferred"
+			return outcome.targetStatus === "deferred"
 				? { status: "queued" as const, detail: "The message remains in the durable Leader mailbox" }
 				: {
 					status: "delivered" as const,
-					detail: delivery === "delivered" ? "delivered to the attached Leader" : "already handled by the attached Leader",
+					detail: outcome.targetStatus === "delivered" ? "delivered to the attached Leader" : "already handled by the attached Leader",
 					settledByDelivery: true,
+					attachmentEpoch: outcome.attachmentEpoch,
 				};
 		}
 		const backend = runtimeActorBackend(actor);
@@ -954,6 +1039,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	pi.registerMessageRenderer<{
 		messageId?: string;
+		messageIds?: string[];
+		count?: number;
 		type?: string;
 		from?: string;
 		jobId?: string;
@@ -1009,8 +1096,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}
 			return card;
 		}
+		const labelSuffix = Array.isArray(details.messageIds)
+			? `${details.messageIds.length} updates`
+			: (details.messageId ?? "unknown");
 		card.addChild(new Text(theme.fg("customMessageLabel", theme.bold(` RUNTIME / ${String(details.type ?? "message").toUpperCase()} `)), 0, 0));
-		card.addChild(new Text(`${theme.fg("accent", compact(details.from ?? "unknown", 54))} ${theme.fg("dim", `· ${details.messageId ?? "unknown"}`)}`, 0, 0));
+		card.addChild(new Text(`${theme.fg("accent", compact(details.from ?? "unknown", 54))} ${theme.fg("dim", `· ${labelSuffix}`)}`, 0, 0));
 		card.addChild(new Text(compact(content, options.expanded ? 4000 : 280), 0, 0));
 		if (!options.expanded) card.addChild(new Text(theme.fg("dim", "Ctrl+O expands Runtime details"), 0, 0));
 		return card;
@@ -1057,7 +1147,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const activeRuntime = await getRuntime(ctx, {
 			claim: provisionalPolicy === "project",
 			onlyIfUnattached: true,
-			reason: "first live Leader Session",
+			eventReason: event.reason,
 		});
 		let snapshot = await readRuntimeSnapshot(activeRuntime);
 		if (requestedInitialSessionMode === "analysis") {
@@ -1082,6 +1172,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			: undefined;
 		let view: Awaited<ReturnType<typeof refreshProjectView>>["view"] | null = null;
 		supersededMessageIds.clear();
+		observedTerminalJobIds.clear();
 		materializedMessages.clear();
 		if (event.reason === "new") {
 			const currentSessionId = ctx.sessionManager.getSessionId();
@@ -1150,7 +1241,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, ctx.sessionManager.getSessionId())) {
 				startRuntimeMailboxWatch(activeRuntime, ctx);
 			}
-			await deliverOpenLeaderMessages(activeRuntime, snapshot, ctx, { triggerTurn: false });
+			await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
 		} else if (ctx.hasUI) {
 			ctx.ui.notify("Clean Runtime Session: ProjectView and mailbox injection are paused. Use /runtime inherit to restore them.", "info");
 		}
@@ -1176,6 +1267,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		localSessionId = undefined;
 		localAttachmentEpoch = undefined;
 		supersededMessageIds.clear();
+		observedTerminalJobIds.clear();
+		materializedMessages.clear();
 		projectViewSnapshotHash = "";
 		projectViewDirty = true;
 		persistedProjectView = undefined;
@@ -1199,7 +1292,12 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			} else if (sessionInheritancePolicy === "project") {
 				startRuntimeMailboxWatch(activeRuntime, ctx);
 				const { snapshot } = await refreshProjectView(ctx);
-				if (await deliverOpenLeaderMessages(activeRuntime, snapshot, ctx, { triggerTurn: false })) {
+				const delivery = await deliverLeaderMailbox(activeRuntime, ctx, {
+					snapshot,
+					triggerTurn: false,
+					wakeOnly: false,
+				});
+				if (delivery.deliveredCount > 0 || delivery.consumedCount > 0 || delivery.supersededCount > 0) {
 					await refreshProjectView(ctx);
 				}
 			}
@@ -1277,7 +1375,33 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		}
 	});
 
+	const consumeMaterializedMessages = async (ctx: ExtensionContext) => {
+		if (!materializedMessages.size) return false;
+		const activeRuntime = await getRuntime(ctx);
+		const sessionId = ctx.sessionManager.getSessionId();
+		const consumableIds = [...materializedMessages].flatMap(([messageId, materialized]) => {
+			// A blocking request is only settled when a response/approval is
+			// actually queued. Merely showing it to the Leader must not make the
+			// Runtime inbox look empty while the underlying job still waits.
+			return materialized.type === "ask" && materialized.requestId ? [] : [messageId];
+		});
+		if (consumableIds.length) {
+			await consumeRuntimeMessagesForAttachment(activeRuntime, consumableIds, {
+				sessionId,
+				actorId: RESEARCH_LEADER_ACTOR_ID,
+			});
+			projectViewDirty = true;
+		}
+		materializedMessages.clear();
+		return consumableIds.length > 0;
+	};
+
 	pi.on("agent_end", async (event, ctx) => {
+		try {
+			await consumeMaterializedMessages(ctx);
+		} catch (error) {
+			if (ctx.hasUI) ctx.ui.notify(`Could not settle delivered mailbox messages: ${error instanceof Error ? error.message : String(error)}`, "warning");
+		}
 		if (!runtime || !activeActivationId) return;
 		const activationId = activeActivationId;
 		try {
@@ -1323,6 +1447,14 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	pi.on("tool_execution_end", (event) => {
 		const input = toolExecutionInputs.get(event.toolCallId) ?? {};
 		toolExecutionInputs.delete(event.toolCallId);
+		if (event.toolName === "subagent" && !event.isError) {
+			const status = String(event.result?.details?.status ?? "");
+			const jobId = String(event.result?.details?.id ?? event.result?.details?.jobId ?? input.jobId ?? "").trim();
+			if (jobId) {
+				if (CODEX_TERMINAL_STATUSES.has(status)) observedTerminalJobIds.add(jobId);
+				else if (status) observedTerminalJobIds.delete(jobId);
+			}
+		}
 		// Refresh the inspectable live view; model-visible progress travels through
 		// ordinary tool results without rewriting the fixed project snapshot.
 		if (isAnalysisSession() && event.toolName === "bash") return;
@@ -1364,15 +1496,21 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const messages = event.messages.filter((message) => {
 			if (isAnalysisSession() && message.role === "custom" && message.customType === RUNTIME_MESSAGE_KIND) return false;
 			if (message.role !== "custom" || message.customType !== RUNTIME_MESSAGE_KIND) return true;
-			const messageId = String(message.details?.messageId ?? "");
-			if (!messageId) return true;
-			const runtimeMessage = runtimeMessagesById.get(messageId);
-			if (runtimeMessage?.status === "queued" || runtimeMessage?.status === "delivered") {
-				materializedMessages.set(messageId, {
-					attachmentEpoch: String(message.details?.attachmentEpoch ?? "") || null,
-					requestId: String(message.details?.requestId ?? "") || null,
-					type: String(message.details?.type ?? "") || null,
-				});
+			const messageIds = [
+				...(message.details?.messageId ? [String(message.details.messageId)] : []),
+				...(Array.isArray(message.details?.messageIds) ? message.details.messageIds.map(String) : []),
+			].filter(Boolean);
+			if (!messageIds.length) return true;
+			const attachmentEpoch = String(message.details?.attachmentEpoch ?? "") || null;
+			for (const messageId of messageIds) {
+				const runtimeMessage = runtimeMessagesById.get(messageId);
+				if (runtimeMessage?.status === "queued" || runtimeMessage?.status === "delivered") {
+					materializedMessages.set(messageId, {
+						attachmentEpoch,
+						requestId: String(runtimeMessage.metadata?.requestId ?? (messageIds.length === 1 ? message.details?.requestId : "") ?? "") || null,
+						type: String(runtimeMessage.type ?? (messageIds.length === 1 ? message.details?.type : "") ?? "") || null,
+					});
+				}
 			}
 			return true;
 		});
@@ -1450,32 +1588,15 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_settled", async (_event, ctx) => {
 		let activeRuntime: RuntimeContext | undefined;
-		let runtimeChanged = false;
-		if (materializedMessages.size) {
-			activeRuntime = await getRuntime(ctx);
-			const sessionId = ctx.sessionManager.getSessionId();
-			const consumableIds = [...materializedMessages].flatMap(([messageId, materialized]) => {
-				// A blocking Codex ask is only settled when a response/approval is
-				// actually queued. Merely showing it to the Leader must not make the
-				// Runtime inbox look empty while the underlying job still waits.
-				return materialized.type === "ask" && materialized.requestId ? [] : [messageId];
-			});
-			if (consumableIds.length) {
-				await consumeRuntimeMessagesForAttachment(activeRuntime, consumableIds, {
-					sessionId,
-					actorId: RESEARCH_LEADER_ACTOR_ID,
-				});
-			}
-			materializedMessages.clear();
-			runtimeChanged = true;
-		}
+		let runtimeChanged = await consumeMaterializedMessages(ctx);
 		if (sessionInheritancePolicy === "project") {
 			activeRuntime ??= await getRuntime(ctx);
 			const delivered = await drainLeaderMailboxIfAttached(activeRuntime, ctx, {
 				triggerTurn: true,
 				deferWhenBusy: true,
+				wakeOnly: true,
 			});
-			if (delivered?.delivered) runtimeChanged = true;
+			if (delivered?.delivered || delivered?.cleaned) runtimeChanged = true;
 		}
 		if (runtimeChanged) {
 			await refreshProjectView(ctx);
@@ -1595,7 +1716,12 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					if (sessionInheritancePolicy === "project") {
 						startRuntimeMailboxWatch(activeRuntime, ctx);
 						const { snapshot } = await refreshProjectView(ctx);
-						if (await deliverOpenLeaderMessages(activeRuntime, snapshot, ctx, { triggerTurn: true })) {
+						const delivery = await deliverLeaderMailbox(activeRuntime, ctx, {
+							snapshot,
+							triggerTurn: true,
+							wakeOnly: false,
+						});
+						if (delivery.deliveredCount > 0 || delivery.consumedCount > 0 || delivery.supersededCount > 0) {
 							await refreshProjectView(ctx);
 						}
 					}
@@ -1644,7 +1770,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					persistedProjectView = undefined;
 					attachmentLossNotified = false;
 					const { snapshot } = await refreshProjectView(ctx);
-					await deliverOpenLeaderMessages(activeRuntime, snapshot, ctx, { triggerTurn: false });
+					await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
 					ctx.ui.notify("This Session is now the Leader Session. Execution tools and the durable Leader mailbox are active; a previous Leader will stop at its next model boundary.", "warning");
 					await refreshStatus(ctx);
 					return;
@@ -1706,7 +1832,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					setSessionMode("project");
 					startRuntimeMailboxWatch(activeRuntime, ctx);
 					const { snapshot } = await refreshProjectView(ctx);
-					await deliverOpenLeaderMessages(activeRuntime, snapshot, ctx, { triggerTurn: false });
+					await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
 					ctx.ui.notify("Project inheritance restored. ProjectView and open mailbox messages will enter subsequent turns.", "info");
 					await refreshStatus(ctx);
 					return;

@@ -336,3 +336,67 @@ export function legacyRuntimeMessageCard(message) {
 	}
 	return runtimeDirectedMessageCard(message);
 }
+
+function summarizeMailboxMessageBody(message, limit = 240) {
+	const raw = block(message?.body);
+	if (!raw) return "No content.";
+	const extracted = raw.match(/(?:^|\n)(?:Result|Question|Summary|Error):\s*([^\n]+)/)?.[1]
+		?? raw.match(/(?:^|\n)Content:\s*\n?([^\n]+)/)?.[1]
+		?? raw.match(/(?:^|\n)Outcome:\s*([^\n]+)/)?.[1]
+		?? raw;
+	const concise = line(extracted);
+	return concise.length <= limit ? concise : `${concise.slice(0, limit - 3)}...`;
+}
+
+export function formatLeaderMailboxDigest(messages = [], options = {}) {
+	const list = Array.isArray(messages) ? messages : [];
+	const actors = Array.isArray(options?.actors) ? options.actors : [];
+	const currentSessionId = line(options?.currentSessionId ?? options?.sessionId);
+	const lines = [`RUNTIME MAILBOX DIGEST (${list.length} update${list.length === 1 ? "" : "s"})`];
+	let hasBlockingAsk = false;
+	for (const [index, message] of list.entries()) {
+		const metadata = message?.metadata && typeof message.metadata === "object" ? message.metadata : {};
+		const actor = actors.find((candidate) => candidate?.id === message?.from);
+		const fromId = line(message?.from) || "unknown";
+		const actorName = actor?.label && line(actor.label) !== fromId ? `${line(actor.label)} (${fromId})` : fromId;
+		const type = line(message?.type) || "notify";
+		const kind = line(metadata.kind);
+		const typeLabel = kind && type === "notify" ? `${type}/${kind}` : type;
+		const jobId = line(metadata.jobId);
+		const requestId = line(metadata.requestId);
+		const status = line(metadata.status);
+		const originSessionId = line(metadata.originSessionId ?? metadata.sourceSessionId);
+		const researchTrackRef = line(metadata.researchTrackRef ?? message?.researchTrackRef);
+		const tags = [
+			typeLabel,
+			status ? `state=${status}` : undefined,
+			jobId ? `job=${jobId}` : undefined,
+			requestId ? `request=${requestId}` : undefined,
+			`msg=${line(message?.id) || "unknown"}`,
+		].filter(Boolean);
+		const provenance = [
+			originSessionId && currentSessionId && originSessionId !== currentSessionId
+				? `originSession=${originSessionId}`
+				: undefined,
+			researchTrackRef ? `track=${researchTrackRef}` : undefined,
+		].filter(Boolean);
+		const provenanceSuffix = provenance.length ? ` [${provenance.join(", ")}]` : "";
+		lines.push(`${index + 1}. [${tags.join(" | ")}] ${actorName}${provenanceSuffix}`);
+		const summary = summarizeMailboxMessageBody(message);
+		if (type === "ask" && requestId) {
+			hasBlockingAsk = true;
+			const actionHint = jobId
+				? `Respond via subagent action=respond, jobId=${jobId}, requestId=${requestId}.`
+				: `Respond to requestId=${requestId}.`;
+			lines.push(`   ${summary} (${actionHint})`);
+		} else if (status === "outcome_unknown" && jobId) {
+			lines.push(`   ${summary} (Inspect external state and call subagent action=reconcile, jobId=${jobId}.)`);
+		} else {
+			lines.push(`   ${summary}`);
+		}
+	}
+	lines.push(hasBlockingAsk
+		? "No acknowledgement is required for results or notifications. Answer any open request with subagent action=respond."
+		: "No acknowledgement is required. Act only on information relevant to the current task.");
+	return lines.join("\n");
+}
