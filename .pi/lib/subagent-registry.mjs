@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { createSubagentSessionManager } from "./subagent-sessions.mjs";
 import { createSubagentActivityWriter } from "./subagent-activity.mjs";
 import { subagentTaskText, subagentBelongsToWorkspace } from "./runtime-subagents.mjs";
-import { getHostCapabilityUiAdapter, getRuntimeUiAdapter, getSubagentRuntimeAdapter, registerSubagentRuntimeAdapter } from "./research-runtime-adapters.mjs";
+import { getHostCapabilityUiAdapter, getRuntimeUiAdapter, getSubagentRuntimeAdapter, registerLeaderAttachmentListener, registerSubagentRuntimeAdapter } from "./research-runtime-adapters.mjs";
 import { readRuntimeSnapshot, recordSubagentRuntimeEvent, registerSubagentRuntimeJob, resolveResearchRuntime, runtimeMessageText, subagentActorId, runtimeActorAttachment, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
 import { createSubagentOwners } from "./subagent-owners.mjs";
 
@@ -43,9 +43,20 @@ function createSubagentRegistry(options = {}) {
 			const review = async () => {
 				signal?.throwIfAborted();
 				const ctx = owners.context(job.id);
+				const runtime = runtimes.get(job.id);
+				const sessionId = ctx?.sessionManager?.getSessionId?.();
+				const isAttachedLeader = Boolean(
+					ctx && runtime && sessionId
+					&& runtimeActorAttachment(await readRuntimeSnapshot(runtime), RESEARCH_LEADER_ACTOR_ID, sessionId),
+				);
+				if (!isAttachedLeader) {
+					return request.method === "host_capability"
+						? { error: "Leader capability review is unavailable" }
+						: { cancelled: true };
+				}
 				if (request.method === "host_capability") {
 					const adapter = getHostCapabilityUiAdapter();
-					if (!ctx || !adapter) return { error: "Leader capability review is unavailable" };
+					if (!adapter) return { error: "Leader capability review is unavailable" };
 					const reviewCtx = {
 						...ctx,
 						ui: {
@@ -56,7 +67,7 @@ function createSubagentRegistry(options = {}) {
 					};
 					return { decision: await adapter.review({ job, pendingRequest: request.pendingRequest, ctx: reviewCtx, signal }) };
 				}
-				if (!ctx?.hasUI) return { cancelled: true };
+				if (!ctx.hasUI) return { cancelled: true };
 				const title = `${job.backend}/${job.role} · ${job.mission ?? job.id}\n${request.title ?? ""}`;
 				if (request.method === "confirm") return { confirmed: await ctx.ui.confirm(title, request.message ?? "", { signal }) };
 				const value = request.method === "select" ? await ctx.ui.select(title, request.options ?? [], { signal })
@@ -190,8 +201,39 @@ function createSubagentRegistry(options = {}) {
 		await Promise.all([...writers.values()].map((writer) => writer.flush()));
 	};
 
+	const attachLeaderContext = async ({ runtime, sessionId, ctx } = {}) => {
+		if (!runtime || !ctx) return false;
+		const resolvedSessionId = sessionId ?? ctx.sessionManager?.getSessionId?.();
+		if (!resolvedSessionId) return false;
+		const snapshot = await readRuntimeSnapshot(runtime);
+		if (!runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, resolvedSessionId)) return false;
+		await manager.rehydrate({
+			projectKey: runtime.projectKey,
+			branchId: runtime.branchId,
+			workspaceKey: runtime.workspaceKey,
+			cwd: ctx.cwd ?? runtime.cwd,
+		});
+		const workspaceJobs = manager.list().filter((job) =>
+			job.residency !== "retired" && subagentBelongsToWorkspace(job, runtime),
+		);
+		for (const job of workspaceJobs) {
+			if (!runtimes.has(job.id)) runtimes.set(job.id, runtime);
+		}
+		owners.rebindWorkspaceJobs(workspaceJobs.map((job) => job.id), ctx);
+		return true;
+	};
+
+	const unsubscribeAttachment = registerLeaderAttachmentListener(async (event) => {
+		if (event?.type === "attached") {
+			await attachLeaderContext(event);
+		} else if (event?.type === "detached" && event.sessionId) {
+			owners.releaseSession(event.sessionId);
+		}
+	});
+
 	const dispose = async () => {
 		registries.delete(stateRoot);
+		unsubscribeAttachment();
 		try {
 			await manager.dispose();
 			await flushWriters();
@@ -213,6 +255,7 @@ function createSubagentRegistry(options = {}) {
 		writers,
 		fingerprints,
 		deliveredTurns,
+		attachLeaderContext,
 		ensureAdapters,
 		flushWriters,
 		dispose,

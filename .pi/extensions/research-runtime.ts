@@ -25,6 +25,7 @@ import {
 } from "../lib/project-view.mjs";
 import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 import {
+	notifyLeaderAttachmentChanged,
 	registerRuntimeUiAdapter,
 } from "../lib/research-runtime-adapters.mjs";
 import { buildRuntimeBoardModel } from "../lib/runtime-board.mjs";
@@ -486,7 +487,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	let localAttachmentEpoch: string | undefined;
 	let activeActivationId: string | undefined;
 	const supersededMessageIds = new Set<string>();
-	const observedTerminalJobIds = new Set<string>();
 	let leaderDeliveryChain: Promise<unknown> = Promise.resolve();
 	const materializedMessages = new Map<string, {
 		attachmentEpoch: string | null;
@@ -604,7 +604,16 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}, { force: options.force === true, onlyIfUnattached: options.onlyIfUnattached === true });
 			if (claim.status === "occupied" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(null, claim.attachment?.sessionId);
 			if (claim.status === "busy" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(claim.activation);
-			if (claim.attachment?.sessionId === sessionId) localAttachmentEpoch = claim.attachment.epoch ?? undefined;
+			if (claim.attachment?.sessionId === sessionId) {
+				localAttachmentEpoch = claim.attachment.epoch ?? undefined;
+				await notifyLeaderAttachmentChanged({
+					type: "attached",
+					runtime,
+					sessionId,
+					attachmentEpoch: localAttachmentEpoch,
+					ctx,
+				});
+			}
 		}
 		return runtime;
 	};
@@ -793,7 +802,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		status: "delivered" | "deferred" | "handled";
 		targetStatus: "delivered" | "deferred" | "handled";
 		deliveredCount: number;
-		consumedCount: number;
 		supersededCount: number;
 		deferredWaking: boolean;
 		deferredPassiveCount: number;
@@ -819,7 +827,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			status,
 			targetStatus: status,
 			deliveredCount: 0,
-			consumedCount: 0,
 			supersededCount: 0,
 			deferredWaking: false,
 			deferredPassiveCount: 0,
@@ -848,7 +855,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			return emptyOutcome("handled", { attachmentEpoch: attachment.epoch ?? null });
 		}
 		const plan = planLeaderMailboxBatch(openMessages, {
-			observedTerminalJobIds,
 			wakeOnly: options.wakeOnly === true,
 			triggerTurn: options.triggerTurn !== false,
 			actors: snapshot.actors,
@@ -873,24 +879,12 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			});
 			supersededMessageIds.add(item.message.id);
 		}
-		if (plan.consumeDirectly.length) {
-			await consumeRuntimeMessagesForAttachment(
-				activeRuntime,
-				plan.consumeDirectly.map((message) => message.id),
-				{
-					sessionId,
-					actorId: RESEARCH_LEADER_ACTOR_ID,
-					attachmentEpoch: attachment.epoch ?? null,
-				},
-			);
-		}
 		let deliveredCount = 0;
 		if (plan.delivery) {
 			if (options.preempt && !ctx.isIdle()) ctx.abort();
 			const idle = ctx.isIdle();
 			if (!idle && options.deferWhenBusy) {
 				return emptyOutcome("deferred", {
-					consumedCount: plan.consumeDirectly.length,
 					supersededCount: plan.superseded.length,
 					deferredWaking: plan.shouldWake,
 					deferredPassiveCount: plan.passiveMessages.length,
@@ -936,7 +930,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			status,
 			targetStatus,
 			deliveredCount,
-			consumedCount: plan.consumeDirectly.length,
 			supersededCount: plan.superseded.length,
 			deferredWaking: false,
 			deferredPassiveCount: plan.deferredPassiveMessages.length,
@@ -984,7 +977,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const outcome = await deliverLeaderMailbox(activeRuntime, ctx, { ...options, snapshot });
 		const delivered = subagentDeliveries + outcome.deliveredCount;
 		pending ||= outcome.deferredWaking;
-		return { delivered, pending, cleaned: outcome.consumedCount + outcome.supersededCount };
+		return { delivered, pending, cleaned: outcome.supersededCount };
 	};
 
 	const runtimeMailboxWatcher = createRuntimeMailboxWatcher({
@@ -1172,7 +1165,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			: undefined;
 		let view: Awaited<ReturnType<typeof refreshProjectView>>["view"] | null = null;
 		supersededMessageIds.clear();
-		observedTerminalJobIds.clear();
 		materializedMessages.clear();
 		if (event.reason === "new") {
 			const currentSessionId = ctx.sessionManager.getSessionId();
@@ -1232,18 +1224,35 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			if (message.status === "superseded") supersededMessageIds.add(message.id);
 		}
 		if (sessionInheritancePolicy === "analysis") {
-			if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, ctx.sessionManager.getSessionId())) {
-				await detachRuntimeActor(activeRuntime, RESEARCH_LEADER_ACTOR_ID, ctx.sessionManager.getSessionId(), localAttachmentEpoch);
+			const sessionId = ctx.sessionManager.getSessionId();
+			if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
+				await detachRuntimeActor(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId, localAttachmentEpoch);
 				localAttachmentEpoch = undefined;
 			}
+			await notifyLeaderAttachmentChanged({ type: "detached", runtime: activeRuntime, sessionId });
 			await ensureAnalysisSessionActor(activeRuntime, ctx);
 		} else if (sessionInheritancePolicy === "project") {
-			if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, ctx.sessionManager.getSessionId())) {
+			const sessionId = ctx.sessionManager.getSessionId();
+			if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
 				startRuntimeMailboxWatch(activeRuntime, ctx);
+				await notifyLeaderAttachmentChanged({
+					type: "attached",
+					runtime: activeRuntime,
+					sessionId,
+					attachmentEpoch: localAttachmentEpoch,
+					ctx,
+				});
 			}
 			await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
-		} else if (ctx.hasUI) {
-			ctx.ui.notify("Clean Runtime Session: ProjectView and mailbox injection are paused. Use /runtime inherit to restore them.", "info");
+		} else {
+			await notifyLeaderAttachmentChanged({
+				type: "detached",
+				runtime: activeRuntime,
+				sessionId: ctx.sessionManager.getSessionId(),
+			});
+			if (ctx.hasUI) {
+				ctx.ui.notify("Clean Runtime Session: ProjectView and mailbox injection are paused. Use /runtime inherit to restore them.", "info");
+			}
 		}
 		await refreshStatus(ctx);
 	});
@@ -1252,12 +1261,18 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		stopRuntimeMailboxWatch();
 		runtimeDockTui = undefined;
 		runtimeDockComponent = undefined;
-		if (!runtime || !localSessionId) return;
+		const shutdownRuntime = runtime;
+		const shutdownSessionId = localSessionId ?? ctx?.sessionManager?.getSessionId?.();
+		if (!shutdownRuntime || !shutdownSessionId) {
+			if (shutdownSessionId) await notifyLeaderAttachmentChanged({ type: "detached", runtime: shutdownRuntime, sessionId: shutdownSessionId });
+			return;
+		}
 		if (activeActivationId) {
-			await settleRuntimeActorActivation(runtime, activeActivationId, { reason: "session shutdown" });
+			await settleRuntimeActorActivation(shutdownRuntime, activeActivationId, { reason: "session shutdown" });
 			activeActivationId = undefined;
 		}
-		await detachRuntimeActor(runtime, RESEARCH_LEADER_ACTOR_ID, localSessionId, localAttachmentEpoch);
+		await detachRuntimeActor(shutdownRuntime, RESEARCH_LEADER_ACTOR_ID, shutdownSessionId, localAttachmentEpoch);
+		await notifyLeaderAttachmentChanged({ type: "detached", runtime: shutdownRuntime, sessionId: shutdownSessionId });
 		if (ctx.hasUI) {
 			ctx.ui.setStatus("research_runtime", undefined);
 			if (typeof ctx.ui.setWidget === "function") ctx.ui.setWidget(RUNTIME_DOCK_KEY, undefined);
@@ -1267,7 +1282,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		localSessionId = undefined;
 		localAttachmentEpoch = undefined;
 		supersededMessageIds.clear();
-		observedTerminalJobIds.clear();
 		materializedMessages.clear();
 		projectViewSnapshotHash = "";
 		projectViewDirty = true;
@@ -1297,7 +1311,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					triggerTurn: false,
 					wakeOnly: false,
 				});
-				if (delivery.deliveredCount > 0 || delivery.consumedCount > 0 || delivery.supersededCount > 0) {
+				if (delivery.deliveredCount > 0 || delivery.supersededCount > 0) {
 					await refreshProjectView(ctx);
 				}
 			}
@@ -1447,14 +1461,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	pi.on("tool_execution_end", (event) => {
 		const input = toolExecutionInputs.get(event.toolCallId) ?? {};
 		toolExecutionInputs.delete(event.toolCallId);
-		if (event.toolName === "subagent" && !event.isError) {
-			const status = String(event.result?.details?.status ?? "");
-			const jobId = String(event.result?.details?.id ?? event.result?.details?.jobId ?? input.jobId ?? "").trim();
-			if (jobId) {
-				if (CODEX_TERMINAL_STATUSES.has(status)) observedTerminalJobIds.add(jobId);
-				else if (status) observedTerminalJobIds.delete(jobId);
-			}
-		}
 		// Refresh the inspectable live view; model-visible progress travels through
 		// ordinary tool results without rewriting the fixed project snapshot.
 		if (isAnalysisSession() && event.toolName === "bash") return;
@@ -1715,13 +1721,20 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					attachmentLossNotified = false;
 					if (sessionInheritancePolicy === "project") {
 						startRuntimeMailboxWatch(activeRuntime, ctx);
+						await notifyLeaderAttachmentChanged({
+							type: "attached",
+							runtime: activeRuntime,
+							sessionId: ctx.sessionManager.getSessionId(),
+							attachmentEpoch: localAttachmentEpoch,
+							ctx,
+						});
 						const { snapshot } = await refreshProjectView(ctx);
 						const delivery = await deliverLeaderMailbox(activeRuntime, ctx, {
 							snapshot,
 							triggerTurn: true,
 							wakeOnly: false,
 						});
-						if (delivery.deliveredCount > 0 || delivery.consumedCount > 0 || delivery.supersededCount > 0) {
+						if (delivery.deliveredCount > 0 || delivery.supersededCount > 0) {
 							await refreshProjectView(ctx);
 						}
 					}
@@ -1735,10 +1748,12 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				if (mode === "analysis") {
 					const reason = rest.join(" ").trim() || "read-only discussion and analysis";
 					const activeRuntime = await getRuntime(ctx);
-					if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, ctx.sessionManager.getSessionId())) {
-						await detachRuntimeActor(activeRuntime, RESEARCH_LEADER_ACTOR_ID, ctx.sessionManager.getSessionId(), localAttachmentEpoch);
+					const sessionId = ctx.sessionManager.getSessionId();
+					if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
+						await detachRuntimeActor(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId, localAttachmentEpoch);
 						localAttachmentEpoch = undefined;
 					}
+					await notifyLeaderAttachmentChanged({ type: "detached", runtime: activeRuntime, sessionId });
 					pi.appendEntry(RUNTIME_SESSION_POLICY_ENTRY_KIND, {
 						policy: "analysis",
 						projectContext: "project",
@@ -1767,6 +1782,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					});
 					setSessionMode("project");
 					startRuntimeMailboxWatch(activeRuntime, ctx);
+					await notifyLeaderAttachmentChanged({
+						type: "attached",
+						runtime: activeRuntime,
+						sessionId: ctx.sessionManager.getSessionId(),
+						attachmentEpoch: localAttachmentEpoch,
+						ctx,
+					});
 					persistedProjectView = undefined;
 					attachmentLossNotified = false;
 					const { snapshot } = await refreshProjectView(ctx);
@@ -1831,6 +1853,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					});
 					setSessionMode("project");
 					startRuntimeMailboxWatch(activeRuntime, ctx);
+					await notifyLeaderAttachmentChanged({
+						type: "attached",
+						runtime: activeRuntime,
+						sessionId: ctx.sessionManager.getSessionId(),
+						attachmentEpoch: localAttachmentEpoch,
+						ctx,
+					});
 					const { snapshot } = await refreshProjectView(ctx);
 					await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
 					ctx.ui.notify("Project inheritance restored. ProjectView and open mailbox messages will enter subsequent turns.", "info");

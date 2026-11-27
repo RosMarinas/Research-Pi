@@ -17,7 +17,8 @@ export default function subagentRunnersExtension(pi: ExtensionAPI) {
 	let attachedSessionId: string | undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
-		attachedSessionId = ctx.sessionManager.getSessionId();
+		const sessionId = ctx.sessionManager.getSessionId();
+		attachedSessionId = sessionId;
 		const runtime = await resolveResearchRuntime(ctx.cwd);
 		await registry.manager.rehydrate({
 			projectKey: runtime.projectKey,
@@ -31,7 +32,7 @@ export default function subagentRunnersExtension(pi: ExtensionAPI) {
 		for (const job of workspaceJobs) {
 			if (!registry.runtimes.has(job.id)) registry.runtimes.set(job.id, runtime);
 		}
-		registry.owners.rebindWorkspaceJobs(workspaceJobs.map((job: any) => job.id), ctx);
+		await registry.attachLeaderContext({ runtime, sessionId, ctx });
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {

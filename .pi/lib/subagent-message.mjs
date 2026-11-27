@@ -337,6 +337,11 @@ export function legacyRuntimeMessageCard(message) {
 	return runtimeDirectedMessageCard(message);
 }
 
+function fullRuntimeMessageCard(message) {
+	if (message?.metadata?.modelCardVersion === 1) return block(message?.body);
+	return legacyRuntimeMessageCard(message);
+}
+
 function summarizeMailboxMessageBody(message, limit = 240) {
 	const raw = block(message?.body);
 	if (!raw) return "No content.";
@@ -353,7 +358,7 @@ export function formatLeaderMailboxDigest(messages = [], options = {}) {
 	const actors = Array.isArray(options?.actors) ? options.actors : [];
 	const currentSessionId = line(options?.currentSessionId ?? options?.sessionId);
 	const lines = [`RUNTIME MAILBOX DIGEST (${list.length} update${list.length === 1 ? "" : "s"})`];
-	let hasBlockingAsk = false;
+	let hasBlockingOrReconcile = false;
 	for (const [index, message] of list.entries()) {
 		const metadata = message?.metadata && typeof message.metadata === "object" ? message.metadata : {};
 		const actor = actors.find((candidate) => candidate?.id === message?.from);
@@ -382,21 +387,18 @@ export function formatLeaderMailboxDigest(messages = [], options = {}) {
 		].filter(Boolean);
 		const provenanceSuffix = provenance.length ? ` [${provenance.join(", ")}]` : "";
 		lines.push(`${index + 1}. [${tags.join(" | ")}] ${actorName}${provenanceSuffix}`);
-		const summary = summarizeMailboxMessageBody(message);
-		if (type === "ask" && requestId) {
-			hasBlockingAsk = true;
-			const actionHint = jobId
-				? `Respond via subagent action=respond, jobId=${jobId}, requestId=${requestId}.`
-				: `Respond to requestId=${requestId}.`;
-			lines.push(`   ${summary} (${actionHint})`);
-		} else if (status === "outcome_unknown" && jobId) {
-			lines.push(`   ${summary} (Inspect external state and call subagent action=reconcile, jobId=${jobId}.)`);
+		if (type === "ask" || status === "outcome_unknown") {
+			hasBlockingOrReconcile = true;
+			const cardText = fullRuntimeMessageCard(message) || "No content.";
+			for (const cardLine of cardText.split("\n")) {
+				lines.push(cardLine ? `   ${cardLine}` : "");
+			}
 		} else {
-			lines.push(`   ${summary}`);
+			lines.push(`   ${summarizeMailboxMessageBody(message)}`);
 		}
 	}
-	lines.push(hasBlockingAsk
-		? "No acknowledgement is required for results or notifications. Answer any open request with subagent action=respond."
+	lines.push(hasBlockingOrReconcile
+		? "No acknowledgement is required for results or notifications. Follow the exact required action on each open request or reconciliation card above."
 		: "No acknowledgement is required. Act only on information relevant to the current task.");
 	return lines.join("\n");
 }

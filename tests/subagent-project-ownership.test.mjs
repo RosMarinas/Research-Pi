@@ -6,11 +6,18 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import subagentRunnersExtension from "../.pi/extensions/subagent-runners.ts";
-import { getSubagentRuntimeAdapter } from "../.pi/lib/research-runtime-adapters.mjs";
 import {
+	getSubagentRuntimeAdapter,
+	notifyLeaderAttachmentChanged,
+	registerHostCapabilityUiAdapter,
+} from "../.pi/lib/research-runtime-adapters.mjs";
+import {
+	claimRuntimeActorAttachment,
+	detachRuntimeActor,
 	initializeResearchRuntime,
 	readRuntimeSnapshot,
 	registerSubagentRuntimeJob,
+	RESEARCH_LEADER_ACTOR_ID,
 } from "../.pi/lib/research-runtime.mjs";
 import { createSubagentOwners } from "../.pi/lib/subagent-owners.mjs";
 import { disposeAllSubagentRegistries, getSubagentRegistry } from "../.pi/lib/subagent-registry.mjs";
@@ -186,6 +193,8 @@ test("Pi subagent survives Leader A -> Leader B -> Leader A session switches wit
 	await until(() => adapter.list().find((j) => j.id === started.id)?.nativeTerminal?.instance === "inst-1");
 
 	// Leader A shuts down (session switch away from A).
+	await detachRuntimeActor(runtime, RESEARCH_LEADER_ACTOR_ID, "leader-a");
+	await notifyLeaderAttachmentChanged({ type: "detached", runtime, sessionId: "leader-a" });
 	await piA1.emit("session_shutdown", { type: "session_shutdown", reason: "new" }, ctxA1);
 	assert.deepEqual(kills, [], "session_shutdown must NOT kill running subagents");
 	assert.equal(getSubagentRuntimeAdapter("pi"), adapter, "adapters remain registered across session_shutdown");
@@ -208,10 +217,12 @@ test("Pi subagent survives Leader A -> Leader B -> Leader A session switches wit
 		"terminal result message is still recorded in runtime ledger even while detached",
 	);
 
-	// Leader B attaches.
+	// Leader B attaches in the ledger before/during session_start.
+	await claimRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: "leader-b", reason: "session_switch" });
 	const piB = createFakePiApi();
 	subagentRunnersExtension(piB);
 	await piB.emit("session_start", { type: "session_start", reason: "new" }, ctxB);
+	await notifyLeaderAttachmentChanged({ type: "attached", runtime, sessionId: "leader-b", ctx: ctxB });
 	assert.equal(getSubagentRegistry({ stateRoot }).owners.context(started.id), ctxB);
 
 	// Leader B dispatches a message to the existing warm subagent.
@@ -238,14 +249,18 @@ test("Pi subagent survives Leader A -> Leader B -> Leader A session switches wit
 	);
 	await adapter.wait({ jobId: started.id });
 
-	// Leader B shuts down; Leader A attaches again.
+	// Leader B shuts down; Leader A attaches again in the ledger.
+	await detachRuntimeActor(runtime, RESEARCH_LEADER_ACTOR_ID, "leader-b");
+	await notifyLeaderAttachmentChanged({ type: "detached", runtime, sessionId: "leader-b" });
 	await piB.emit("session_shutdown", { type: "session_shutdown", reason: "resume" }, ctxB);
 	assert.deepEqual(kills, [], "Leader B shutdown must NOT kill warm subagent");
 	assert.equal(getSubagentRegistry({ stateRoot }).owners.context(started.id), undefined);
 
+	await claimRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: "leader-a", reason: "session_resume" });
 	const piA2 = createFakePiApi();
 	subagentRunnersExtension(piA2);
 	await piA2.emit("session_start", { type: "session_start", reason: "resume" }, ctxA2);
+	await notifyLeaderAttachmentChanged({ type: "attached", runtime, sessionId: "leader-a", ctx: ctxA2 });
 	assert.equal(getSubagentRegistry({ stateRoot }).owners.context(started.id), ctxA2);
 
 	current = await adapter.status({ jobId: started.id });
@@ -552,4 +567,184 @@ test("subagentRunnersExtension session_start rehydrates persisted cold Pi job an
 	const settled = await adapter.wait({ jobId });
 	assert.equal(settled.status, "completed");
 	assert.equal(settled.turn, 2);
+});
+
+test("Leader A -> Analysis (unattached) -> Leader A keeps subagent warm and blocks Analysis from stealing UI ownership", async (t) => {
+	const root = await fixture(t);
+	const workspace = join(root, "workspace");
+	const stateRoot = join(root, "state");
+	const runtimeDir = join(root, "runtime-projects");
+	await mkdir(workspace, { recursive: true });
+
+	const prevStateDir = process.env.RESEARCH_PI_STATE_DIR;
+	const prevRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+	process.env.RESEARCH_PI_STATE_DIR = stateRoot;
+	process.env.RESEARCH_PI_RUNTIME_DIR = runtimeDir;
+	t.after(async () => {
+		registerHostCapabilityUiAdapter(undefined);
+		await disposeAllSubagentRegistries();
+		if (prevStateDir === undefined) delete process.env.RESEARCH_PI_STATE_DIR;
+		else process.env.RESEARCH_PI_STATE_DIR = prevStateDir;
+		if (prevRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+		else process.env.RESEARCH_PI_RUNTIME_DIR = prevRuntimeDir;
+	});
+
+	const children = [];
+	const records = [];
+	const kills = [];
+	getSubagentRegistry({
+		stateRoot,
+		managerOptions: {
+			memoryPolicy: { idleMs: 0, warmLimit: 4 },
+			spawn: (_bin, args) => {
+				const child = createFakeChild(records, kills);
+				children.push({ child, args });
+				return child;
+			},
+		},
+	});
+
+	let hostReviewCalls = 0;
+	registerHostCapabilityUiAdapter({
+		review: async () => {
+			hostReviewCalls += 1;
+			return "allow_once";
+		},
+	});
+
+	let leaderConfirmCalls = 0;
+	let analysisConfirmCalls = 0;
+	const makeUiCtx = (sessionId, onConfirm) => ({
+		cwd: workspace,
+		hasUI: true,
+		ui: {
+			confirm: async () => {
+				onConfirm();
+				return true;
+			},
+			select: async () => "allow_once",
+			editor: async () => "",
+			input: async () => "ok",
+		},
+		sessionManager: {
+			getSessionId: () => sessionId,
+		},
+	});
+
+	const runtime = await initializeResearchRuntime(workspace, { sessionId: "leader-a" });
+	const ctxA1 = makeUiCtx("leader-a", () => { leaderConfirmCalls += 1; });
+	const ctxAnalysis = makeUiCtx("analysis-1", () => { analysisConfirmCalls += 1; });
+	const ctxA2 = makeUiCtx("leader-a", () => { leaderConfirmCalls += 1; });
+
+	const piA1 = createFakePiApi();
+	subagentRunnersExtension(piA1);
+	await piA1.emit("session_start", { type: "session_start", reason: "startup" }, ctxA1);
+	const adapter = getSubagentRuntimeAdapter("pi");
+
+	const started = await adapter.start({
+		backend: "pi",
+		role: "executor",
+		mission: "analysis-isolation",
+		task: "Run long experiment",
+		cwd: workspace,
+		ctx: ctxA1,
+		runtime,
+		leaderSessionId: "leader-a",
+	});
+
+	// Leader A detaches; read-only Analysis session starts in the same workspace without Leader ledger attachment.
+	await detachRuntimeActor(runtime, RESEARCH_LEADER_ACTOR_ID, "leader-a");
+	await notifyLeaderAttachmentChanged({ type: "detached", runtime, sessionId: "leader-a" });
+	await piA1.emit("session_shutdown", { type: "session_shutdown", reason: "new" }, ctxA1);
+
+	const piAnalysis = createFakePiApi();
+	subagentRunnersExtension(piAnalysis);
+	await piAnalysis.emit("session_start", { type: "session_start", reason: "new" }, ctxAnalysis);
+	await notifyLeaderAttachmentChanged({ type: "detached", runtime, sessionId: "analysis-1" });
+
+	const registry = getSubagentRegistry({ stateRoot });
+	assert.deepEqual(kills, [], "switching to Analysis must NOT kill subagents");
+	assert.equal(registry.owners.context(started.id), undefined, "unattached Analysis must NOT receive subagent UI ownership");
+	assert.equal((await adapter.status({ jobId: started.id })).residency, "warm");
+
+	// Subagent requests both host_capability and confirm UI while Analysis is active.
+	children[0].child.stdout.write(
+		JSON.stringify({
+			type: "extension_ui_request",
+			id: "cap-during-analysis",
+			method: "host_capability",
+			pendingRequest: { id: "cap-1", kind: "host_capability", question: "Allow SSH?" },
+		}) + "\n",
+	);
+	await until(() => records.some((r) => r.type === "extension_ui_response" && r.id === "cap-during-analysis"));
+	const capResp = records.find((r) => r.type === "extension_ui_response" && r.id === "cap-during-analysis");
+	assert.equal(capResp.error, "Leader capability review is unavailable");
+	assert.equal(hostReviewCalls, 0, "Analysis must not trigger host capability UI review");
+
+	children[0].child.stdout.write(
+		JSON.stringify({
+			type: "extension_ui_request",
+			id: "confirm-during-analysis",
+			method: "confirm",
+			title: "Confirm?",
+			message: "Proceed?",
+		}) + "\n",
+	);
+	await until(() => records.some((r) => r.type === "extension_ui_response" && r.id === "confirm-during-analysis"));
+	const confirmResp = records.find((r) => r.type === "extension_ui_response" && r.id === "confirm-during-analysis");
+	assert.equal(confirmResp.cancelled, true);
+	assert.equal(analysisConfirmCalls, 0, "Analysis UI confirm must never be invoked");
+
+	// Analysis shuts down and Leader A re-attaches in the ledger.
+	await piAnalysis.emit("session_shutdown", { type: "session_shutdown", reason: "resume" }, ctxAnalysis);
+	await claimRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: "leader-a", reason: "session_resume" });
+	const piA2 = createFakePiApi();
+	subagentRunnersExtension(piA2);
+	await piA2.emit("session_start", { type: "session_start", reason: "resume" }, ctxA2);
+	await notifyLeaderAttachmentChanged({ type: "attached", runtime, sessionId: "leader-a", ctx: ctxA2 });
+
+	assert.equal(registry.owners.context(started.id), ctxA2, "Leader A reclaims UI ownership upon verified ledger attachment");
+
+	children[0].child.stdout.write(
+		JSON.stringify({
+			type: "extension_ui_request",
+			id: "cap-back-in-leader",
+			method: "host_capability",
+			pendingRequest: { id: "cap-2", kind: "host_capability", question: "Allow SSH?" },
+		}) + "\n",
+	);
+	await until(() => records.some((r) => r.type === "extension_ui_response" && r.id === "cap-back-in-leader"));
+	const capRespLeader = records.find((r) => r.type === "extension_ui_response" && r.id === "cap-back-in-leader");
+	assert.equal(capRespLeader.decision, "allow_once");
+	assert.equal(hostReviewCalls, 1);
+
+	children[0].child.stdout.write(
+		JSON.stringify({
+			type: "extension_ui_request",
+			id: "confirm-back-in-leader",
+			method: "confirm",
+			title: "Confirm?",
+			message: "Proceed?",
+		}) + "\n",
+	);
+	await until(() => records.some((r) => r.type === "extension_ui_response" && r.id === "confirm-back-in-leader"));
+	const confirmRespLeader = records.find((r) => r.type === "extension_ui_response" && r.id === "confirm-back-in-leader");
+	assert.equal(confirmRespLeader.confirmed, true);
+	assert.equal(leaderConfirmCalls, 1);
+
+	// Settle turn 1 and resume in Leader A.
+	children[0].child.stdout.write(
+		JSON.stringify({ type: "message_end", message: assistant("Turn 1 done") }) + "\n"
+		+ JSON.stringify({ type: "agent_settled" }) + "\n",
+	);
+	await adapter.wait({ jobId: started.id });
+	await adapter.resume({ jobId: started.id, followUp: "Turn 2", ctx: ctxA2, runtime });
+	assert.equal(children.length, 1);
+	children[0].child.stdout.write(
+		JSON.stringify({ type: "message_end", message: assistant("Turn 2 done") }) + "\n"
+		+ JSON.stringify({ type: "agent_settled" }) + "\n",
+	);
+	const settled2 = await adapter.wait({ jobId: started.id });
+	assert.equal(settled2.status, "completed");
+	assert.equal(settled2.turn, 2);
 });

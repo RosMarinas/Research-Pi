@@ -19,16 +19,6 @@ function isSuppressibleNotify(message) {
 	return message?.type === "notify" && classifyLeaderMessage(message) === "passive";
 }
 
-function normalizeJobIds(values) {
-	const set = new Set();
-	if (!values) return set;
-	for (const value of values) {
-		const id = String(value ?? "").trim();
-		if (id) set.add(id);
-	}
-	return set;
-}
-
 /**
  * Derive a descriptive Leader attachment reason from session_start event.reason
  * and prior attachments/history in the Runtime snapshot.
@@ -59,13 +49,12 @@ export function deriveLeaderAttachmentReason(eventReason, snapshot = null, sessi
 
 /**
  * Plan a Leader mailbox delivery batch from open unconsumed messages.
- * Performs supersedence, observed terminal deduplication, passive coalescing,
- * waking/passive tiering, and single vs coalesced-digest rendering.
+ * Performs supersedence, passive coalescing, waking/passive tiering,
+ * and single vs coalesced-digest rendering.
  */
 export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 	const messages = Array.isArray(openMessages) ? openMessages : [];
-	const observedJobIds = normalizeJobIds(options.observedTerminalJobIds);
-	const terminalJobIds = new Set(observedJobIds);
+	const terminalJobIds = new Set();
 	const latestTerminalIndexByActor = new Map();
 
 	for (const [index, message] of messages.entries()) {
@@ -77,17 +66,10 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 
 	const superseded = [];
 	const supersededIds = new Set();
-	const consumeDirectly = [];
-	const consumeDirectlyIds = new Set();
 
 	for (const [index, message] of messages.entries()) {
 		if (!message?.id) continue;
 		const jobId = String(message?.metadata?.jobId ?? "").trim();
-		if (message.type === "result" && jobId && observedJobIds.has(jobId)) {
-			consumeDirectly.push(message);
-			consumeDirectlyIds.add(message.id);
-			continue;
-		}
 		if (isSuppressibleNotify(message)) {
 			const latestResultIdx = message.from ? latestTerminalIndexByActor.get(message.from) : undefined;
 			const hasEarlierActorResult = latestResultIdx !== undefined && index < latestResultIdx;
@@ -102,13 +84,13 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 	// Coalesce multiple surviving passive notify messages from the same actorId, keeping only the latest.
 	const latestNotifyIndexByActor = new Map();
 	for (const [index, message] of messages.entries()) {
-		if (!message?.id || supersededIds.has(message.id) || consumeDirectlyIds.has(message.id)) continue;
+		if (!message?.id || supersededIds.has(message.id)) continue;
 		if (isSuppressibleNotify(message) && message.from) {
 			latestNotifyIndexByActor.set(message.from, index);
 		}
 	}
 	for (const [index, message] of messages.entries()) {
-		if (!message?.id || supersededIds.has(message.id) || consumeDirectlyIds.has(message.id)) continue;
+		if (!message?.id || supersededIds.has(message.id)) continue;
 		if (isSuppressibleNotify(message) && message.from) {
 			const latestIdx = latestNotifyIndexByActor.get(message.from);
 			if (latestIdx !== undefined && index < latestIdx) {
@@ -119,7 +101,7 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 	}
 
 	const remaining = messages.filter(
-		(message) => message?.id && !supersededIds.has(message.id) && !consumeDirectlyIds.has(message.id),
+		(message) => message?.id && !supersededIds.has(message.id),
 	);
 	const wakingMessages = [];
 	const passiveMessages = [];
@@ -181,7 +163,6 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 
 	return {
 		superseded,
-		consumeDirectly,
 		wakingMessages,
 		passiveMessages,
 		deliverableMessages,
