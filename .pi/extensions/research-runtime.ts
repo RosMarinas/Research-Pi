@@ -524,6 +524,20 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	const isAnalysisSession = () => sessionInheritancePolicy === "analysis";
 	const isProjectAwareSession = () => projectContextMode === "project";
+	let lastNotifiedAttachedKey = "";
+	const emitLeaderAttachmentChanged = async (
+		event: { type: "attached"; runtime: RuntimeContext; sessionId: string; attachmentEpoch?: string; ctx: ExtensionContext }
+			| { type: "detached"; runtime?: RuntimeContext; sessionId?: string },
+	) => {
+		if (event.type === "attached") {
+			const key = `${event.runtime.projectKey}:${event.runtime.branchId ?? ""}:${event.sessionId}:${event.attachmentEpoch ?? ""}`;
+			if (key === lastNotifiedAttachedKey) return;
+			lastNotifiedAttachedKey = key;
+		} else {
+			lastNotifiedAttachedKey = "";
+		}
+		await notifyLeaderAttachmentChanged(event);
+	};
 	const usesAcpGeminiDelegation = (ctx: ExtensionContext) =>
 		!isAnalysisSession()
 		&& ctx.model?.provider === "antigravity-acp"
@@ -606,7 +620,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			if (claim.status === "busy" && !options.onlyIfUnattached) throw new RuntimeLeaderBusyError(claim.activation);
 			if (claim.attachment?.sessionId === sessionId) {
 				localAttachmentEpoch = claim.attachment.epoch ?? undefined;
-				await notifyLeaderAttachmentChanged({
+				await emitLeaderAttachmentChanged({
 					type: "attached",
 					runtime,
 					sessionId,
@@ -1229,13 +1243,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				await detachRuntimeActor(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId, localAttachmentEpoch);
 				localAttachmentEpoch = undefined;
 			}
-			await notifyLeaderAttachmentChanged({ type: "detached", runtime: activeRuntime, sessionId });
+			await emitLeaderAttachmentChanged({ type: "detached", runtime: activeRuntime, sessionId });
 			await ensureAnalysisSessionActor(activeRuntime, ctx);
 		} else if (sessionInheritancePolicy === "project") {
 			const sessionId = ctx.sessionManager.getSessionId();
 			if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
 				startRuntimeMailboxWatch(activeRuntime, ctx);
-				await notifyLeaderAttachmentChanged({
+				await emitLeaderAttachmentChanged({
 					type: "attached",
 					runtime: activeRuntime,
 					sessionId,
@@ -1245,7 +1259,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}
 			await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
 		} else {
-			await notifyLeaderAttachmentChanged({
+			await emitLeaderAttachmentChanged({
 				type: "detached",
 				runtime: activeRuntime,
 				sessionId: ctx.sessionManager.getSessionId(),
@@ -1264,7 +1278,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const shutdownRuntime = runtime;
 		const shutdownSessionId = localSessionId ?? ctx?.sessionManager?.getSessionId?.();
 		if (!shutdownRuntime || !shutdownSessionId) {
-			if (shutdownSessionId) await notifyLeaderAttachmentChanged({ type: "detached", runtime: shutdownRuntime, sessionId: shutdownSessionId });
+			if (shutdownSessionId) await emitLeaderAttachmentChanged({ type: "detached", runtime: shutdownRuntime, sessionId: shutdownSessionId });
 			return;
 		}
 		if (activeActivationId) {
@@ -1272,7 +1286,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			activeActivationId = undefined;
 		}
 		await detachRuntimeActor(shutdownRuntime, RESEARCH_LEADER_ACTOR_ID, shutdownSessionId, localAttachmentEpoch);
-		await notifyLeaderAttachmentChanged({ type: "detached", runtime: shutdownRuntime, sessionId: shutdownSessionId });
+		await emitLeaderAttachmentChanged({ type: "detached", runtime: shutdownRuntime, sessionId: shutdownSessionId });
 		if (ctx.hasUI) {
 			ctx.ui.setStatus("research_runtime", undefined);
 			if (typeof ctx.ui.setWidget === "function") ctx.ui.setWidget(RUNTIME_DOCK_KEY, undefined);
@@ -1721,7 +1735,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					attachmentLossNotified = false;
 					if (sessionInheritancePolicy === "project") {
 						startRuntimeMailboxWatch(activeRuntime, ctx);
-						await notifyLeaderAttachmentChanged({
+						await emitLeaderAttachmentChanged({
 							type: "attached",
 							runtime: activeRuntime,
 							sessionId: ctx.sessionManager.getSessionId(),
@@ -1753,7 +1767,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 						await detachRuntimeActor(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId, localAttachmentEpoch);
 						localAttachmentEpoch = undefined;
 					}
-					await notifyLeaderAttachmentChanged({ type: "detached", runtime: activeRuntime, sessionId });
+					await emitLeaderAttachmentChanged({ type: "detached", runtime: activeRuntime, sessionId });
 					pi.appendEntry(RUNTIME_SESSION_POLICY_ENTRY_KIND, {
 						policy: "analysis",
 						projectContext: "project",
@@ -1782,7 +1796,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					});
 					setSessionMode("project");
 					startRuntimeMailboxWatch(activeRuntime, ctx);
-					await notifyLeaderAttachmentChanged({
+					await emitLeaderAttachmentChanged({
 						type: "attached",
 						runtime: activeRuntime,
 						sessionId: ctx.sessionManager.getSessionId(),
@@ -1853,7 +1867,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					});
 					setSessionMode("project");
 					startRuntimeMailboxWatch(activeRuntime, ctx);
-					await notifyLeaderAttachmentChanged({
+					await emitLeaderAttachmentChanged({
 						type: "attached",
 						runtime: activeRuntime,
 						sessionId: ctx.sessionManager.getSessionId(),

@@ -20,12 +20,7 @@ export default function subagentRunnersExtension(pi: ExtensionAPI) {
 		const sessionId = ctx.sessionManager.getSessionId();
 		attachedSessionId = sessionId;
 		const runtime = await resolveResearchRuntime(ctx.cwd);
-		await registry.manager.rehydrate({
-			projectKey: runtime.projectKey,
-			branchId: runtime.branchId,
-			workspaceKey: runtime.workspaceKey,
-			cwd: ctx.cwd,
-		});
+		await registry.ensureWorkspaceRehydrated(runtime, ctx.cwd);
 		const workspaceJobs = registry.manager.list().filter((job: any) =>
 			job.residency !== "retired" && subagentBelongsToWorkspace(job, runtime),
 		);
@@ -38,7 +33,7 @@ export default function subagentRunnersExtension(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		const sessionId = ctx?.sessionManager?.getSessionId?.() ?? attachedSessionId;
 		attachedSessionId = undefined;
-		if (sessionId) registry.owners.releaseSession(sessionId);
+		if (sessionId) registry.releaseSession(sessionId);
 		await registry.flushWriters();
 	});
 }

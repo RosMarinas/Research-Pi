@@ -748,3 +748,167 @@ test("Leader A -> Analysis (unattached) -> Leader A keeps subagent warm and bloc
 	assert.equal(settled2.status, "completed");
 	assert.equal(settled2.turn, 2);
 });
+
+test("hung native UI dialog on Leader A detach unblocks approvalQueue, hands off to Leader B, and deduplicates workspace rehydrate", async (t) => {
+	const root = await fixture(t);
+	const workspace = join(root, "workspace");
+	const stateRoot = join(root, "state");
+	const runtimeDir = join(root, "runtime-projects");
+	await mkdir(workspace, { recursive: true });
+
+	const prevStateDir = process.env.RESEARCH_PI_STATE_DIR;
+	const prevRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+	process.env.RESEARCH_PI_STATE_DIR = stateRoot;
+	process.env.RESEARCH_PI_RUNTIME_DIR = runtimeDir;
+	t.after(async () => {
+		await disposeAllSubagentRegistries();
+		if (prevStateDir === undefined) delete process.env.RESEARCH_PI_STATE_DIR;
+		else process.env.RESEARCH_PI_STATE_DIR = prevStateDir;
+		if (prevRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+		else process.env.RESEARCH_PI_RUNTIME_DIR = prevRuntimeDir;
+	});
+
+	const children = [];
+	const records = [];
+	const registry = getSubagentRegistry({
+		stateRoot,
+		managerOptions: {
+			memoryPolicy: { idleMs: 0, warmLimit: 4 },
+			spawn: (_bin, args) => {
+				const child = createFakeChild(records, []);
+				children.push({ child, args });
+				return child;
+			},
+		},
+	});
+	let rehydrateCalls = 0;
+	const origRehydrate = registry.manager.rehydrate;
+	registry.manager.rehydrate = async (...args) => {
+		rehydrateCalls += 1;
+		return await origRehydrate(...args);
+	};
+
+	let selectOnACalls = 0;
+	let selectOnBCalls = 0;
+	let confirmOnBCalls = 0;
+	const ctxA = {
+		cwd: workspace,
+		hasUI: true,
+		ui: {
+			// Simulate Pi Core native select dialog whose Promise never resolves when session switches away.
+			select: () => {
+				selectOnACalls += 1;
+				return new Promise(() => {});
+			},
+			confirm: async () => true,
+			editor: async () => "",
+			input: async () => "",
+		},
+		sessionManager: { getSessionId: () => "leader-a" },
+	};
+	const ctxB = {
+		cwd: workspace,
+		hasUI: true,
+		ui: {
+			select: async () => {
+				selectOnBCalls += 1;
+				return "option-b";
+			},
+			confirm: async () => {
+				confirmOnBCalls += 1;
+				return true;
+			},
+			editor: async () => "",
+			input: async () => "",
+		},
+		sessionManager: { getSessionId: () => "leader-b" },
+	};
+
+	const runtime = await initializeResearchRuntime(workspace, { sessionId: "leader-a" });
+	const piA1 = createFakePiApi();
+	subagentRunnersExtension(piA1);
+	await piA1.emit("session_start", { type: "session_start", reason: "startup" }, ctxA);
+	await notifyLeaderAttachmentChanged({ type: "attached", runtime, sessionId: "leader-a", ctx: ctxA });
+	const adapter = getSubagentRuntimeAdapter("pi");
+
+	const worker1 = await adapter.start({
+		backend: "pi",
+		role: "executor",
+		mission: "worker-1-hung-dialog",
+		task: "Ask A",
+		cwd: workspace,
+		ctx: ctxA,
+		runtime,
+		leaderSessionId: "leader-a",
+	});
+	const worker2 = await adapter.start({
+		backend: "pi",
+		role: "executor",
+		mission: "worker-2-subsequent",
+		task: "Follow up on B",
+		cwd: workspace,
+		ctx: ctxA,
+		runtime,
+		leaderSessionId: "leader-a",
+	});
+
+	// Worker 1 opens a native select dialog on Leader A that never resolves.
+	children[0].child.stdout.write(
+		JSON.stringify({
+			type: "extension_ui_request",
+			id: "req-w1-select",
+			method: "select",
+			title: "Choose option",
+			options: ["option-a", "option-b"],
+		}) + "\n",
+	);
+	await until(() => selectOnACalls === 1);
+	assert.equal(records.some((r) => r.id === "req-w1-select"), false);
+
+	// Leader A detaches while Worker 1's dialog is open; Leader B attaches.
+	await detachRuntimeActor(runtime, RESEARCH_LEADER_ACTOR_ID, "leader-a");
+	await notifyLeaderAttachmentChanged({ type: "detached", runtime, sessionId: "leader-a" });
+	await piA1.emit("session_shutdown", { type: "session_shutdown", reason: "new" }, ctxA);
+
+	await claimRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: "leader-b", reason: "session_switch" });
+	const piB = createFakePiApi();
+	subagentRunnersExtension(piB);
+	await piB.emit("session_start", { type: "session_start", reason: "new" }, ctxB);
+	await notifyLeaderAttachmentChanged({ type: "attached", runtime, sessionId: "leader-b", ctx: ctxB });
+
+	// Worker 1's interrupted request must be re-presented to Leader B and resolved.
+	await until(() => records.some((r) => r.type === "extension_ui_response" && r.id === "req-w1-select"));
+	const w1Resp = records.find((r) => r.type === "extension_ui_response" && r.id === "req-w1-select");
+	assert.equal(w1Resp.value, "option-b");
+	assert.equal(selectOnBCalls, 1);
+
+	// Worker 2's subsequent UI request must NOT be blocked by Leader A's orphaned dialog.
+	children[1].child.stdout.write(
+		JSON.stringify({
+			type: "extension_ui_request",
+			id: "req-w2-confirm",
+			method: "confirm",
+			title: "Confirm worker 2",
+			message: "Proceed?",
+		}) + "\n",
+	);
+	await until(() => records.some((r) => r.type === "extension_ui_response" && r.id === "req-w2-confirm"));
+	const w2Resp = records.find((r) => r.type === "extension_ui_response" && r.id === "req-w2-confirm");
+	assert.equal(w2Resp.confirmed, true);
+	assert.equal(confirmOnBCalls, 1);
+
+	// Switch back to Leader A and verify rehydrate() only ran once across A -> B -> A.
+	await detachRuntimeActor(runtime, RESEARCH_LEADER_ACTOR_ID, "leader-b");
+	await notifyLeaderAttachmentChanged({ type: "detached", runtime, sessionId: "leader-b" });
+	await piB.emit("session_shutdown", { type: "session_shutdown", reason: "resume" }, ctxB);
+
+	await claimRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: "leader-a", reason: "session_resume" });
+	const piA2 = createFakePiApi();
+	subagentRunnersExtension(piA2);
+	await piA2.emit("session_start", { type: "session_start", reason: "resume" }, ctxA);
+	await notifyLeaderAttachmentChanged({ type: "attached", runtime, sessionId: "leader-a", ctx: ctxA });
+
+	assert.equal(rehydrateCalls, 1, "rehydrate() should only scan subagents/ once per workspace");
+	assert.equal(registry.owners.context(worker1.id), ctxA);
+	assert.equal(registry.owners.context(worker2.id), ctxA);
+});

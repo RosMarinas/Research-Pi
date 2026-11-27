@@ -54,14 +54,14 @@ export function deriveLeaderAttachmentReason(eventReason, snapshot = null, sessi
  */
 export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 	const messages = Array.isArray(openMessages) ? openMessages : [];
-	const terminalJobIds = new Set();
+	const latestTerminalIndexByJob = new Map();
 	const latestTerminalIndexByActor = new Map();
 
 	for (const [index, message] of messages.entries()) {
 		if (message?.type !== "result") continue;
 		if (message.from) latestTerminalIndexByActor.set(message.from, index);
 		const jobId = String(message?.metadata?.jobId ?? "").trim();
-		if (jobId) terminalJobIds.add(jobId);
+		if (jobId) latestTerminalIndexByJob.set(jobId, index);
 	}
 
 	const superseded = [];
@@ -72,9 +72,10 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 		const jobId = String(message?.metadata?.jobId ?? "").trim();
 		if (isSuppressibleNotify(message)) {
 			const latestResultIdx = message.from ? latestTerminalIndexByActor.get(message.from) : undefined;
-			const hasEarlierActorResult = latestResultIdx !== undefined && index < latestResultIdx;
-			const hasTerminalJob = Boolean(jobId && terminalJobIds.has(jobId));
-			if (hasEarlierActorResult || hasTerminalJob) {
+			const latestJobResultIdx = jobId ? latestTerminalIndexByJob.get(jobId) : undefined;
+			const hasLaterActorResult = latestResultIdx !== undefined && index < latestResultIdx;
+			const hasLaterJobResult = latestJobResultIdx !== undefined && index < latestJobResultIdx;
+			if (hasLaterActorResult || hasLaterJobResult) {
 				superseded.push({ message, reason: "superseded_by_terminal_result" });
 				supersededIds.add(message.id);
 			}

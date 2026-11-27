@@ -9,6 +9,8 @@ import { createSubagentOwners } from "./subagent-owners.mjs";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "input_required"]);
 const BACKENDS = ["pi", "antigravity"];
+const DETACHED_UI = Symbol("detached_ui");
+const DISPOSED_UI = Symbol("disposed_ui");
 const registries = new Map();
 
 function createSubagentRegistry(options = {}) {
@@ -20,7 +22,36 @@ function createSubagentRegistry(options = {}) {
 	const deliveredTurns = new Map();
 	const adapters = new Map();
 	const unregisterAdapters = [];
+	const sessionUiControllers = new Map();
+	const pendingReattachWaiters = new Set();
+	const rehydratedScopes = new Set();
+	const inFlightRehydrates = new Map();
+	let disposed = false;
 	let approvalQueue = Promise.resolve();
+
+	const getSessionUiController = (sessionId) => {
+		let controller = sessionUiControllers.get(sessionId);
+		if (!controller || controller.signal.aborted) {
+			controller = new AbortController();
+			sessionUiControllers.set(sessionId, controller);
+		}
+		return controller;
+	};
+
+	const releaseSession = (sessionId) => {
+		if (!sessionId) return false;
+		const released = owners.releaseSession(sessionId);
+		const controller = sessionUiControllers.get(sessionId);
+		if (controller) {
+			sessionUiControllers.delete(sessionId);
+			controller.abort();
+		}
+		return released;
+	};
+
+	const wakePendingUiWaiters = () => {
+		for (const waiter of [...pendingReattachWaiters]) waiter.resolve();
+	};
 
 	const manager = createSubagentSessionManager({
 		...options.managerOptions,
@@ -40,20 +71,10 @@ function createSubagentRegistry(options = {}) {
 					&& !(action.metadata?.externalRuns ?? []).some((run) => !settled.has(run.status)));
 		},
 		onUiRequest: async (job, request, { signal } = {}) => {
-			const review = async () => {
-				signal?.throwIfAborted();
-				const ctx = owners.context(job.id);
-				const runtime = runtimes.get(job.id);
-				const sessionId = ctx?.sessionManager?.getSessionId?.();
-				const isAttachedLeader = Boolean(
-					ctx && runtime && sessionId
-					&& runtimeActorAttachment(await readRuntimeSnapshot(runtime), RESEARCH_LEADER_ACTOR_ID, sessionId),
-				);
-				if (!isAttachedLeader) {
-					return request.method === "host_capability"
-						? { error: "Leader capability review is unavailable" }
-						: { cancelled: true };
-				}
+			const unavailable = () => (request.method === "host_capability"
+				? { error: "Leader capability review is unavailable" }
+				: { cancelled: true });
+			const runUiCall = async (ctx, attemptSignal) => {
 				if (request.method === "host_capability") {
 					const adapter = getHostCapabilityUiAdapter();
 					if (!adapter) return { error: "Leader capability review is unavailable" };
@@ -65,19 +86,87 @@ function createSubagentRegistry(options = {}) {
 								ctx.ui.select(`${job.backend}/${job.role} · ${job.mission ?? job.id}\n${title}`, choices, selectOptions),
 						},
 					};
-					return { decision: await adapter.review({ job, pendingRequest: request.pendingRequest, ctx: reviewCtx, signal }) };
+					return { decision: await adapter.review({ job, pendingRequest: request.pendingRequest, ctx: reviewCtx, signal: attemptSignal }) };
 				}
 				if (!ctx.hasUI) return { cancelled: true };
 				const title = `${job.backend}/${job.role} · ${job.mission ?? job.id}\n${request.title ?? ""}`;
-				if (request.method === "confirm") return { confirmed: await ctx.ui.confirm(title, request.message ?? "", { signal }) };
-				const value = request.method === "select" ? await ctx.ui.select(title, request.options ?? [], { signal })
+				if (request.method === "confirm") return { confirmed: await ctx.ui.confirm(title, request.message ?? "", { signal: attemptSignal }) };
+				const value = request.method === "select" ? await ctx.ui.select(title, request.options ?? [], { signal: attemptSignal })
 					: request.method === "editor" ? await ctx.ui.editor(title, request.prefill ?? "")
-					: await ctx.ui.input(title, request.placeholder, { signal });
+					: await ctx.ui.input(title, request.placeholder, { signal: attemptSignal });
 				return value === undefined ? { cancelled: true } : { value };
 			};
-			const pending = approvalQueue.then(review, review);
-			approvalQueue = pending.catch(() => undefined);
-			return await pending;
+			while (!disposed) {
+				signal?.throwIfAborted();
+				const review = async () => {
+					signal?.throwIfAborted();
+					if (disposed) return DISPOSED_UI;
+					const ctx = owners.context(job.id);
+					const runtime = runtimes.get(job.id);
+					const sessionId = ctx?.sessionManager?.getSessionId?.();
+					const isAttachedLeader = Boolean(
+						ctx && runtime && sessionId
+						&& runtimeActorAttachment(await readRuntimeSnapshot(runtime), RESEARCH_LEADER_ACTOR_ID, sessionId),
+					);
+					if (!isAttachedLeader) return unavailable();
+					const sessionController = getSessionUiController(sessionId);
+					const attemptController = new AbortController();
+					const onCallerAbort = () => attemptController.abort();
+					const onSessionAbort = () => attemptController.abort();
+					signal?.addEventListener("abort", onCallerAbort, { once: true });
+					sessionController.signal.addEventListener("abort", onSessionAbort, { once: true });
+					const uiPromise = runUiCall(ctx, attemptController.signal);
+					uiPromise.catch(() => undefined);
+					let onDetach;
+					let onSignal;
+					const abortPromise = new Promise((resolveRace, rejectRace) => {
+						onDetach = () => resolveRace(DETACHED_UI);
+						onSignal = () => rejectRace(signal?.reason ?? new Error("Aborted"));
+						if (signal?.aborted) onSignal();
+						else if (sessionController.signal.aborted) onDetach();
+						else {
+							signal?.addEventListener("abort", onSignal, { once: true });
+							sessionController.signal.addEventListener("abort", onDetach, { once: true });
+						}
+					});
+					try {
+						return await Promise.race([uiPromise, abortPromise]);
+					} finally {
+						signal?.removeEventListener("abort", onCallerAbort);
+						sessionController.signal.removeEventListener("abort", onSessionAbort);
+						signal?.removeEventListener("abort", onSignal);
+						sessionController.signal.removeEventListener("abort", onDetach);
+					}
+				};
+				const pending = approvalQueue.then(review, review);
+				approvalQueue = pending.catch(() => undefined);
+				const outcome = await pending;
+				if (outcome === DISPOSED_UI) return unavailable();
+				if (outcome !== DETACHED_UI) return outcome;
+				if (signal?.aborted || disposed) return unavailable();
+				const resumed = await new Promise((resolveWait) => {
+					let waiter;
+					const cleanup = () => {
+						pendingReattachWaiters.delete(waiter);
+						signal?.removeEventListener("abort", onAbort);
+					};
+					const onAbort = () => {
+						cleanup();
+						resolveWait(false);
+					};
+					waiter = {
+						resolve: () => {
+							cleanup();
+							resolveWait(!disposed && !signal?.aborted);
+						},
+					};
+					pendingReattachWaiters.add(waiter);
+					if (signal?.aborted || disposed) onAbort();
+					else signal?.addEventListener("abort", onAbort, { once: true });
+				});
+				if (!resumed) return unavailable();
+			}
+			return unavailable();
 		},
 		onUpdate: async (job, event) => {
 			const ownership = owners.token(job.id);
@@ -201,18 +290,37 @@ function createSubagentRegistry(options = {}) {
 		await Promise.all([...writers.values()].map((writer) => writer.flush()));
 	};
 
+	const ensureWorkspaceRehydrated = async (runtime, cwd) => {
+		if (!runtime) return [];
+		const scopeKey = `${runtime.projectKey ?? ""}:${runtime.branchId ?? ""}:${runtime.workspaceKey ?? ""}`;
+		if (rehydratedScopes.has(scopeKey)) return [];
+		const inFlight = inFlightRehydrates.get(scopeKey);
+		if (inFlight) return await inFlight;
+		const promise = (async () => {
+			const rehydrated = await manager.rehydrate({
+				projectKey: runtime.projectKey,
+				branchId: runtime.branchId,
+				workspaceKey: runtime.workspaceKey,
+				cwd: cwd ?? runtime.cwd,
+			});
+			rehydratedScopes.add(scopeKey);
+			return rehydrated;
+		})();
+		inFlightRehydrates.set(scopeKey, promise);
+		try {
+			return await promise;
+		} finally {
+			if (inFlightRehydrates.get(scopeKey) === promise) inFlightRehydrates.delete(scopeKey);
+		}
+	};
+
 	const attachLeaderContext = async ({ runtime, sessionId, ctx } = {}) => {
 		if (!runtime || !ctx) return false;
 		const resolvedSessionId = sessionId ?? ctx.sessionManager?.getSessionId?.();
 		if (!resolvedSessionId) return false;
 		const snapshot = await readRuntimeSnapshot(runtime);
 		if (!runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, resolvedSessionId)) return false;
-		await manager.rehydrate({
-			projectKey: runtime.projectKey,
-			branchId: runtime.branchId,
-			workspaceKey: runtime.workspaceKey,
-			cwd: ctx.cwd ?? runtime.cwd,
-		});
+		await ensureWorkspaceRehydrated(runtime, ctx.cwd ?? runtime.cwd);
 		const workspaceJobs = manager.list().filter((job) =>
 			job.residency !== "retired" && subagentBelongsToWorkspace(job, runtime),
 		);
@@ -220,6 +328,7 @@ function createSubagentRegistry(options = {}) {
 			if (!runtimes.has(job.id)) runtimes.set(job.id, runtime);
 		}
 		owners.rebindWorkspaceJobs(workspaceJobs.map((job) => job.id), ctx);
+		wakePendingUiWaiters();
 		return true;
 	};
 
@@ -227,13 +336,20 @@ function createSubagentRegistry(options = {}) {
 		if (event?.type === "attached") {
 			await attachLeaderContext(event);
 		} else if (event?.type === "detached" && event.sessionId) {
-			owners.releaseSession(event.sessionId);
+			releaseSession(event.sessionId);
 		}
 	});
 
 	const dispose = async () => {
+		disposed = true;
 		registries.delete(stateRoot);
 		unsubscribeAttachment();
+		for (const controller of sessionUiControllers.values()) controller.abort();
+		sessionUiControllers.clear();
+		wakePendingUiWaiters();
+		pendingReattachWaiters.clear();
+		rehydratedScopes.clear();
+		inFlightRehydrates.clear();
 		try {
 			await manager.dispose();
 			await flushWriters();
@@ -255,7 +371,9 @@ function createSubagentRegistry(options = {}) {
 		writers,
 		fingerprints,
 		deliveredTurns,
+		ensureWorkspaceRehydrated,
 		attachLeaderContext,
+		releaseSession,
 		ensureAdapters,
 		flushWriters,
 		dispose,

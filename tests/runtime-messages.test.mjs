@@ -456,3 +456,19 @@ test('acknowledging turn 1 terminal result does not swallow turn 2 result for th
  snapshot = await readRuntimeSnapshot(runtime);
  assert.equal(runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, 'session-b').reason, 'session_new');
 });
+
+test('planLeaderMailboxBatch only supersedes earlier notifies before a result and preserves newer notifies after an earlier result', () => {
+ const earlierNotify = { id: 'n-t1', type: 'notify', from: 'pi:multi', to: 'research-leader', body: 'Turn 1 progress', metadata: { jobId: 'job-multi' } };
+ const turn1Result = { id: 'r-t1', type: 'result', from: 'pi:multi', to: 'research-leader', body: 'Result: Turn 1 done', metadata: { jobId: 'job-multi', status: 'completed' } };
+ const newerNotify = { id: 'n-t2', type: 'notify', from: 'pi:multi', to: 'research-leader', body: 'Turn 2 progress', metadata: { jobId: 'job-multi' } };
+
+ const afterOnlyPlan = planLeaderMailboxBatch([turn1Result, newerNotify]);
+ assert.equal(afterOnlyPlan.superseded.length, 0);
+ assert.deepEqual(afterOnlyPlan.deliverableMessages.map((m) => m.id), ['r-t1', 'n-t2']);
+
+ const sandwichPlan = planLeaderMailboxBatch([earlierNotify, turn1Result, newerNotify]);
+ assert.deepEqual(sandwichPlan.superseded.map((s) => ({ id: s.message.id, reason: s.reason })), [
+  { id: 'n-t1', reason: 'superseded_by_terminal_result' },
+ ]);
+ assert.deepEqual(sandwichPlan.deliverableMessages.map((m) => m.id), ['r-t1', 'n-t2']);
+});
