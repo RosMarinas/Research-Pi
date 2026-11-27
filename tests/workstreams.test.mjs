@@ -1,0 +1,430 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+	DEFAULT_WORKSTREAM_ID,
+	WORKSTREAM_ENTRY_KIND,
+	extractWorkstreamMemoryFromCompaction,
+	messageWorkstreamId,
+	normalizeWorkstreamId,
+	resolveSessionWorkstream,
+} from "../.pi/lib/research-workstreams.mjs";
+import { RESEARCH_COMPACTION_KIND, RESEARCH_COMPACTION_VERSION } from "../.pi/lib/research-compact.mjs";
+import { planLeaderMailboxBatch } from "../.pi/lib/runtime-mailbox-delivery.mjs";
+import {
+	RESEARCH_LEADER_ACTOR_ID,
+	RuntimeAttachmentChangedError,
+	claimRuntimeActorAttachment,
+	commitWorkstreamMemory,
+	createRuntimeMessage,
+	ensureRuntimeActor,
+	initializeResearchRuntime,
+	projectRuntimeEvents,
+	readRuntimeEvents,
+	readRuntimeSnapshot,
+	recordRuntimeHandoff,
+	recordSubagentRuntimeEvent,
+	runtimeActorAttachment,
+	upsertRuntimeAction,
+	upsertRuntimeWorkstream,
+} from "../.pi/lib/research-runtime.mjs";
+
+async function fixture(t) {
+	const root = await mkdtemp(join(tmpdir(), "pi-workstreams-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	return root;
+}
+
+async function setupExtensionHarness(t, { sessionId = "leader-ws-1", initialIdle = true, hasUI = true } = {}) {
+	const root = await fixture(t);
+	const runtimeRoot = join(root, "runtime");
+	const cwd = join(root, "project");
+	await mkdir(cwd);
+	const priorRuntimeDir = process.env.RESEARCH_PI_RUNTIME_DIR;
+	process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+	t.after(() => {
+		if (priorRuntimeDir === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+		else process.env.RESEARCH_PI_RUNTIME_DIR = priorRuntimeDir;
+	});
+
+	const { default: researchRuntimeExtension } = await import("../.pi/extensions/research-runtime.ts");
+	const handlers = new Map();
+	const commands = new Map();
+	const entries = [];
+	const sentMessages = [];
+	const statuses = new Map();
+	const notifications = [];
+	const widgets = new Map();
+	let idle = initialIdle;
+	let currentSessionId = sessionId;
+
+	const pi = {
+		on(name, handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+		registerTool() {},
+		registerCommand(name, command) { commands.set(name, command); },
+		registerMessageRenderer() {},
+		registerEntryRenderer() {},
+		getActiveTools: () => [],
+		appendEntry(customType, data) { entries.push({ type: "custom", id: `entry-${entries.length}`, customType, data }); },
+		sendMessage(message, options) { sentMessages.push({ message, options }); },
+	};
+	researchRuntimeExtension(pi);
+
+	const ctx = {
+		cwd,
+		hasUI,
+		isIdle: () => idle,
+		abort() {},
+		getContextUsage: () => null,
+		ui: {
+			setStatus(key, value) { statuses.set(key, value); },
+			notify(message, level) { notifications.push({ message, level }); },
+			setWidget(key, factory) { widgets.set(key, factory); },
+		},
+		sessionManager: {
+			getSessionId: () => currentSessionId,
+			getLeafId: () => null,
+			getSessionFile: () => undefined,
+			getBranch: () => entries,
+		},
+	};
+
+	const emit = async (name, event = {}) => {
+		let result;
+		for (const handler of handlers.get(name) ?? []) result = await handler(event, ctx);
+		return result;
+	};
+	const runCommand = async (name, args = "") => await commands.get(name).handler(args, ctx);
+
+	t.after(async () => { await emit("session_shutdown", {}); });
+	return {
+		root,
+		runtimeRoot,
+		cwd,
+		entries,
+		sentMessages,
+		statuses,
+		notifications,
+		widgets,
+		ctx,
+		emit,
+		runCommand,
+		setIdle(value) { idle = value; },
+		setSessionId(value) { currentSessionId = value; },
+	};
+}
+
+test("research-workstreams helpers normalize ids, resolve session entries, read message workstreamId, and extract scoped memory", () => {
+	assert.equal(DEFAULT_WORKSTREAM_ID, "default");
+	assert.equal(normalizeWorkstreamId("Experiments"), "experiments");
+	assert.equal(normalizeWorkstreamId("  Paper Draft_v2! "), "paper-draft_v2");
+	assert.equal(normalizeWorkstreamId(""), "default");
+	assert.equal(normalizeWorkstreamId("!!!", null), null);
+	assert.equal(normalizeWorkstreamId("a".repeat(64)).length, 48);
+
+	assert.equal(resolveSessionWorkstream([]), "default");
+	assert.equal(
+		resolveSessionWorkstream([
+			{ type: "custom", customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: "experiments" } },
+			{ type: "custom", customType: "other", data: { workstreamId: "ignored" } },
+			{ type: "custom", customType: WORKSTREAM_ENTRY_KIND, data: { workstreamId: "Paper Draft" } },
+		]),
+		"paper-draft",
+	);
+
+	assert.equal(messageWorkstreamId({ metadata: { workstreamId: "Experiments" }, workstreamId: "paper" }), "experiments");
+	assert.equal(messageWorkstreamId({ workstreamId: "paper" }), "paper");
+	assert.equal(messageWorkstreamId({ metadata: {} }), null);
+
+	const branchCore = {
+		projectBrief: { overview: "Study", finalGoal: "Publish", overallApproach: "Ablations", userPriorities: [], previousPhases: [] },
+		researchQuestion: "Write related work and ablation section",
+		currentClaim: "Draft section 3 outlines rank-16 findings",
+		hypotheses: [{ id: "H1", statement: "Rank 16 saturates", status: "supported", predictions: [], rationale: "", evidenceRefs: [] }],
+		observations: [{ statement: "Acc 0.91", interpretation: "Stable", validity: "valid", evidenceRefs: [] }],
+		decisions: [{ decision: "Freeze seed", rationale: "Reproducibility", reversible: true, evidenceRefs: [] }],
+		openQuestions: ["Include Table 2 error bars?"],
+		nextExperiment: { question: "Regenerate plots", intervention: "python plot.py", distinguishingOutcomes: [], validityChecks: [] },
+		criticalContext: ["8-page limit"],
+	};
+	const extracted = extractWorkstreamMemoryFromCompaction(branchCore, "Paper");
+	assert.equal(extracted.workstreamId, "paper");
+	assert.equal(extracted.goal, "Write related work and ablation section");
+	assert.equal(extracted.nextStep, "Regenerate plots");
+	assert.deepEqual(extracted.openQuestions, ["Include Table 2 error bars?"]);
+	assert.equal(extracted.nextExperiment.intervention, "python plot.py");
+	assert.match(extracted.summary, /Draft section 3 outlines rank-16 findings/);
+	assert.equal("hypotheses" in extracted, false);
+	assert.equal("observations" in extracted, false);
+	assert.equal("decisions" in extracted, false);
+	assert.equal("currentClaim" in extracted, false);
+	assert.equal("researchQuestion" in extracted, false);
+});
+
+test("workstream ledger mutations require Leader attachment, support workstreamId on messages/handoffs/actions, and keep trackRef compatible", async (t) => {
+	const root = await fixture(t);
+	const runtime = await initializeResearchRuntime(root, { sessionId: "leader-1" }, { runtimeRoot: join(root, "runtime") });
+	const initialAttachment = runtimeActorAttachment(await readRuntimeSnapshot(runtime), RESEARCH_LEADER_ACTOR_ID);
+
+	const upserted = await upsertRuntimeWorkstream(runtime, {
+		id: "paper",
+		label: "Paper Writing",
+		goal: "Draft results section",
+		sessionId: "leader-1",
+		attachmentEpoch: initialAttachment.epoch,
+	});
+	assert.equal(upserted.status, "appended");
+
+	const msg = await createRuntimeMessage(runtime, {
+		type: "notify",
+		from: "user",
+		to: RESEARCH_LEADER_ACTOR_ID,
+		body: "Check experiment plot",
+		workstreamId: "experiments",
+		trackRef: "project:initial",
+	});
+	assert.equal(msg.workstreamId, "experiments");
+	assert.equal(msg.metadata.workstreamId, "experiments");
+	assert.equal(msg.trackRef, "project:initial");
+
+	const handoff = await recordRuntimeHandoff(runtime, {
+		task: "Run ablation",
+		summary: "Completed baseline run",
+		sessionId: "leader-1",
+		workstreamId: "experiments",
+	});
+	assert.equal(handoff.data.workstreamId, "experiments");
+	assert.equal(handoff.data.trackRef, "project:initial");
+
+	const action = await upsertRuntimeAction(runtime, {
+		id: "act-ws-1",
+		status: "running",
+		label: "Train model",
+		workstreamId: "experiments",
+	});
+	assert.equal(action.workstreamId, "experiments");
+	assert.equal(action.trackRef, "project:initial");
+
+	await recordSubagentRuntimeEvent(runtime, {
+		id: "pi-job-ws",
+		actorId: "pi:worker",
+		backend: "pi",
+		status: "completed",
+		turn: 1,
+		branchId: runtime.branchId,
+		cwd: root,
+		workstreamId: "experiments",
+		result: { summary: "Experiment completed" },
+	});
+
+	// Takeover fences stale attachment for workstream mutations.
+	await claimRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: "leader-2" }, { force: true });
+	await assert.rejects(
+		() => upsertRuntimeWorkstream(runtime, { id: "paper", goal: "stale", sessionId: "leader-1", attachmentEpoch: initialAttachment.epoch }),
+		RuntimeAttachmentChangedError,
+	);
+	await assert.rejects(
+		() => commitWorkstreamMemory(runtime, {
+			workstreamId: "paper",
+			researchState: { researchQuestion: "stale" },
+			sessionId: "leader-1",
+			attachmentEpoch: initialAttachment.epoch,
+		}),
+		RuntimeAttachmentChangedError,
+	);
+
+	// Revision conflict check when basedOnRevision is explicitly passed.
+	const leader2Attachment = runtimeActorAttachment(await readRuntimeSnapshot(runtime), RESEARCH_LEADER_ACTOR_ID);
+	const conflict = await commitWorkstreamMemory(runtime, {
+		workstreamId: "paper",
+		researchState: { researchQuestion: "draft" },
+		sessionId: "leader-2",
+		attachmentEpoch: leader2Attachment.epoch,
+		basedOnRevision: 99,
+	});
+	assert.equal(conflict.status, "conflict");
+
+	const snapshot = await readRuntimeSnapshot(runtime);
+	const events = await readRuntimeEvents(runtime);
+	assert.deepEqual(snapshot.workstreams, projectRuntimeEvents(runtime, events).workstreams);
+	assert.equal(snapshot.workstreams.find((w) => w.id === "paper").goal, "Draft results section");
+	assert.equal(snapshot.messages.find((m) => m.metadata?.jobId === "pi-job-ws").metadata.workstreamId, "experiments");
+	assert.equal(snapshot.actions.find((a) => a.externalId === "pi-job-ws").workstreamId, "experiments");
+});
+
+test("A (experiments/default) and B (paper) in same branch: B compacting updates paper workstream memory without overwriting Branch projectState.nextExperiment or currentClaim", async (t) => {
+	const harness = await setupExtensionHarness(t, { sessionId: "session-branch" });
+	await harness.emit("session_start", { reason: "startup" });
+
+	// Compact on default workstream ("experiments" scientific core).
+	await harness.emit("session_compact", {
+		compactionEntry: {
+			type: "compaction",
+			id: "cmp-default-1",
+			details: {
+				kind: RESEARCH_COMPACTION_KIND,
+				version: RESEARCH_COMPACTION_VERSION,
+				projectRevision: 0,
+				researchState: {
+					projectBrief: {
+						overview: "Optimization study",
+						finalGoal: "Reduce perplexity below 12",
+						overallApproach: "Rank ablations",
+						userPriorities: ["No synthetic shortcuts"],
+						previousPhases: [],
+					},
+					researchQuestion: "Does rank 32 beat rank 16 on WikiText?",
+					currentClaim: "Rank 16 achieves 12.4 PPL with 0.2 variance.",
+					hypotheses: [{ id: "H1", statement: "Rank 32 reduces PPL further", status: "active", predictions: [], rationale: "", evidenceRefs: [] }],
+					observations: [],
+					decisions: [],
+					unresolvedConfounders: [],
+					openQuestions: ["Check learning rate warmup for rank 32"],
+					nextExperiment: {
+						question: "Run rank 32 vs rank 16 controlled sweep",
+						intervention: "python train.py --rank 32 --seed 42",
+						distinguishingOutcomes: ["PPL < 12.1"],
+						validityChecks: ["Match step budget"],
+					},
+					criticalContext: ["Use fp16 baseline"],
+				},
+			},
+		},
+	});
+
+	const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: "session-branch" }, { runtimeRoot: harness.runtimeRoot, attach: false });
+	let snapshot = await readRuntimeSnapshot(runtime);
+	assert.equal(snapshot.projectState.state.currentClaim, "Rank 16 achieves 12.4 PPL with 0.2 variance.");
+	assert.equal(snapshot.projectState.state.nextExperiment.question, "Run rank 32 vs rank 16 controlled sweep");
+	const revAfterDefaultCompact = snapshot.revision;
+
+	// Switch to workstream B ("paper") via /workstream use.
+	await harness.runCommand("workstream", "use paper Draft NeurIPS methods and results");
+	assert.equal(resolveSessionWorkstream(harness.entries), "paper");
+	assert.match(harness.statuses.get("research_runtime") ?? "", /ws:paper/);
+
+	// Compact B ("paper"): must update "paper" workstream memory without overwriting Branch Scientific Core.
+	await harness.emit("session_compact", {
+		compactionEntry: {
+			type: "compaction",
+			id: "cmp-paper-1",
+			details: {
+				kind: RESEARCH_COMPACTION_KIND,
+				version: RESEARCH_COMPACTION_VERSION,
+				projectRevision: revAfterDefaultCompact,
+				researchState: {
+					projectBrief: {
+						overview: "Paper prose",
+						finalGoal: "Submit camera-ready PDF",
+						overallApproach: "Write methods first",
+						userPriorities: [],
+						previousPhases: [],
+					},
+					researchQuestion: "Finalize Section 3 narrative and figure captions",
+					currentClaim: "Draft of Section 3 is 80% complete",
+					hypotheses: [],
+					observations: [],
+					decisions: [],
+					unresolvedConfounders: [],
+					openQuestions: ["Should Table 1 move to appendix?"],
+					nextExperiment: {
+						question: "Build LaTeX PDF and check page count",
+						intervention: "make paper.pdf",
+						distinguishingOutcomes: ["Fits in 9 pages"],
+						validityChecks: ["Verify citation keys"],
+					},
+					criticalContext: ["Check NeurIPS style file"],
+				},
+			},
+		},
+	});
+
+	snapshot = await readRuntimeSnapshot(runtime);
+	assert.equal(snapshot.projectState.state.currentClaim, "Rank 16 achieves 12.4 PPL with 0.2 variance.");
+	assert.equal(snapshot.projectState.state.nextExperiment.question, "Run rank 32 vs rank 16 controlled sweep");
+	assert.equal(snapshot.revision, revAfterDefaultCompact);
+
+	const paperWs = snapshot.workstreams.find((w) => w.id === "paper");
+	assert.ok(paperWs, "paper workstream should exist in snapshot.workstreams");
+	assert.equal(paperWs.goal, "Finalize Section 3 narrative and figure captions");
+	assert.equal(paperWs.nextStep, "Build LaTeX PDF and check page count");
+	assert.deepEqual(paperWs.openQuestions, ["Should Table 1 move to appendix?"]);
+	assert.equal(paperWs.nextExperiment.intervention, "make paper.pdf");
+	assert.match(paperWs.summary, /Draft of Section 3 is 80% complete/);
+
+	// Restarting session restores active workstream from "research-workstream" entry.
+	await harness.emit("session_shutdown", {});
+	await harness.emit("session_start", { reason: "resume" });
+	assert.match(harness.statuses.get("research_runtime") ?? "", /ws:paper/);
+});
+
+test("mailbox routing: experiments result does not wake paper workstream, counts in deferredOtherWorkstreamMessages, delivers on switch back, and blocking ask still surfaces", async (t) => {
+	const harness = await setupExtensionHarness(t, { sessionId: "leader-routing", initialIdle: true });
+	await harness.emit("session_start", { reason: "startup" });
+	const runtime = await initializeResearchRuntime(harness.cwd, { sessionId: "leader-routing" }, { runtimeRoot: harness.runtimeRoot, attach: false });
+	await ensureRuntimeActor(runtime, { id: "pi:exp-worker", kind: "subagent", label: "pi · exp-worker" });
+
+	// Switch active workstream to "paper".
+	await harness.runCommand("workstream", "new paper Write introduction");
+
+	// Record an "experiments" result while active workstream is "paper".
+	const expResult = await recordSubagentRuntimeEvent(runtime, {
+		id: "pi-exp-job-1",
+		actorId: "pi:exp-worker",
+		backend: "pi",
+		status: "completed",
+		turn: 1,
+		branchId: runtime.branchId,
+		cwd: harness.cwd,
+		workstreamId: "experiments",
+		result: { summary: "Rank 32 achieved 11.9 PPL." },
+	});
+
+	await harness.emit("agent_settled", {});
+	assert.equal(harness.sentMessages.length, 0, "experiments result must NOT wake Leader while active workstream is paper");
+	assert.match(harness.statuses.get("research_runtime") ?? "", /1 other-ws/);
+
+	let snapshot = await readRuntimeSnapshot(runtime);
+	assert.equal(snapshot.messages.find((m) => m.id === expResult.id).status, "queued");
+	const batchWhilePaper = planLeaderMailboxBatch(
+		snapshot.messages.filter((m) => m.status === "queued"),
+		{ activeWorkstreamId: "paper", wakeOnly: true },
+	);
+	assert.equal(batchWhilePaper.shouldWake, false);
+	assert.deepEqual(batchWhilePaper.deferredOtherWorkstreamMessages.map((m) => m.id), [expResult.id]);
+
+	// Blocking ask with requestId from "experiments" still surfaces safely even while on "paper".
+	const blockingAsk = await recordSubagentRuntimeEvent(runtime, {
+		id: "codex-exp-ask-1",
+		actorId: "codex:exp-asker",
+		backend: "codex",
+		status: "input_required",
+		turn: 1,
+		branchId: runtime.branchId,
+		cwd: harness.cwd,
+		workstreamId: "experiments",
+		pendingRequest: { id: "req-exp-99", kind: "decision", question: "Approve checkpoint overwrite?" },
+	});
+
+	await harness.emit("agent_settled", {});
+	assert.equal(harness.sentMessages.length, 1, "blocking ask with requestId must surface even across workstreams");
+	assert.equal(harness.sentMessages[0].options.triggerTurn, true);
+	assert.equal(harness.sentMessages[0].message.details.messageId, blockingAsk.id);
+	assert.match(harness.sentMessages[0].message.content, /Request: req-exp-99/);
+
+	// The non-blocking "experiments" result is still queued until we switch back to "experiments".
+	snapshot = await readRuntimeSnapshot(runtime);
+	assert.equal(snapshot.messages.find((m) => m.id === expResult.id).status, "queued");
+
+	// Switch back to "experiments": deferred result delivers immediately.
+	await harness.runCommand("workstream", "use experiments");
+	assert.equal(harness.sentMessages.length, 2, "switching back to experiments should drain deferred experiments result immediately");
+	assert.equal(harness.sentMessages[1].options.triggerTurn, true);
+	assert.match(harness.sentMessages[1].message.content, /Rank 32 achieved 11\.9 PPL\./);
+	assert.doesNotMatch(harness.statuses.get("research_runtime") ?? "", /other-ws/);
+
+	snapshot = await readRuntimeSnapshot(runtime);
+	assert.equal(snapshot.messages.find((m) => m.id === expResult.id).status, "delivered");
+});

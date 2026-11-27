@@ -1,4 +1,5 @@
 import { runtimeMessageContextText } from "./research-context.mjs";
+import { messageWorkstreamId, normalizeWorkstreamId } from "./research-workstreams.mjs";
 import { formatLeaderMailboxDigest } from "./subagent-message.mjs";
 
 const WAKING_TYPES = new Set(["ask", "result", "steer"]);
@@ -53,7 +54,37 @@ export function deriveLeaderAttachmentReason(eventReason, snapshot = null, sessi
  * and single vs coalesced-digest rendering.
  */
 export function planLeaderMailboxBatch(openMessages = [], options = {}) {
-	const messages = Array.isArray(openMessages) ? openMessages : [];
+	const rawMessages = Array.isArray(openMessages) ? openMessages : [];
+	const seenMessageIds = new Set();
+	const uniqueMessages = [];
+	for (const message of rawMessages) {
+		if (!message?.id || seenMessageIds.has(message.id)) continue;
+		seenMessageIds.add(message.id);
+		uniqueMessages.push(message);
+	}
+
+	const activeWorkstreamId = options.activeWorkstreamId
+		? normalizeWorkstreamId(options.activeWorkstreamId, null)
+		: null;
+	const includeOtherWorkstreams = options.includeOtherWorkstreams === true;
+	const messages = [];
+	const deferredOtherWorkstreamMessages = [];
+	for (const message of uniqueMessages) {
+		const msgWorkstreamId = messageWorkstreamId(message);
+		const isBlockingAsk = message.type === "ask" && Boolean(String(message.metadata?.requestId ?? "").trim());
+		if (
+			activeWorkstreamId
+			&& !includeOtherWorkstreams
+			&& msgWorkstreamId
+			&& msgWorkstreamId !== activeWorkstreamId
+			&& !isBlockingAsk
+		) {
+			deferredOtherWorkstreamMessages.push(message);
+		} else {
+			messages.push(message);
+		}
+	}
+
 	const latestTerminalIndexByJob = new Map();
 	const latestTerminalIndexByActor = new Map();
 
@@ -168,6 +199,7 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 		passiveMessages,
 		deliverableMessages,
 		deferredPassiveMessages,
+		deferredOtherWorkstreamMessages,
 		shouldWake,
 		triggerTurn,
 		delivery,

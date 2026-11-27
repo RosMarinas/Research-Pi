@@ -13,11 +13,12 @@ import {
 	writeResearchSnapshotFile,
 } from "./research-ledger-storage.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
-import { applyResearchStatePatch } from "./research-compact.mjs";
+import { applyResearchStatePatch, RESEARCH_COMPACTION_KIND, RESEARCH_COMPACTION_VERSION } from "./research-compact.mjs";
 import { researchPiStateRoot } from "./runtime-paths.mjs";
 import { createResearchBranchBinding, readResearchBranchBinding, researchBranchContext } from "./research-branches.mjs";
 export { listResearchBranches } from "./research-branches.mjs";
 import { runtimeDirectedMessageCard, subagentModelCard } from "./subagent-message.mjs";
+import { extractWorkstreamMemoryFromCompaction, normalizeWorkstreamId } from "./research-workstreams.mjs";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
 const HARNESS_ROOT = resolve(LIB_DIR, "../..");
@@ -60,6 +61,41 @@ const PROJECT_REVISION_EVENT_TYPES = new Set([
 	"branch.forked",
 	"branch.rewound",
 ]);
+export const SUPPORTED_RUNTIME_EVENT_TYPES = Object.freeze(new Set([
+	"branch.legacy.migrated",
+	"branch.archived",
+	"branch.restored",
+	"branch.checkpoint",
+	"branch.forked",
+	"branch.rewound",
+	"actor.registered",
+	"actor.updated",
+	"actor.retired",
+	"actor.attached",
+	"actor.detached",
+	"message.queued",
+	"message.delivered",
+	"message.consumed",
+	"message.superseded",
+	"action.upsert",
+	"actor.activation.started",
+	"actor.activation.settled",
+	"project.state.committed",
+	"project.state.amended",
+	"project.state.rejected",
+	"research.transition.recorded",
+	"evidence.imported",
+	"evidence.recorded",
+	"work.handoff.recorded",
+	"workstream.upserted",
+	"workstream.compacted",
+	"session.rotation.requested",
+	"session.rotation.completed",
+	"session.rotation.cancelled",
+	"session.inheritance.requested",
+	"session.inheritance.applied",
+	"session.inheritance.cancelled",
+]));
 
 function now() {
 	return new Date().toISOString();
@@ -494,6 +530,7 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 	const rotations = new Map((baseState?.rotations ?? []).map((item) => [item.id, item]));
 	const inheritanceRequests = new Map((baseState?.inheritanceRequests ?? []).map((item) => [item.id, item]));
 	const activations = new Map((baseState?.activations ?? []).map((item) => [item.id, item]));
+	const workstreams = new Map((baseState?.workstreams ?? []).map((item) => [item.id, item]));
 	const rejectedStates = [...(baseState?.rejectedStates ?? [])];
 	let projectState = baseState?.projectState ?? null;
 	let projectBrief = baseState?.projectBrief ?? null;
@@ -636,6 +673,40 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 			case "work.handoff.recorded":
 				handoffs.set(data.id, { ...handoffs.get(data.id), ...data, recordedAt: event.at });
 				break;
+			case "workstream.upserted": {
+				const id = normalizeWorkstreamId(data.id ?? data.workstreamId);
+				const current = workstreams.get(id) ?? {};
+				workstreams.set(id, {
+					...current,
+					id,
+					label: data.label ?? current.label ?? id,
+					goal: data.goal ?? current.goal ?? "",
+					nextStep: data.nextStep ?? current.nextStep ?? "",
+					summary: data.summary ?? current.summary ?? "",
+					updatedAt: event.at,
+					sessionId: data.sessionId ?? current.sessionId ?? null,
+				});
+				break;
+			}
+			case "workstream.compacted": {
+				const id = normalizeWorkstreamId(data.workstreamId ?? data.id);
+				const current = workstreams.get(id) ?? {};
+				const mem = data.memory && typeof data.memory === "object" ? data.memory : data;
+				workstreams.set(id, {
+					...current,
+					id,
+					label: data.label ?? current.label ?? id,
+					goal: mem.goal ?? data.goal ?? current.goal ?? "",
+					nextStep: mem.nextStep ?? data.nextStep ?? current.nextStep ?? "",
+					summary: mem.summary ?? data.summary ?? current.summary ?? "",
+					openQuestions: Array.isArray(mem.openQuestions) ? mem.openQuestions : (current.openQuestions ?? []),
+					nextExperiment: mem.nextExperiment !== undefined ? mem.nextExperiment : (current.nextExperiment ?? null),
+					source: data.source ?? current.source ?? null,
+					updatedAt: event.at,
+					sessionId: data.sessionId ?? data.source?.sessionId ?? current.sessionId ?? null,
+				});
+				break;
+			}
 			case "session.rotation.requested":
 				rotations.set(data.id, { ...data, status: "pending", requestedAt: event.at });
 				break;
@@ -694,6 +765,7 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 		pendingInheritanceRequests: inheritanceRequestList.filter((request) => request.status === "pending"),
 		activations: activationList,
 		activeActivations: activationList.filter((activation) => activation.status === "active"),
+		workstreams: [...workstreams.values()],
 		projectState,
 		projectBrief,
 		revision,
@@ -1126,6 +1198,7 @@ export async function recordRuntimeHandoff(runtime, input) {
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const resolvedTrack = resolveRuntimeResearchTrack(snapshot, input.trackRef);
 	const id = validateMessageId(input.id ?? createEventId("handoff"));
+	const workstreamId = input.workstreamId ? normalizeWorkstreamId(input.workstreamId, null) : null;
 	const data = {
 		id,
 		kind: boundedRuntimeText(input.kind, 80) || "leader-task",
@@ -1143,6 +1216,7 @@ export async function recordRuntimeHandoff(runtime, input) {
 		} : null,
 		trackRef: resolvedTrack.trackRef,
 		trackLabel: input.trackLabel ?? resolvedTrack.trackLabel,
+		...(workstreamId ? { workstreamId } : {}),
 	};
 	if (!data.task && !data.summary) throw new Error("Runtime work handoff requires a task or summary");
 	return await appendRuntimeEvent(runtime, "work.handoff.recorded", data, { id: `work-handoff:${id}` });
@@ -1205,6 +1279,145 @@ export async function recordResearchTransition(runtime, transition) {
 		throw new Error(`Research transition was based on Project revision ${basedOnRevision}, but revision ${result.revision} is current; refresh ProjectView and record the intended route change again.`);
 	}
 	return { ...data, revision: result.revision };
+}
+
+export async function upsertRuntimeWorkstream(runtime, input = {}) {
+	const sessionId = boundedRuntimeText(input.leaderSessionId ?? input.sessionId, 200);
+	if (!sessionId) throw new Error("Workstream update requires the current Leader Session id");
+	const id = normalizeWorkstreamId(input.id ?? input.workstreamId, null);
+	if (!id) throw new Error("A valid workstream id is required");
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
+	return await withRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, {
+		sessionId,
+		attachmentEpoch: input.attachmentEpoch,
+	}, async ({ snapshot, attachment }) => {
+		if (Number.isInteger(input.basedOnRevision) && snapshot.revision !== input.basedOnRevision) {
+			return { status: "conflict", revision: snapshot.revision, workstream: null };
+		}
+		const current = (snapshot.workstreams ?? []).find((item) => item.id === id) ?? null;
+		const data = {
+			id,
+			label: boundedRuntimeText(input.label ?? current?.label ?? id, 240) || id,
+			goal: input.goal !== undefined ? boundedRuntimeText(input.goal, 2_000) : (current?.goal ?? ""),
+			nextStep: input.nextStep !== undefined ? boundedRuntimeText(input.nextStep, 2_000) : (current?.nextStep ?? ""),
+			summary: input.summary !== undefined ? boundedRuntimeBlock(input.summary, 4_000) : (current?.summary ?? ""),
+			sessionId,
+			attachmentEpoch: attachment.epoch ?? null,
+		};
+		const eventId = input.eventId ?? `workstream-upsert:${id}:${snapshot.ledgerEventCount}:${shortHash(JSON.stringify(data), 12)}`;
+		const existing = (await readRuntimeEvents(runtime)).find((candidate) => candidate.id === eventId);
+		if (existing) {
+			return {
+				status: "existing",
+				...existing.data,
+				updatedAt: existing.at,
+				revision: snapshot.revision,
+				eventId: existing.id,
+			};
+		}
+		const event = prepareRuntimeEvent(runtime, "workstream.upserted", data, { id: eventId });
+		await writeRuntimeEvent(runtime, event);
+		return {
+			status: "appended",
+			...data,
+			updatedAt: event.at,
+			revision: snapshot.revision,
+			eventId: event.id,
+		};
+	});
+}
+
+export async function commitWorkstreamMemory(runtime, input = {}) {
+	const entry = input.compactionEntry;
+	if (entry) {
+		if (
+			entry.type !== "compaction"
+			|| (entry.details?.kind !== undefined && entry.details.kind !== RESEARCH_COMPACTION_KIND)
+			|| (entry.details?.version !== undefined && entry.details.version !== RESEARCH_COMPACTION_VERSION)
+		) return null;
+	}
+	const researchState = input.researchState ?? entry?.details?.researchState ?? null;
+	if (!researchState && !input.memory) return null;
+
+	const sessionId = boundedRuntimeText(input.leaderSessionId ?? input.sessionId, 200);
+	if (!sessionId) throw new Error("Workstream memory commit requires the current Leader Session id");
+	const workstreamId = normalizeWorkstreamId(input.workstreamId ?? input.id, null);
+	if (!workstreamId) throw new Error("A valid workstream id is required");
+
+	const memory = input.memory
+		? extractWorkstreamMemoryFromCompaction(input.memory, workstreamId)
+		: extractWorkstreamMemoryFromCompaction(researchState, workstreamId);
+
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
+	return await withRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, {
+		sessionId,
+		attachmentEpoch: input.attachmentEpoch,
+	}, async ({ snapshot, attachment }) => {
+		if (Number.isInteger(input.basedOnRevision) && snapshot.revision !== input.basedOnRevision) {
+			return { status: "conflict", revision: snapshot.revision, workstream: null };
+		}
+		const current = (snapshot.workstreams ?? []).find((item) => item.id === workstreamId) ?? null;
+		const track = runtimeResearchTrack(snapshot);
+		const entryId = entry?.id ? String(entry.id) : (input.entryId ? String(input.entryId) : null);
+		const source = {
+			sessionId,
+			entryId,
+			contentHash: shortHash(JSON.stringify(memory), 20),
+			generatedAt: entry?.details?.generatedAt ?? null,
+			basedOnRevision: Number.isInteger(input.basedOnRevision)
+				? input.basedOnRevision
+				: (Number.isInteger(entry?.details?.projectRevision) ? entry.details.projectRevision : snapshot.revision),
+			git: input.git ? {
+				root: input.git.root ?? null,
+				branch: input.git.branch ?? null,
+				commit: input.git.commit ?? null,
+				dirty: input.git.dirty ?? null,
+			} : null,
+			trackRef: track.ref,
+			trackLabel: track.label,
+		};
+		const data = {
+			workstreamId,
+			id: workstreamId,
+			label: boundedRuntimeText(input.label ?? current?.label ?? workstreamId, 240) || workstreamId,
+			memory,
+			goal: boundedRuntimeText(memory.goal, 2_000),
+			nextStep: boundedRuntimeText(memory.nextStep, 2_000),
+			summary: boundedRuntimeBlock(memory.summary, 4_000),
+			sessionId,
+			attachmentEpoch: attachment.epoch ?? null,
+			source,
+		};
+		const eventId = input.eventId
+			?? (entryId
+				? `workstream-compacted:${workstreamId}:${sessionId}:${entryId}`
+				: `workstream-compacted:${workstreamId}:${snapshot.ledgerEventCount}:${shortHash(JSON.stringify(data), 12)}`);
+		const existing = (await readRuntimeEvents(runtime)).find((candidate) => candidate.id === eventId);
+		if (existing) {
+			return {
+				status: "existing",
+				workstreamId,
+				id: workstreamId,
+				memory: existing.data?.memory ?? memory,
+				source: existing.data?.source ?? source,
+				updatedAt: existing.at,
+				revision: snapshot.revision,
+				eventId: existing.id,
+			};
+		}
+		const event = prepareRuntimeEvent(runtime, "workstream.compacted", data, { id: eventId });
+		await writeRuntimeEvent(runtime, event);
+		return {
+			status: "appended",
+			workstreamId,
+			id: workstreamId,
+			memory,
+			source,
+			updatedAt: event.at,
+			revision: snapshot.revision,
+			eventId: event.id,
+		};
+	});
 }
 
 export async function amendRuntimeProjectState(runtime, input) {
@@ -1299,6 +1512,8 @@ export async function createRuntimeMessage(runtime, input) {
 	if (body.length > MAX_MESSAGE_LENGTH) throw new Error(`Runtime message body must be at most ${MAX_MESSAGE_LENGTH} characters`);
 	const snapshot = await readRuntimeSnapshot(runtime);
 	if (runtimeActorRetired(snapshot.actors.find((actor) => actor.id === to))) throw new Error("Actor is retired; start a new Actor");
+	const rawWorkstreamId = input.workstreamId ?? input.metadata?.workstreamId ?? null;
+	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
 	const message = {
 		generation: snapshot.generation,
 		id,
@@ -1308,9 +1523,14 @@ export async function createRuntimeMessage(runtime, input) {
 		body,
 		relatesTo: input.relatesTo ?? null,
 		payloadRef: input.payloadRef ?? null,
-		metadata: { cwd: runtime.cwd ?? runtime.workspaceRoot, ...input.metadata },
+		metadata: {
+			cwd: runtime.cwd ?? runtime.workspaceRoot,
+			...input.metadata,
+			...(workstreamId ? { workstreamId } : {}),
+		},
 		projectRevision: Number.isInteger(input.projectRevision) ? input.projectRevision : snapshot.revision,
 		trackRef: input.trackRef ?? runtimeResearchTrack(snapshot).ref,
+		...(workstreamId ? { workstreamId } : {}),
 	};
 	const existing = snapshot.messages.find((candidate) => candidate.id === id);
 	if (existing) return existing;
@@ -1509,6 +1729,8 @@ export async function upsertRuntimeAction(runtime, action) {
 	if (!action?.id) throw new Error("Runtime Action id is required");
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const track = runtimeResearchTrack(snapshot);
+	const rawWorkstreamId = action.workstreamId ?? action.metadata?.workstreamId ?? null;
+	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
 	const data = {
 		id: String(action.id),
 		kind: action.kind ?? "delegation",
@@ -1516,10 +1738,15 @@ export async function upsertRuntimeAction(runtime, action) {
 		status: action.status ?? "queued",
 		label: action.label ? boundedRuntimeText(action.label, 240) : null,
 		externalId: action.externalId ?? null,
-		metadata: { ...action.metadata, generation: snapshot.actions.find(item => item.id === action.id)?.metadata?.generation ?? snapshot.generation },
+		metadata: {
+			...action.metadata,
+			...(workstreamId ? { workstreamId } : {}),
+			generation: snapshot.actions.find(item => item.id === action.id)?.metadata?.generation ?? snapshot.generation,
+		},
 		projectRevision: Number.isInteger(action.projectRevision) ? action.projectRevision : snapshot.revision,
 		trackRef: action.trackRef ?? track.ref,
 		trackLabel: action.trackLabel ?? track.label,
+		...(workstreamId ? { workstreamId } : {}),
 	};
 	await appendRuntimeEvent(runtime, "action.upsert", data, {
 		id: `action:${data.id}:${data.status}:${shortHash(JSON.stringify(data), 12)}`,
@@ -1595,6 +1822,8 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			researchTrackLabel: trackLabel,
 		},
 	});
+	const rawWorkstreamId = job.workstreamId ?? job.metadata?.workstreamId ?? null;
+	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
 	await upsertRuntimeAction(runtime, {
 		id: job.actionId ?? `action:${job.id}`,
 		kind: "subagent",
@@ -1624,10 +1853,12 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			summary: conciseRuntimeField(job.result?.summary ?? job.result?.working_synthesis ?? job.result?.shared_understanding, 1_200),
 			resultRef: `subagent:${job.id}`,
 			resultPath: job.resultPath ?? null,
+			...(workstreamId ? { workstreamId } : {}),
 		},
 		projectRevision: Number.isInteger(job.projectRevision) ? job.projectRevision : snapshot.revision,
 		trackRef,
 		trackLabel,
+		...(workstreamId ? { workstreamId } : {}),
 	});
 	return actorId;
 }
@@ -1656,6 +1887,8 @@ export async function recordSubagentRuntimeEvent(runtime, job) {
 	const backend = String(job.backend ?? "codex").toLowerCase();
 	const messageId = `msg-${backend}-${shortHash(`${job.id}:${eventKey}`, 24)}`;
 	const modelCard = subagentModelCard(job, { messageId });
+	const rawWorkstreamId = job.workstreamId ?? job.metadata?.workstreamId ?? null;
+	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
 	return await createRuntimeMessage(runtime, {
 		id: messageId,
 		type: job.status === "input_required" ? "ask" : "result",
@@ -1672,9 +1905,11 @@ export async function recordSubagentRuntimeEvent(runtime, job) {
 			secret: job.pendingRequest?.secret === true,
 			modelCardVersion: 1,
 			resultRef: `subagent:${job.id}`,
+			...(workstreamId ? { workstreamId } : {}),
 		},
 		projectRevision: job.projectRevision,
 		trackRef: job.researchTrackRef,
+		...(workstreamId ? { workstreamId } : {}),
 	});
 }
 

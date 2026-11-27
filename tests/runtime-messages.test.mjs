@@ -472,3 +472,31 @@ test('planLeaderMailboxBatch only supersedes earlier notifies before a result an
  ]);
  assert.deepEqual(sandwichPlan.deliverableMessages.map((m) => m.id), ['r-t1', 'n-t2']);
 });
+
+test('planLeaderMailboxBatch defers mismatched workstream messages, preserves blocking asks with requestId, and deduplicates exact message.id', () => {
+ const expNotify = { id: 'ws-exp-n1', type: 'notify', from: 'pi:exp', to: 'research-leader', body: 'Progress on exp', metadata: { jobId: 'job-exp', workstreamId: 'experiments' } };
+ const expResult = { id: 'ws-exp-r1', type: 'result', from: 'pi:exp', to: 'research-leader', body: 'Result: Exp done.', metadata: { jobId: 'job-exp', status: 'completed', workstreamId: 'experiments' } };
+ const paperResult = { id: 'ws-paper-r1', type: 'result', from: 'pi:paper', to: 'research-leader', body: 'Result: Section drafted.', metadata: { jobId: 'job-paper', status: 'completed', workstreamId: 'paper' } };
+ const globalNotify = { id: 'ws-global-n1', type: 'notify', from: 'user', to: 'research-leader', body: 'Branch-wide note' };
+ const expBlockingAsk = {
+  id: 'ws-exp-ask1', type: 'ask', from: 'codex:exp', to: 'research-leader',
+  body: subagentModelCard({ id: 'codex-exp', status: 'input_required', pendingRequest: { id: 'req-ws-1', kind: 'decision', question: 'Keep seed?' } }, { messageId: 'ws-exp-ask1' }),
+  metadata: { modelCardVersion: 1, jobId: 'codex-exp', requestId: 'req-ws-1', status: 'input_required', workstreamId: 'experiments' },
+ };
+
+ const paperPlan = planLeaderMailboxBatch([expNotify, expResult, expResult, expBlockingAsk, globalNotify], { activeWorkstreamId: 'paper' });
+ assert.deepEqual(paperPlan.deferredOtherWorkstreamMessages.map((m) => m.id), ['ws-exp-n1', 'ws-exp-r1']);
+ assert.deepEqual(paperPlan.deliverableMessages.map((m) => m.id), ['ws-exp-ask1', 'ws-global-n1']);
+ assert.equal(paperPlan.shouldWake, true);
+ assert.match(paperPlan.delivery.content, /Request: req-ws-1/);
+
+ const quietPaperPlan = planLeaderMailboxBatch([expNotify, expResult], { activeWorkstreamId: 'paper', wakeOnly: true });
+ assert.equal(quietPaperPlan.shouldWake, false);
+ assert.equal(quietPaperPlan.triggerTurn, false);
+ assert.deepEqual(quietPaperPlan.deliverableMessages, []);
+ assert.deepEqual(quietPaperPlan.deferredOtherWorkstreamMessages.map((m) => m.id), ['ws-exp-n1', 'ws-exp-r1']);
+
+ const includeAllPlan = planLeaderMailboxBatch([expNotify, expResult, paperResult], { activeWorkstreamId: 'paper', includeOtherWorkstreams: true });
+ assert.deepEqual(includeAllPlan.deferredOtherWorkstreamMessages, []);
+ assert.deepEqual(includeAllPlan.deliverableMessages.map((m) => m.id), ['ws-exp-r1', 'ws-paper-r1']);
+});
