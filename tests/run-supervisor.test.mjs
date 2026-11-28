@@ -63,6 +63,58 @@ test("researchPiExtensions includes run-supervisor statically", () => {
 	assert.ok(list.includes("/tmp/harness/.pi/extensions/run-supervisor.ts"));
 });
 
+test("Leader timers deliver delayed, absolute and recurring tasks across Host restarts", async (t) => {
+	const stateRoot = await fixture(t);
+	const runtimeRoot = join(stateRoot, "runtime", "projects");
+	const previous = process.env.RESEARCH_PI_STATE_DIR;
+	const previousRuntime = process.env.RESEARCH_PI_RUNTIME_DIR;
+	process.env.RESEARCH_PI_STATE_DIR = stateRoot;
+	process.env.RESEARCH_PI_RUNTIME_DIR = runtimeRoot;
+	t.after(async () => {
+		await disposeAllRunSupervisors();
+		if (previous === undefined) delete process.env.RESEARCH_PI_STATE_DIR;
+		else process.env.RESEARCH_PI_STATE_DIR = previous;
+		if (previousRuntime === undefined) delete process.env.RESEARCH_PI_RUNTIME_DIR;
+		else process.env.RESEARCH_PI_RUNTIME_DIR = previousRuntime;
+	});
+	const runtime = await initializeResearchRuntime(stateRoot, { sessionId: "leader" }, { runtimeRoot });
+	const ctx = fakeCtx(stateRoot, "leader");
+	const startTime = Date.parse("2026-11-29T00:00:00Z");
+	let now = startTime;
+	async function startHost() {
+		const supervisor = getRunSupervisor({ stateRoot, now: () => now, intervalMs: 60_000 });
+		const pi = createFakePiApi();
+		runSupervisorExtension(pi);
+		await pi.emit("session_start", {}, ctx);
+		const run = (params) => pi.tool("watch_run").execute("timer", params, undefined, undefined, ctx);
+		return { supervisor, run };
+	}
+	const first = await startHost();
+	const timer = { action: "start", kind: "timer", workstreamId: "training" };
+	await first.run({ ...timer, afterMs: 1000, label: "Check loss" });
+	await first.run({ ...timer, at: "2026-11-29T09:00:02+09:00", label: "Report metrics" });
+	const recurring = await first.run({ ...timer, everyMs: 3000, label: "Check progress" });
+	assert.deepEqual(await first.supervisor.pollOnce(), []);
+	now += 1000;
+	assert.deepEqual((await first.supervisor.pollOnce()).map(w => w.label), ["Check loss"]);
+	await first.supervisor.dispose();
+
+	const { supervisor, run } = await startHost();
+	now += 12_000;
+	assert.deepEqual((await supervisor.pollOnce()).map(w => w.label).sort(), ["Check progress", "Report metrics"]);
+	assert.deepEqual(await supervisor.pollOnce(), []);
+	const id = recurring.details.watch.id;
+	assert.equal(supervisor.list().find(w => w.id === id).at, new Date(startTime + 15_000).toISOString());
+	now += 2000;
+	await supervisor.pollOnce();
+	await run({ action: "cancel", id });
+	now += 3000;
+	assert.deepEqual(await supervisor.pollOnce(), []);
+	const inbox = unconsumedRuntimeMessages(await readRuntimeSnapshot(runtime), { to: RESEARCH_LEADER_ACTOR_ID });
+	assert.deepEqual(inbox.map(m => m.metadata.label).sort(), ["Check loss", "Check progress", "Check progress", "Report metrics"]);
+	assert.ok(inbox.every(m => m.body.includes(m.metadata.label) && m.workstreamId === "training" && classifyLeaderMessage(m) === "waking"));
+});
+
 test("file watch waits until path exists, is non-empty, and matches regex pattern", async (t) => {
 	const root = await fixture(t);
 	const stateRoot = join(root, "state");

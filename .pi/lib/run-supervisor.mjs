@@ -20,7 +20,7 @@ import {
 
 const execFile = promisify(execFileCallback);
 
-const WATCH_KINDS = new Set(["file", "pid", "slurm"]);
+const WATCH_KINDS = new Set(["file", "pid", "slurm", "timer"]);
 const TERMINAL_STATUSES = new Set(["completed", "failed", "timed_out", "cancelled"]);
 const SLURM_FAILED_STATES = new Set([
 	"FAILED",
@@ -56,12 +56,6 @@ function normalizeWatchId(id) {
 
 function createWatchId() {
 	return `watch-${Date.now().toString(36)}-${randomUUID().replaceAll("-", "").slice(0, 8)}`;
-}
-
-function defaultLabel(spec) {
-	if (spec.kind === "file") return `file:${basename(spec.path)}`;
-	if (spec.kind === "pid") return `pid:${spec.pid}`;
-	return `slurm:${spec.jobId}`;
 }
 
 function parseSlurmState(raw) {
@@ -146,6 +140,7 @@ function publicWatch(watch) {
 				slurmState: watch.slurmState ?? null,
 			}
 			: {}),
+		...(watch.kind === "timer" ? { at: watch.at, everyMs: watch.everyMs } : {}),
 		...(watch.lastError ? { lastError: watch.lastError } : {}),
 	};
 }
@@ -308,7 +303,7 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 function buildWatchRecord(spec, nowMs) {
 	const kind = String(spec?.kind ?? "").trim();
 	if (!WATCH_KINDS.has(kind)) {
-		throw new Error(`Unsupported watch kind: ${spec?.kind}. Expected file, pid, or slurm.`);
+		throw new Error(`Unsupported watch kind: ${spec?.kind}. Expected file, pid, slurm, or timer.`);
 	}
 	const id = spec.id !== undefined ? normalizeWatchId(spec.id) : createWatchId();
 	const cwd = spec.cwd ? resolve(String(spec.cwd)) : null;
@@ -340,7 +335,7 @@ function buildWatchRecord(spec, nowMs) {
 		kind,
 		status,
 		deliveryState,
-		label: String(spec.label ?? "").trim() || defaultLabel({ ...spec, kind }),
+		label: String(spec.label ?? "").trim(),
 		workstreamId: spec.workstreamId ? String(spec.workstreamId).trim() : null,
 		summary: spec.summary ?? null,
 		createdAt,
@@ -360,6 +355,21 @@ function buildWatchRecord(spec, nowMs) {
 		capabilitySessionId: spec.capabilitySessionId ? String(spec.capabilitySessionId) : null,
 		lastError: spec.lastError ?? null,
 	};
+
+	if (kind === "timer") {
+		const { at, afterMs, everyMs } = spec;
+		if (!base.label) throw new Error("timer requires a label with the task for the Leader");
+		if (timeoutMs !== null) throw new Error("Use at, afterMs, or everyMs to schedule a timer");
+		if (at != null && afterMs != null) throw new Error("Specify either at or afterMs for the first firing");
+		for (const duration of [afterMs, everyMs]) {
+			if (duration != null && (!Number.isSafeInteger(duration) || duration <= 0)) throw new Error("Timer durations must be positive integer milliseconds");
+		}
+		if (at == null && afterMs == null && everyMs == null) throw new Error("timer requires at, afterMs, or everyMs");
+		if (at != null && !/^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:\d{2})$/i.test(at)) throw new Error("at requires an ISO timestamp with a time zone");
+		const due = new Date(at == null ? createdAtMs + (afterMs ?? everyMs) : at);
+		if (!Number.isFinite(due.getTime())) throw new Error("Invalid timer date");
+		return { ...base, at: due.toISOString(), everyMs: everyMs ?? null };
+	}
 
 	if (kind === "file") {
 		const path = resolvePath(spec.path);
@@ -383,7 +393,7 @@ function buildWatchRecord(spec, nowMs) {
 			matchPattern,
 			matchFlags,
 			compiledRegex,
-			label: String(spec.label ?? "").trim() || `file:${basename(path)}`,
+			label: base.label || `file:${basename(path)}`,
 		};
 	}
 
@@ -400,7 +410,7 @@ function buildWatchRecord(spec, nowMs) {
 			exitCodeFile,
 			successFile,
 			exitCode: spec.exitCode ?? null,
-			label: String(spec.label ?? "").trim() || `pid:${pid}`,
+			label: base.label || `pid:${pid}`,
 		};
 	}
 
@@ -412,7 +422,7 @@ function buildWatchRecord(spec, nowMs) {
 		...base,
 		jobId,
 		slurmState: spec.slurmState ?? null,
-		label: String(spec.label ?? "").trim() || `slurm:${jobId}`,
+		label: base.label || `slurm:${jobId}`,
 	};
 }
 
@@ -751,6 +761,36 @@ export function createRunSupervisor(options = {}) {
 		return normalizeProbeOutcome(watch, rawOutcome);
 	};
 
+	const fireDueTimer = async (watch) => {
+		if (clock() < Date.parse(watch.at)) return;
+		// Serialize delivery with cancellation and any other Host serving this timer.
+		return withPersistedWatchesLock(async (merged) => {
+			const record = merged.get(watch.id);
+			if (!record) {
+				watches.delete(watch.id);
+				return;
+			}
+			watch.at = record.at;
+			const dueMs = Date.parse(record.at);
+			if (disposed || clock() < dueMs) return;
+			const firedAt = new Date(clock()).toISOString();
+			const fired = { ...watch, status: "completed", settledAt: firedAt, updatedAt: firedAt, summary: watch.label, lastError: null };
+			await onSettled?.(publicWatch(fired));
+			let next = { ...fired, deliveryState: "delivered" };
+			if (watch.everyMs) {
+				// Keep the original cadence and coalesce missed occurrences into this delivery.
+				const steps = Math.max(1, Math.floor((clock() - dueMs) / watch.everyMs) + 1);
+				next = { ...watch, at: new Date(dueMs + steps * watch.everyMs).toISOString(), updatedAt: firedAt, lastError: null };
+				merged.set(watch.id, serializePersistedWatch(next));
+			} else {
+				merged.delete(watch.id);
+			}
+			await writePersistedMap(merged);
+			watches.set(watch.id, next);
+			return fired;
+		});
+	};
+
 	const runPollPass = async () => {
 		if (disposed) return [];
 		const active = [...watches.values()].filter(
@@ -762,6 +802,11 @@ export function createRunSupervisor(options = {}) {
 			if (disposed || watch.status !== "watching") continue;
 			let outcome = { settled: false };
 			try {
+				if (watch.kind === "timer") {
+					const fired = await fireDueTimer(watch);
+					if (fired) newlySettled.push(fired);
+					continue;
+				}
 				outcome = await evaluateWatch(watch);
 				if (disposed || watch.status !== "watching") continue;
 				watch.lastError = outcome.authError ?? null;
