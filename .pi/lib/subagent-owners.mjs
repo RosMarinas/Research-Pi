@@ -19,6 +19,19 @@ export function createSubagentOwners() {
 			if (![...jobs.values()].some(value => value.sessionId === expected.sessionId)) sessions.delete(expected.sessionId);
 			return true;
 		},
+		releaseSession(sessionId) {
+			if (!sessionId) return false;
+			return sessions.delete(sessionId);
+		},
+		rebindWorkspaceJobs(jobIds, context) {
+			if (!context) return [];
+			const rebound = [];
+			for (const jobId of jobIds ?? []) {
+				if (!jobId) continue;
+				rebound.push({ jobId, token: this.remember(jobId, context) });
+			}
+			return rebound;
+		},
 		clear() { jobs.clear(); sessions.clear(); },
 		stats() { return { jobs: jobs.size, sessions: sessions.size }; },
 	};

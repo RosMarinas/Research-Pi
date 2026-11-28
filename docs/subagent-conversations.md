@@ -23,6 +23,13 @@ Multiple terminal clients mirror one native viewport, matching the existing Lead
 
 Native advisors share the Leader's project-local artifact handling. Temporary scripts, caches and full tool output use the active project's `tmp/pi` directory; the shell receives this path through `TMPDIR`, `TMP` and `TEMP`. Reading these output references needs no host-capability grant. Advisor and Analysis source access stays read-only, with disposable scratch allowed in the designated temp directory.
 
+## Project continuity and mailbox delivery
+
+Subagents belong to the **Project** (and workspace), not a single Leader Session:
+
+- **Session switches**: Switching, resuming, or starting a new Leader Session detaches the prior session's UI context without cancelling running or idle subagents. Warm Pi subagents keep their child process and `/watch` native terminal intact, hibernated (`cold`) Pi jobs persist durable metadata (`job.json`) for rehydration across sessions or host restarts, and workspace jobs rebind to the newly attached Leader Session. Only stopping the resident Host process tears down live children.
+- **Coalesced and tiered Leader mailbox**: `ask`, `result`, `steer`, and `analysis_handoff` notifications are *waking* updates; ordinary `notify` progress/mid-discussion updates and `reply` messages are *passive* and do not wake an idle Leader turn on their own (waiting until the next genuine user turn or session boundary). Older `notify` updates from the same actor are superseded by newer ones or by a terminal `result`, terminal results already seen via a `subagent` tool call are auto-consumed, and multiple queued updates are combined into a single `RUNTIME MAILBOX DIGEST` triggering at most one Leader turn (preserving unanswered `ask` items with `requestId` until answered).
+
 ## Validation
 
 Run `node --test tests/subagent-native.test.mjs tests/subagent-sessions.test.mjs tests/subagent-watch.test.mjs tests/native-runtime.test.mjs tests/runtime-subagents.test.mjs tests/subagent-runners.test.mjs` and `npm run check` in this worktree. Tests are local validation artifacts under the repository's existing ignored tests policy.

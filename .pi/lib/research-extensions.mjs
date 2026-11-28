@@ -6,7 +6,7 @@ export function researchPiExtensions(root, { search = false, anchor = false, tra
 		"openai-codex-terra", "project-boundary", "runtime-performance", "tool-activity", "research-config", "research-mode",
 		"record-experiment", "research-transition", "amend-project-state",
 		"research-checkpoint", "research-branches", "research-memory", "research-compaction",
-		"research-runtime", "research-side", "subagent-runners", "subagent-watch", "codex-delegate", "cache-audit", "token-speed",
+		"research-runtime", "research-side", "subagent-runners", "subagent-watch", "run-supervisor", "codex-delegate", "cache-audit", "token-speed",
 	];
 	if (search) extensions.push("deepseek-web-search");
 	if (anchor) extensions.push("deepseek-v4-pro-anchor");

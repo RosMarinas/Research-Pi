@@ -8,10 +8,16 @@ export function subagentConversationExtension(pi, options) {
  performanceExtension(pi);
  let runtime, client, timer, lastStatus;
  const seen = new Map();
+ let meta = {};
+ try {
+  if (process.env.RESEARCH_PI_SUBAGENT) meta = JSON.parse(process.env.RESEARCH_PI_SUBAGENT);
+ } catch {}
+ const workstreamId = options.workstreamId ?? meta?.workstreamId ?? null;
  const identity = `Subagent · ${options.mission ?? options.role} · User → this agent`;
  const send = async (body, from, type = "notify") => createRuntimeMessage(runtime, {
   from, to: RESEARCH_LEADER_ACTOR_ID, type, body,
-  metadata: { kind: "research_discussion", audience: "leader", jobId: options.id, workspaceKey: runtime.workspaceKey, sourceActorId: options.actorId },
+  workstreamId: workstreamId ?? undefined,
+  metadata: { kind: "research_discussion", audience: "leader", jobId: options.id, workspaceKey: runtime.workspaceKey, sourceActorId: options.actorId, workstreamId: workstreamId ?? null },
  });
  pi.registerCommand("leader", { description: "Return to Leader, or /leader <message> to ask it", handler: async (body, ctx) => {
   if (!body.trim()) return options.navigate("leader");

@@ -45,3 +45,16 @@ export function registerHostCapabilityRequestAdapter(adapter) {
 export function getHostCapabilityRequestAdapter() {
 	return hostCapabilityRequestAdapter;
 }
+
+const leaderAttachmentListeners = new Set();
+
+export function registerLeaderAttachmentListener(listener) {
+	leaderAttachmentListeners.add(listener);
+	return () => { leaderAttachmentListeners.delete(listener); };
+}
+
+export async function notifyLeaderAttachmentChanged(event) {
+	for (const listener of [...leaderAttachmentListeners]) {
+		try { await listener(event); } catch {}
+	}
+}

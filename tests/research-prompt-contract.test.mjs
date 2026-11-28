@@ -14,7 +14,9 @@ import { RESEARCH_COMPACTION_SYSTEM_PROMPT, RESEARCH_STATE_TOOL, buildResearchCo
 import { buildPromotedHarnessContext } from '../.pi/extensions/deepseek-v4-pro-anchor.ts';
 import { buildSystemPrompt } from '../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js';
 import { applyResearchIdentity } from '../.pi/extensions/research-mode.ts';
+import codexDelegateExtension from '../.pi/extensions/codex-delegate.ts';
 import researchRuntimeExtension from '../.pi/extensions/research-runtime.ts';
+import researchBranchesExtension from '../.pi/extensions/research-branches.ts';
 import { createResearchSessionRuntime } from '../.pi/lib/native-runtime-factory.mjs';
 
 const once = text => assert.equal(text.split(RESEARCH_PRINCIPLES).length - 1, 1, 'one shared contract per payload');
@@ -75,7 +77,11 @@ test('Gemini ACP delegation reaches the provider through both ordinary and force
     await runtime.session.prompt('Implement a change to two files and run the tests.');
     assert.equal(typeof systemPrompt, 'string', name);
     assert.equal(systemPrompt.split(heading).length - 1, Number(expected), name);
-    if (expected) assert.match(systemPrompt, /action=start and backend=codex/);
+    if (expected) {
+     assert.match(systemPrompt, /action=start/);
+     assert.match(systemPrompt, /omitting backend\/model\/thinking/);
+     assert.doesNotMatch(systemPrompt, /action=start and backend=codex/);
+    }
     if (forced) assert.match(systemPrompt, /Forced boundary instructions/);
     assert.ok(runtime.session.sessionManager.getBranch().every(entry => !JSON.stringify(entry).includes(heading)));
    } finally { await runtime.dispose(); }
@@ -189,10 +195,47 @@ test('compaction keeps research proposal optional and distinguishes stale plans 
  const prompt = buildResearchCompactionPrompt({ previousState: { nextExperiment: { intervention: '200 steps, three seeds' } },
   conversationText: 'USER: one seed, ten steps; cancel separate evaluation.', experiments: [], checkpoints: [], sourceCatalog: [] });
  assert.match(prompt, /fallible update input/); assert.match(prompt, /cancel separate evaluation/);
+ assert.doesNotMatch(prompt, /Active workstream:/);
+ const paperPrompt = buildResearchCompactionPrompt({ workstreamId: 'paper', conversationText: 'USER: tighten introduction.', experiments: [], checkpoints: [], sourceCatalog: [] });
+ assert.match(paperPrompt, /Active workstream: paper/);
+ assert.match(paperPrompt, /leave nextExperiment omitted unless this workstream actually plans an experiment/);
 });
 
 test('full access conveys capability without widening task authority', () => {
  const text = buildDelegationPrompt({ mode: 'executor', fullAccess: true, task: 'Inspect a log', writeScope: ['training'] });
  assert.match(text, /Tool access does not authorize additional tasks or cancellation/);
  assert.match(text, /Write only: \["training"\]/);
+});
+
+test('Leader prompt and subagent tool carry concise prose delegation and project-continuity guidance without a writer role', () => {
+ const leaderPrompt = researchRolePrompt('leader');
+ assert.match(leaderPrompt, /executor or systems-optimizer for code, experiments, and verification/);
+ assert.match(leaderPrompt, /paper prose.*draft or closely edit in the Leader/i);
+ assert.match(leaderPrompt, /advisor or general worker under explicit conciseness constraints/);
+ assert.match(leaderPrompt, /defensive boilerplate/);
+ assert.match(leaderPrompt, /belong to the Project rather than a single Session and survive session switches/);
+ assert.match(leaderPrompt, /watch_run/);
+ assert.match(leaderPrompt, /research_branch_history\(branch="\*"\)/);
+ assert.match(leaderPrompt, /\/workstream/);
+ assert.ok(leaderPrompt.length <= 1400, `leader prompt too verbose: ${leaderPrompt.length} chars`);
+ assert.equal(researchRolePrompt('writer'), researchRolePrompt('executor'));
+
+ const tools = new Map();
+ codexDelegateExtension({ on() {}, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); } });
+ researchBranchesExtension({ on() {}, registerCommand() {}, registerTool(tool) { tools.set(tool.name, tool); } });
+ const subagentTool = tools.get('subagent');
+ assert.ok(subagentTool, 'subagent tool registered');
+ assert.ok(Array.isArray(subagentTool.promptGuidelines) && subagentTool.promptGuidelines.length <= 7, `subagent promptGuidelines should stay deduplicated (got ${subagentTool.promptGuidelines?.length})`);
+ const roles = subagentTool.parameters.properties.role.anyOf.map((entry) => entry.const);
+ assert.deepEqual(roles, ['advisor', 'executor', 'systems-optimizer', 'environment', 'general']);
+ assert.equal(roles.includes('writer'), false);
+ assert.match(subagentTool.description, /executor or systems-optimizer for code, experiments, and verification/);
+ assert.match(subagentTool.description, /paper prose.*in the Leader/i);
+ assert.match(subagentTool.description, /belong to the Project rather than a single Session and survive session switches/);
+ assert.ok(subagentTool.description.length <= 1000, `subagent tool description too verbose: ${subagentTool.description.length} chars`);
+
+ const branchHistoryTool = tools.get('research_branch_history');
+ assert.ok(branchHistoryTool?.promptGuidelines?.some((line) => /branch="\*"/.test(line)));
+ const adoptTool = tools.get('import_research_evidence');
+ assert.ok(adoptTool?.promptGuidelines?.some((line) => /12 artifact pointers/.test(line)));
 });

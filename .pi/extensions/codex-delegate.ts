@@ -57,6 +57,7 @@ import {
 	subagentResultSection,
 } from "../lib/subagent-message.mjs";
 import { retireRuntimeSubagent, dispatchRuntimeSubagent, queueSubagentMessage, deliverSubagentMessage } from "../lib/runtime-subagents.mjs";
+import { resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
 
 // A mailbox jobId identifies the turn observed by the sender, not necessarily
 // the current turn of a durable Actor. Only follow actual continuation links.
@@ -448,6 +449,8 @@ async function leaderScope(ctx: ExtensionContext, options: { requireAttached?: b
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const track = runtimeResearchTrack(snapshot);
 	const leaderSessionId = ctx.sessionManager.getSessionId();
+	const branchEntries = ctx.sessionManager.getBranch?.() ?? [];
+	const workstreamId = resolveSessionWorkstream(branchEntries);
 	const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, leaderSessionId);
 	if (options.requireAttached && !attachment) {
 		throw new Error("This Pi Session is no longer the Leader Session; stop this run or explicitly take over before changing Codex work.");
@@ -459,12 +462,13 @@ async function leaderScope(ctx: ExtensionContext, options: { requireAttached?: b
 		projectRevision: snapshot.revision,
 		researchTrackRef: track.ref,
 		researchTrackLabel: track.label,
+		workstreamId,
 		leaderActorId: RESEARCH_LEADER_ACTOR_ID,
 		leaderSessionId,
 		attachmentEpoch: attachment?.epoch ?? null,
 		leaderBranchAnchorId: ctx.sessionManager.getLeafId(),
-		branchEntryIds: new Set(ctx.sessionManager.getBranch().map((entry) => entry.id)),
-		inheritancePolicy: runtimeSessionInheritancePolicy(ctx.sessionManager.getBranch(), snapshot, leaderSessionId),
+		branchEntryIds: new Set(branchEntries.map((entry) => entry.id)),
+		inheritancePolicy: runtimeSessionInheritancePolicy(branchEntries, snapshot, leaderSessionId),
 	};
 }
 
@@ -1018,6 +1022,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		start: async (input) => {
 			const owner = await leaderScope(input.ctx, { requireAttached: true });
 			return publicJobView(await withCurrentLeader(owner, () => startCodexJob({ ...input,
+				workstreamId: input.workstreamId ?? owner.workstreamId,
 				mode: input.role === "advisor" ? "advisor" : "executor", reasoningEffort: input.thinking,
 			})));
 		},
@@ -1025,6 +1030,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			const owner = await leaderScope(input.ctx, { requireAttached: true });
 			const scope = await jobManagementScope(input.ctx, input.jobId);
 			return publicJobView(await withCurrentLeader(owner, () => resumeCodexJob(input.jobId, { ...input, ...scope,
+				workstreamId: input.workstreamId ?? owner.workstreamId,
 				reasoningEffort: input.thinking,
 			})));
 		},
@@ -1074,6 +1080,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 							projectRevision: owner.projectRevision,
 							researchTrackRef: owner.researchTrackRef,
 							researchTrackLabel: owner.researchTrackLabel,
+							workstreamId: latest.workstreamId ?? owner.workstreamId,
 							background: true,
 							...ownerCheck,
 						});
@@ -1207,21 +1214,17 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			"Start or manage a context-isolated Runtime subagent through the Codex, Antigravity, or Pi backend.",
 			"Choose a role and normally omit backend/model/thinking to use the user's configured runner; explicit values override only this Action.",
 			"All Actors expose backend, role, model and thinking in Runtime, and user messages can reach them directly without passing through the Leader.",
+			"Use executor or systems-optimizer for code, experiments, and verification; draft or closely edit paper prose, narrative framing, and user-facing writing in the Leader (or pair with advisor/general under explicit conciseness constraints) rather than delegating prose directly to an executor.",
+			"Subagents belong to the Project rather than a single Session and survive session switches.",
 		].join(" "),
 		promptSnippet: "Delegate isolated design, implementation, systems optimization, environment, or alternate-model work to a Runtime subagent",
 		promptGuidelines: [
-			"Use advisor for read-only design and competing explanations; executor for implementation and experiments; systems-optimizer (Systems Optimizer) for experiment performance work, starting with available resources and whole-system bottlenecks. Systems Optimizer has executor authority and its own model settings; its optimization skill is supplied automatically. Prefer the configured runner for each role.",
-			"Use Antigravity environment for dependency, SDK, toolchain, container, runtime, remote-execution and other environment configuration work. Use Pi general when a different authenticated Pi model or provider perspective is the reason for delegation.",
-			"Use the user's configured runner by default. Set backend, model, or thinking only when the task has a concrete reason to override it; never replace an explicit user choice.",
-			"Delegate only independently useful work; do not add an advisor or tester automatically. Assess suggestions against the current question instead of accumulating requirements.",
-			"Use subagent for context isolation and genuinely independent parallel work. Codex executors use distinct missions and disjoint writeScope paths; omitted writeScope reserves the workspace. Do not poll in a loop.",
-			"Default to concise Runtime results, not handoff files or new reports. A runner change is an ordinary new Action with a short context message, not a handoff artifact.",
-			"Continue an Actor or named mission when its context helps; choose a new mission or reuse=never for independent work. Runtime handles continuation for every backend. Lifecycle operations remain tools; questions, replies and steering are participant messages.",
-			"Let Codex executor finish in-project work without command-by-command approval. External access must use the structured host bridge; never manufacture a grant, transmit a secret, or replace a job to bypass a request.",
-			"Read the result to understand progress; inspect details when useful. Completed is transport state. Reconcile outcome_unknown from external state.",
-			"The default result is a concise decision card. Use resultSection to request one exact detail class. Do not request every section unless each section is necessary for the current decision.",
-			"Answer input_required on the exact jobId/requestId with respond when Pi can decide; ask the user only for a user-owned choice or direct credential setup.",
-			"Runtime delivers blocking and terminal events. The user may inspect with /watch and message an Actor directly; do not interpose or duplicate that instruction unless coordination actually requires it.",
+			"Role routing: advisor (read-only design), executor (implementation/experiments), systems-optimizer (experiment performance; optimization skill supplied automatically), environment (Antigravity toolchains/SDKs/containers), general (alternate Pi model). Omit backend, model, and thinking unless a concrete task reason requires overriding the user's configured runner.",
+			"Parallel isolation & supervision: use subagent for context isolation or independent parallel work; Codex executors need distinct missions and disjoint writeScope paths (omitted writeScope reserves the workspace). Use watch_run for Slurm/PID/file waits instead of polling loops.",
+			"Continuation & conciseness: continue an Actor/mission when its context helps, or start a fresh mission / reuse=never for independent work. Keep results concise in Runtime instead of creating handoff artifacts.",
+			"Execution & boundary: let executors finish in-project work without command-by-command approval; external access must use the structured host bridge (never manufacture grants or transmit secrets).",
+			"Result inspection: the default result is a concise decision card; request only needed sections via resultSection, and reconcile outcome_unknown from external state.",
+			"Requests & direct user /watch: answer input_required via respond on the exact jobId/requestId when Pi can decide, ask the user only for user-owned choices/secrets, and do not duplicate direct user /watch messages.",
 		],
 		parameters: ParamsSchema,
 		executionMode: "sequential",
@@ -1321,6 +1324,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				reuse: owner.inheritancePolicy === "clean" ? "never" : params.reuse,
 				projectKey: owner.projectKey, workspaceKey: owner.runtime.workspaceKey,
 				projectRevision: owner.projectRevision, researchTrackRef: owner.researchTrackRef, researchTrackLabel: owner.researchTrackLabel,
+				workstreamId: owner.workstreamId,
 				leaderSessionId: owner.leaderSessionId, leaderActorId: owner.leaderActorId, leaderBranchAnchorId: owner.leaderBranchAnchorId,
 				background: effectiveBackground,
 			});
@@ -1361,6 +1365,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						const jobId = requireText(params.jobId, "jobId");
 						job = await adapter.status({ jobId });
 						const message = await queueSubagentMessage(owner.runtime, { actorId: job.actorId, jobId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "steer", body: requireText(params.message, "message") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
 						job = await adapter.status({ jobId });
@@ -1401,6 +1406,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						if (job.pendingRequest?.id !== requestId) throw new Error("The Codex question is no longer pending; inspect the job before replying");
 						const actorId = await registerCodexRuntimeJob(owner.runtime, publicJobView(job));
 						const message = await queueSubagentMessage(owner.runtime, { actorId, jobId, requestId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "reply", answers: params.answers,
 							body: requireText(params.response ?? (params.answers ? JSON.stringify(params.answers) : null), "response or answers") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
@@ -1414,6 +1420,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						job = await readCodexJob(jobId, ownerCheck);
 						const actorId = await registerCodexRuntimeJob(owner.runtime, publicJobView(job));
 						const message = await queueSubagentMessage(owner.runtime, { actorId, jobId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "steer", body: requireText(params.message, "message") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
 						job = await readCodexJob(jobId, ownerCheck);

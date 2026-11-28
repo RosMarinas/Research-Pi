@@ -22,6 +22,7 @@ import {
 } from "../lib/research-compact.mjs";
 import { readRuntimeSnapshot, resolveResearchRuntime, runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
 import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
+import { DEFAULT_WORKSTREAM_ID, resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
 
 import { reserveRuntimeCompaction } from "../lib/runtime-compaction-gate.mjs";
 
@@ -148,21 +149,25 @@ export default function (pi: ExtensionAPI) {
 			policy.softTriggerTokens = thresholds.softTokens;
 			policy.hardTriggerTokens = thresholds.hardTokens;
 			const sessionId = ctx.sessionManager.getSessionId();
+			const workstreamId = resolveSessionWorkstream(branchEntries);
 			const sessionEvidence = collectResearchEvidence(branchEntries, sessionId, preparation.firstKeptEntryId, {
 				inheritancePolicy,
 				projectedEntries: buildSessionProjection(branchEntries).entries,
+				workstreamId,
 			});
 			const evidence = inheritancePolicy === "clean"
 				? sessionEvidence
-				: mergeProjectRuntimeEvidence(sessionEvidence, runtimeSnapshot);
-			const latestResearchCompaction = [...branchEntries].reverse().find((entry) =>
-				entry.type === "compaction"
-				&& entry.details?.kind === RESEARCH_COMPACTION_KIND
-				&& entry.details?.version === RESEARCH_COMPACTION_VERSION,
+				: mergeProjectRuntimeEvidence(sessionEvidence, runtimeSnapshot, { workstreamId });
+			const latestCompactionBelongsToOtherWorkstream = Boolean(
+				evidence.latestCompactionWorkstreamId && evidence.latestCompactionWorkstreamId !== workstreamId,
 			);
+			const latestCompaction = [...branchEntries].reverse().find((entry) => entry.type === "compaction");
 			const independentSessionSummary = inheritancePolicy === "project"
-				&& latestResearchCompaction?.type === "compaction"
-				&& ["clean", "analysis"].includes(latestResearchCompaction.details?.inheritancePolicy)
+				&& !latestCompactionBelongsToOtherWorkstream
+				&& latestCompaction?.type === "compaction"
+				&& latestCompaction.details?.kind === RESEARCH_COMPACTION_KIND
+				&& latestCompaction.details?.version === RESEARCH_COMPACTION_VERSION
+				&& ["clean", "analysis"].includes(latestCompaction.details?.inheritancePolicy)
 					? preparation.previousSummary
 					: undefined;
 			const conversationText = serializeConversation(
@@ -172,7 +177,9 @@ export default function (pi: ExtensionAPI) {
 			const prompt = buildResearchCompactionPrompt({
 				conversationText,
 				previousState: evidence.previousState,
-				legacyPreviousSummary: evidence.previousState ? undefined : preparation.previousSummary,
+				legacyPreviousSummary: evidence.previousState || latestCompactionBelongsToOtherWorkstream
+					? undefined
+					: preparation.previousSummary,
 				independentSessionSummary,
 				experiments: evidence.experiments,
 				checkpoints: evidence.checkpoints,
@@ -180,6 +187,7 @@ export default function (pi: ExtensionAPI) {
 				sourceCatalogCount: evidence.sourceCatalogCount,
 				projectTransitions: selectedTransitions,
 				projectTransitionCount: inheritancePolicy === "clean" ? 0 : runtimeSnapshot.transitions?.length ?? 0,
+				workstreamId,
 				customInstructions,
 			});
 
@@ -252,6 +260,7 @@ export default function (pi: ExtensionAPI) {
 				policy,
 				projectRevision,
 				inheritancePolicy,
+				workstreamId,
 			});
 
 			if (validationWarnings.length) {

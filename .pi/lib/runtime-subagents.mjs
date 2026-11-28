@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import { getSubagentRuntimeAdapter } from "./research-runtime-adapters.mjs";
+import { DEFAULT_WORKSTREAM_ID, normalizeWorkstreamId } from "./research-workstreams.mjs";
 import {
 	appendRuntimeEvent, runtimeActorRetired, RESEARCH_LEADER_ACTOR_ID, USER_ACTOR_ID, assertRuntimeActorAttachment, createRuntimeMessage, readRuntimeSnapshot, registerSubagentRuntimeJob,
 	resolveRuntimeActor, runtimeActorBackend, settleRuntimeMessage, subagentActorId,
@@ -10,6 +11,11 @@ import {
 
 const LIVE = new Set(["starting", "running", "input_required", "cancelling"]);
 const missionKey = (value) => String(value ?? "").normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+const normalizeWs = (value) => {
+	if (value === null || value === undefined) return null;
+	const raw = String(value).trim();
+	return raw ? normalizeWorkstreamId(raw, null) : null;
+};
 
 export function subagentBelongsToWorkspace(job, runtime) {
 	if (job.projectKey && job.projectKey !== runtime.projectKey) return false;
@@ -26,6 +32,7 @@ export function selectRuntimeSubagent(jobs, input) {
 		&& missionKey(job.mission) === missionKey(input.mission)
 		&& subagentBelongsToWorkspace(job, input.runtime)
 		&& (job.researchTrackRef ?? "project:initial") === (input.researchTrackRef ?? "project:initial")
+		&& (job.workstreamId ?? DEFAULT_WORKSTREAM_ID) === (normalizeWs(input.workstreamId) ?? DEFAULT_WORKSTREAM_ID)
 		&& job.reusable !== false
 		&& (input.backend !== "codex" || LIVE.has(job.status) || job.threadId || job.status === "outcome_unknown")
 	) ?? null;
@@ -45,9 +52,14 @@ export async function queueSubagentMessage(runtime, input) {
 	if (actor.metadata?.workspaceKey && actor.metadata.workspaceKey !== runtime.workspaceKey) {
 		throw new Error("This subagent belongs to another workspace");
 	}
+	const matchingAction = (input.jobId && snapshot.actions.find((action) => action.externalId === input.jobId))
+		?? [...snapshot.actions].reverse().find((action) => action.actorId === actor.id && action.workstreamId);
+	const workstreamId = normalizeWs(input.workstreamId ?? actor.metadata?.workstreamId ?? matchingAction?.workstreamId ?? null);
 	return await createRuntimeMessage(runtime, {
 		from: input.from ?? USER_ACTOR_ID, to: actor.id, type: input.type ?? "notify", body: input.body,
+		...(workstreamId ? { workstreamId } : {}),
 		metadata: { workspaceKey: runtime.workspaceKey, jobId: input.jobId ?? null, requestId: input.requestId ?? null,
+			...(workstreamId ? { workstreamId } : {}),
 			...(input.answers ? { answers: input.answers } : {}), preempt: input.preempt === true },
 	});
 }
@@ -126,25 +138,30 @@ export async function dispatchRuntimeSubagent(input) {
 			if ((input.model && input.model !== previous.model) || (input.thinking && input.thinking !== (previous.thinking ?? previous.reasoningEffort))) {
 				throw new Error("The subagent is running; keep its settings or start a fresh context with reuse=never");
 			}
-			await registerSubagentRuntimeJob(runtime, previous);
+			const workstreamId = normalizeWs(previous.workstreamId ?? input.workstreamId);
+			await registerSubagentRuntimeJob(runtime, workstreamId && !previous.workstreamId ? { ...previous, workstreamId } : previous);
 			const message = await queueSubagentMessage(runtime, {
 				actorId: previous.actorId, jobId: previous.id, from: RESEARCH_LEADER_ACTOR_ID,
 				type: "notify", body: subagentTaskText(input),
+				...(workstreamId ? { workstreamId } : {}),
 			});
 			const receipt = await deliverSubagentMessage(runtime, message, ctx);
 			return { job: await adapter.status({ ...input, jobId: previous.id }), reused: true, receipt: receipt.detail };
 		}
 		if (previous) {
-			const job = await adapter.resume({ ...input, jobId: previous.id, previous, followUp: input.followUp ?? input.task });
-			await registerSubagentRuntimeJob(runtime, job);
+			const workstreamId = normalizeWs(previous.workstreamId ?? input.workstreamId);
+			const job = await adapter.resume({ ...input, jobId: previous.id, previous, followUp: input.followUp ?? input.task, ...(workstreamId ? { workstreamId } : {}) });
+			await registerSubagentRuntimeJob(runtime, workstreamId && !job.workstreamId ? { ...job, workstreamId } : job);
 			return { job, reused: true, receipt: `Continued ${backend} Actor ${previous.actorId}` };
 		}
 		const role = input.role ?? "executor";
 		const actorId = subagentActorId({ backend, role, jobId: `actor-${randomUUID().replaceAll("-", "").slice(0, 16)}` });
+		const workstreamId = normalizeWs(input.workstreamId);
 		const job = await adapter.start({ ...input, role, actorId,
+			...(workstreamId ? { workstreamId } : {}),
 			model: input.model ?? input.defaults.model, thinking: input.thinking ?? input.defaults.thinking,
 			serviceTier: input.serviceTier ?? input.defaults.speed });
-		await registerSubagentRuntimeJob(runtime, job);
+		await registerSubagentRuntimeJob(runtime, workstreamId && !job.workstreamId ? { ...job, workstreamId } : job);
 		return { job, reused: false, receipt: `Started ${backend} Actor ${actorId}` };
 	});
 }

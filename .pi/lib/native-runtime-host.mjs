@@ -5,6 +5,8 @@ import { InteractiveMode } from '../../node_modules/@earendil-works/pi-coding-ag
 import { NativeTerminal } from './native-terminal.mjs';
 import { createDesktopTerminal } from './web-terminal.mjs';
 import { installPresentationWindow } from './runtime-memory.mjs';
+import { disposeAllSubagentRegistries } from './subagent-registry.mjs';
+import { disposeAllRunSupervisors } from './run-supervisor.mjs';
 
 export async function createNativeRuntimeHost({ runtime, terminalSocket, instance, tuiMode = runtime.startupTuiMode ?? "fullscreen", configureMode = () => {}, suspendUnobserved = false, onShutdown = async()=>{} }) {
   let desktop, closing = false, inputSocket, observerCount = 0, observed = !suspendUnobserved;
@@ -73,7 +75,7 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
   async function close() {
     if (closing) return; closing = true;
     mode.shutdown = nativeShutdown; mode.stop();
-    await runtime.dispose(); await desktop.close(); terminal.dispose();
+    await runtime.dispose(); await disposeAllSubagentRegistries(); await disposeAllRunSupervisors(); await desktop.close(); terminal.dispose();
     await unlink(terminalSocket).catch(e=>{if(e.code!=='ENOENT')throw e});await onShutdown();
   }
   return {runtime,mode,terminal,state,close,run,get observed(){return observed},get observers(){return observerCount},
