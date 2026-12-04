@@ -91,6 +91,8 @@ for (const required of [
 	".pi/lib/web-token.mjs",
 	".pi/lib/web-tmux.mjs",
 	".pi/lib/research-analysis-bridge.mjs",
+	".pi/lib/research-mcp-server.mjs",
+	".pi/lib/research-memory-service.mjs",
 	"docs/configuration.md",
 	".pi/extensions/project-boundary.ts",
 	".pi/lib/project-boundary.mjs",

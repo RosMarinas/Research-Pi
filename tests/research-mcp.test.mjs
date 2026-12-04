@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { readRuntimeSnapshot, resolveResearchRuntime } from "../.pi/lib/research-runtime.mjs";
+
+test("pi mcp serves all six tools over clean stdio and isolates Leader history", { timeout: 20000 }, async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-mcp-"));
+	const workspace = join(root, "project"), sessions = join(root, "sessions");
+	mkdirSync(workspace);
+	mkdirSync(sessions);
+	const runtimeRoot = join(root, "runtime", "projects");
+	const runtime = await resolveResearchRuntime(workspace, { runtimeRoot });
+	const secret = "sk-secretcredential";
+	const header = { type: "session", version: 3, id: "leader", cwd: workspace };
+	const message = { id: "entry", type: "message", message: { role: "user", content: "probe " + secret } };
+	const fixture = (id, entries, cwd = workspace) => writeFileSync(join(sessions, id + ".jsonl"),
+		[{ ...header, id, cwd }, ...entries].map(item => JSON.stringify(item)).join("\n") + "\n");
+	fixture("leader", [message]);
+	fixture("analysis", [{ type: "custom", id: "policy", customType: "research-runtime-session-policy", data: { policy: "analysis" } }]);
+	fixture("foreign", [message], root);
+	fixture("other-branch", [{ type: "custom", id: "binding", customType: "research-runtime-branch", data: { projectKey: runtime.projectKey, branchId: "branch-other" } }]);
+	const child = spawn(process.execPath, ["bin/pi.mjs", "mcp"], { env: { ...process.env,
+		RESEARCH_PI_DEV_MODE: "0", RESEARCH_PI_STATE_DIR: root, RESEARCH_PI_RUNTIME_DIR: runtimeRoot } });
+	const closed = once(child, "close");
+	t.after(async () => { child.stdin.end(); await closed; rmSync(root, { recursive: true, force: true }); });
+	const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+	let id = 0;
+	const send = object => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...object }) + "\n");
+	const request = async (method, params) => {
+		send({ id: ++id, method, params });
+		const response = JSON.parse((await lines.next()).value);
+		assert.equal(response.jsonrpc, "2.0");
+		assert.equal(response.id, id);
+		assert.ok(!response.error, JSON.stringify(response.error));
+		return response.result;
+	};
+	const call = (name, args) => request("tools/call", { name, arguments: { workspace, ...args } });
+	const data = async (name, args) => {
+		const response = await call(name, args);
+		assert.ok(!response.isError, JSON.stringify(response));
+		assert.equal(JSON.stringify(response).includes(secret), false);
+		assert.deepEqual(JSON.parse(response.content[0].text), response.structuredContent);
+		return response.structuredContent;
+	};
+	assert.equal((await request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } })).serverInfo.name, "research-pi");
+	send({ method: "notifications/initialized" });
+	const { tools } = await request("tools/list", {});
+	assert.equal(tools.length, 6);
+	assert.ok(tools.every(tool => tool.inputSchema.required.includes("workspace")));
+	assert.deepEqual(tools.filter(tool => !tool.annotations.readOnlyHint).map(tool => tool.name), ["research_analysis_send"]);
+	const { results } = await data("research_memory_search", { query: "probe" });
+	assert.equal(results.length, 1);
+	const { projectKey, branchId, generation, sessionId, entryId } = results[0];
+	const { result } = await data("research_memory_read", { projectKey, branchId, generation, sessionId, entryId });
+	assert.match(result.entries[0].text, /probe \[REDACTED_API_KEY\]/);
+	assert.deepEqual((await data("research_leader_sessions")).sessions.map(session => session.sessionId), ["leader"]);
+	assert.equal((await data("research_leader_session_tail")).session.sessionId, sessionId);
+	assert.match((await data("research_leader_session_tail", { sessionId })).entries[0].text, /REDACTED/);
+	assert.equal((await call("research_leader_session_tail", { sessionId: "foreign" })).isError, true);
+	assert.equal((await call("research_analysis_context", { workspace: "." })).isError, true);
+	assert.match((await data("research_analysis_context")).context, /research_project_view/);
+	assert.equal((await call("research_analysis_send", { message: "x".repeat(1201) })).isError, true);
+	assert.deepEqual((await readRuntimeSnapshot(runtime)).messages, []);
+	const { message: receipt } = await data("research_analysis_send", { message: "test handoff" });
+	assert.equal((await readRuntimeSnapshot(runtime)).messages[0].id, receipt.id);
+	assert.equal(receipt.from, "analysis:mcp");
+	child.stdin.end();
+	assert.equal((await lines.next()).done, true);
+});

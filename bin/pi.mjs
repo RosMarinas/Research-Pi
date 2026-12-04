@@ -389,6 +389,10 @@ async function main() {
 		if (argv[0] === "stop") { process.stdout.write(`Stopped Research Pi for ${workspace}\n`); return; }
 		return spawnCore([...restartSessionArgs(args, sessionId, { emptyUnpersistedSession: record?.state?.emptyUnpersistedSession === true }), "--resident-runtime"], { background: argv.includes("--background") || !(process.stdin.isTTY && process.stdout.isTTY) });
 	}
+	if (argv[0] === "mcp") {
+		const { serveResearchMcp } = await import("../.pi/lib/research-mcp-server.mjs");
+		return serveResearchMcp(packageJson.version);
+	}
 	if (argv[0] === "branch") return await branchCommand(argv.slice(1));
 	if (argv[0] === "web") return await webCommand(argv.slice(1));
 	if (argv[0] === "watch") {
