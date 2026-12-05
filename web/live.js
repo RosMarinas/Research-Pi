@@ -1,0 +1,1280 @@
+import { mountResearchCards } from "./research-cards.js";
+import { mountFeedNav } from "./feed-nav.js";
+import { starterCards, takeStarter } from "./starter-cards.js";
+import { statusLabel, leaderStatus, isWorking } from "./status.js";
+import { mountIcons, actionIcon } from "./icons.js";
+import { showUsage } from "./usage.js";
+import { mountComposerSize } from "./composer-size.js";
+import { disposeCodeBlocks } from "./code-blocks.js";
+import { waitFor } from "./ui.js";
+import { messages } from "./feed-rows.js";
+import { adoptPaneStyles } from "./pane-styles.js";
+import { createFeedRenderer } from "./feed-render.js";
+import { releaseImages } from "./image-data.js";
+import { createStreamView } from "./stream-view.js";
+import { hasDraft } from "./drafts.js";
+import { api, bridgeStarting, createHostCommand } from "./api.js";
+import { createCommands } from "./commands.js";
+import { createHistory } from "./history.js";
+import { selectSession } from "./resume.js";
+import { setPaneTone } from "./appearance.js";
+import { openModelPanel } from "./models-panel.js";
+import { researchEventRows } from "./research-events.js";
+import { mountPreview } from "./preview.js";
+import { renderMarkdown } from "./render.js";
+import { stage, imageURL, nativeImages } from "./attachments.js";
+
+export function mountConversation(
+  host,
+  { workspace, actorId, paneId, notifyShell, poller, canReveal = true },
+) {
+  const root = host.attachShadow({ mode: "open" });
+  adoptPaneStyles(root);
+  root.append(
+    document.querySelector("#conversation-template").content.cloneNode(true),
+  );
+  mountIcons(root);
+  const $ = (selector) => root.querySelector(selector);
+  const surface = $(".tile-client");
+  const abort = new AbortController(),
+    signal = abort.signal;
+  const getSelection = () => root.getSelection?.() || window.getSelection();
+  const el = (tag, cls = "", text = "") =>
+    Object.assign(document.createElement(tag), {
+      className: cls,
+      textContent: text,
+    });
+  const input = $("textarea"),
+    mode = $("#mode"),
+    feed = $("#feed"),
+    scroll = $("#scroll");
+  const setObservations = mountResearchCards(root, () => project, signal);
+  const refreshNav = mountFeedNav(scroll, feed, signal);
+  const storageKey =
+    paneId === "main" ? "rpi-live-v1" : "rpi-live-pane-" + paneId;
+  const composer = $("#composer");
+  const grip = $("#composer-grip");
+
+  const sizeKey = storageKey + ":composer:" + workspace.id;
+  const { fitComposer, observer } = mountComposerSize(
+    host,
+    composer,
+    input,
+    grip,
+    sizeKey,
+  );
+  const bottom = el("div", "feed-bottom");
+  feed.parentElement.after(bottom);
+  const streamView = createStreamView(feed, bottom, (value) =>
+    renderMarkdown(value, {
+      root,
+      projectId: project.id,
+      cwd: project.cwd,
+      showDiagrams: false,
+    }),
+  );
+  root.addEventListener("pointerdown", () => notifyShell("focus"), true);
+  root.addEventListener("focusin", () => notifyShell("focus"), true);
+  $("#split").onclick = () => notifyShell("split");
+  $(".mobile").onclick = () => notifyShell("menu");
+  const liveEvents = new EventTarget();
+  function layout(data) {
+    surface.toggleAttribute("data-split", data.multiple);
+    $("#projectName").textContent = $("#projectName").title = data.contextName;
+    setPaneTone(data.tone, host);
+    $(".mobile").hidden = !data.drawer;
+  }
+  const memory = JSON.parse(localStorage.getItem(storageKey) || "{}");
+  memory.drafts ??= {};
+  // Empty, read-only panes should never allocate a persistent record.
+  let draftTimer;
+  function save() {
+    clearTimeout(draftTimer);
+    draftTimer = 0;
+    const drafts = Object.fromEntries(
+      Object.entries(memory.drafts).filter(([, d]) => hasDraft(d)),
+    );
+    if (paneId !== "main" && !Object.keys(drafts).length)
+      localStorage.removeItem(storageKey);
+    else
+      localStorage.setItem(storageKey, JSON.stringify({ ...memory, drafts }));
+  }
+  let project,
+    actor = "leader",
+    actorInfo,
+    session,
+    currentKey,
+    epoch = 0,
+    events,
+    timer,
+    selected,
+    catalogSession = null;
+  const liveTools = new Map();
+  let pendingToolPaint = false;
+  let transcriptVersion = "",
+    renderedCount = 0,
+    rendered = new Map(),
+    stateCheckedAt = 0,
+    dialogSignature = "",
+    busy = false,
+    refreshing = false,
+    dirty = false;
+  let commandUI,
+    scopeSignature = "";
+  const builtins = [
+    ["model", "Select model"],
+    ["thinking", "Thinking level"],
+    ["session", "Session info"],
+    ["compact", "Compact context"],
+    ["new", "Start new session in this worktree"],
+    ["resume", "Resume saved session in this worktree"],
+    ["copy", "Copy latest reply"],
+  ].map(([name, description]) => ({ name, description, source: "builtin" }));
+  function notice(message, kind = "info") {
+    const element = $("#notice");
+    delete element.dataset.source;
+    element.dataset.kind = kind;
+    element.textContent = message || "";
+  }
+  const draft = () => (memory.drafts[currentKey] ??= { text: "", quote: null });
+  const name = () =>
+    actor === "leader"
+      ? session?.name && !["Research Pi", "Leader"].includes(session.name)
+        ? session.name
+        : "Leader"
+      : actorInfo?.label || actor;
+  const command = createHostCommand(
+    () => ({ project, actor, session }),
+    poller,
+  );
+  const { messageText, activityKey, isActivity, activityList, messageArticle } =
+    createFeedRenderer({
+      root,
+      el,
+      input,
+      getProject: () => project,
+      name,
+      openActor: id => notifyShell("actor", id),
+      openHistory: (key) => historyUI.open(key),
+      notice,
+      setQuote,
+    });
+  const historyUI = createHistory({
+    surface,
+    input,
+    renderContent: (text, row) =>
+      messageText(
+        text,
+        { root, projectId: project.id, cwd: project.cwd },
+        row.role === "user",
+      ),
+    loadHistory: async () => {
+      if (!currentKey) throw Error("Not connected");
+      if (actor === "leader")
+        return await api(
+          "/api/projects/" +
+            project.id +
+            "/history?session=" +
+            encodeURIComponent(session.sessionId) +
+            "&leaf=" +
+            encodeURIComponent(session.entries?.at(-1)?.id ?? ""),
+        );
+      const view = await command("actor.read", { actorId: actor });
+      return {
+        entries: view.rows.map((row, i) => ({
+          ...row,
+          id: activityKey(row, i),
+          role:
+            row.kind === "user" && row.label && !/^You\b/.test(row.label)
+              ? "activity"
+              : row.kind,
+        })),
+      };
+    },
+    onQuote: (text, row) => setQuote({ key: row.id, text }),
+    onReuse: (text) => {
+      input.value = input.value ? input.value + "\n" + text : text;
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+    },
+  });
+  $("#history").onclick = () => historyUI.open();
+  const closePreview = mountPreview({
+    layoutKey: "rpi-file-layout:" + workspace.id + ":" + paneId,
+    getHistoricalArtifacts: () =>
+      actor === "leader" && session?.sessionId
+        ? api(
+            "/api/projects/" +
+              project.id +
+              "/session-artifacts?session=" +
+              encodeURIComponent(session.sessionId),
+          )
+        : Promise.resolve([]),
+    root,
+    surface,
+    getProject: () => project,
+    api,
+    canReveal,
+  });
+  async function choose(p, id) {
+    if (historyUI.isOpen()) historyUI.close();
+    if (surface.matches(".preview-open, .files-open")) closePreview();
+    const turn = ++epoch;
+
+    clearTimeout(timer);
+    timer = null;
+    poller.cancel(paneId);
+    transcriptVersion = "";
+    project = p;
+    actor = id;
+    currentKey = null;
+    liveTools.clear();
+    actorInfo = null;
+    session = null;
+    catalogSession = null;
+    busy = false;
+    refreshing = false;
+    dirty = false;
+    rendered = new Map();
+    dialogSignature = "";
+    streamView.reset();
+    input.disabled = true;
+    input.value = "";
+    mode.hidden = true;
+    mode.value = "followUp";
+    $(".send").disabled = true;
+    $(".selection").hidden = true;
+    $("#quote").replaceChildren();
+    $("#attachments").replaceChildren();
+    $("#attach").disabled = true;
+    $("#pending").replaceChildren();
+    $("#context").textContent = "";
+    $("#model").textContent = "";
+    scopeSignature = "";
+    commandUI?.updateCommands([]);
+    commandUI?.updateContextUsage(null);
+
+    if (!$("#projectName").title) $("#projectName").textContent = p.name;
+    $("#crumb").textContent = id === "leader" ? "Leader" : id;
+    $("#to").textContent = "";
+    statusLabel($("#status"), "connecting");
+    disposeCodeBlocks(feed);
+    releaseImages(feed);
+    feed.replaceChildren();
+    starters.hidden = true;
+    $("#working").hidden = true;
+    previousStatus = null;
+    notice("");
+
+    if (!p.connected) {
+      statusLabel($("#status"), "offline");
+      $("footer").hidden = true;
+      const start = el("button", "start-offline-chat", p.running ? "Connect to chat" : "Start chat");
+      start.onclick = () => notifyShell("start");
+      feed.append(start);
+      return;
+    }
+    try {
+      events = liveEvents;
+      let eventState;
+      events.addEventListener("changed", (e) => {
+        if (turn !== epoch) return;
+        if (document.hidden) {
+          const changed = JSON.parse(e.data);
+          if (actor === "leader" && changed.sessionId === session?.sessionId) {
+            const status =
+              changed.dialogs?.length || changed.nativePrompt
+                ? "waiting"
+                : changed.idle
+                  ? "ready"
+                  : "running";
+            if (
+              previousStatus &&
+              status !== previousStatus &&
+              status !== "running"
+            )
+              notifyShell("attention");
+            previousStatus = status;
+          }
+          return;
+        }
+        if (actor !== "leader") {
+          const next = JSON.parse(e.data);
+          eventState = next.sessionId && next.ready ? next : undefined;
+        }
+        if (timer) return;
+        timer = setTimeout(() => {
+          timer = null;
+          refresh(turn, false, eventState, true);
+          eventState = undefined;
+        }, 500);
+      });
+      events.addEventListener("notice", (e) => {
+        if (turn !== epoch) return;
+        const payload = JSON.parse(e.data);
+        if (typeof payload === "string") notice(payload);
+        else notice(payload.message, payload.kind);
+      });
+      events.addEventListener("model-error", (e) => {
+        if (turn !== epoch || actor !== "leader") return;
+        notifyShell("attention");
+        notice(JSON.parse(e.data), "error");
+        $("#notice").dataset.source = "model";
+      });
+      events.addEventListener("tool", (e) => {
+        if (turn !== epoch || actor !== "leader" || !session) return;
+        const t = JSON.parse(e.data);
+        if (!t.id) return;
+        const earlier = liveTools.get(t.id);
+        liveTools.set(t.id, {
+          ...earlier,
+          toolCallId: t.id,
+          id: "call-" + t.id,
+          kind: "tool",
+          label: t.tool || earlier?.label,
+          args: t.phase === "running" ? t.args : earlier?.args,
+          phase: t.phase,
+          isError: t.phase === "failed",
+          started: t.phase === "running" ? t.at : earlier?.started,
+          durationMs:
+            t.phase !== "running" && earlier?.started != null
+              ? Math.max(0, t.at - earlier.started)
+              : undefined,
+        });
+        if (liveTools.size > 256)
+          liveTools.delete(liveTools.keys().next().value);
+        pendingToolPaint =
+          document.hidden || !render(leaderRows(session, true));
+      });
+      events.addEventListener("delta", (e) => {
+        if (turn !== epoch || actor !== "leader") return;
+        streamView.append(JSON.parse(e.data));
+      });
+      await refresh(turn);
+    } catch (e) {
+      if (turn === epoch) {
+        notice(e.message, "error");
+        statusLabel($("#status"), "disconnected");
+      }
+    }
+  }
+  const latest = actionIcon(
+    el("button", "jump-latest"),
+    "latest",
+    "Jump to latest",
+  );
+  const unreadCount = el("span", "unread-count");
+  latest.append(unreadCount);
+  latest.hidden = true;
+  $("footer").prepend(latest);
+  let unread = 0;
+  const nearBottom = () =>
+    scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 110;
+  const showLatest = () => {
+    latest.hidden = nearBottom();
+    if (latest.hidden) unread = 0;
+    unreadCount.textContent = unread ? String(unread) : "";
+    latest.title = latest.ariaLabel = unread
+      ? unread + " new messages · Jump to latest"
+      : "Jump to latest";
+  };
+  latest.onclick = () => {
+    scroll.scrollTop = scroll.scrollHeight;
+    showLatest();
+  };
+  scroll.addEventListener("scroll", showLatest, { passive: true, signal });
+  let waitingForSelection = false,
+    previousStatus,
+    actorUsage;
+  const starters = starterCards((prompt) => {
+    input.setRangeText(prompt, input.selectionStart, input.selectionEnd, "end");
+    input.dispatchEvent(new Event("input"));
+    input.focus();
+  });
+  starters.hidden = true;
+  feed.before(starters);
+  function leaderRows(s, fromToolEvent = false) {
+    const rows = messages(s.entries, s.idle === false),
+      seen = new Set();
+    for (const row of rows) {
+      if (!row.toolCallId) continue;
+      seen.add(row.toolCallId);
+      const live = liveTools.get(row.toolCallId);
+      if (!live) continue;
+      if (row.phase === "completed" || row.phase === "failed") {
+        row.durationMs ??= live.durationMs;
+        live.committed = true;
+      } else
+        Object.assign(row, {
+          phase: live.phase,
+          isError: live.isError,
+          durationMs: live.durationMs,
+        });
+    }
+    for (const [id, row] of liveTools)
+      if (!seen.has(id) && !row.committed && (fromToolEvent || !s.idle))
+        rows.push(row);
+      else if (!seen.has(id) && !fromToolEvent && s.idle) liveTools.delete(id);
+    return rows;
+  }
+  function render(rows) {
+    rows = researchEventRows(rows, actor === "leader" ? "Leader" : actorInfo?.label || actor);
+    starters.hidden = actor !== "leader" || rows.length > 0;
+    if (
+      !getSelection().isCollapsed &&
+      feed.contains(getSelection().anchorNode)
+    ) {
+      waitingForSelection = true;
+      return false;
+    }
+    waitingForSelection = false;
+    const atBottom =
+      !rendered.size ||
+      scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 110;
+    const next = new Map(),
+      expanded = new Set(
+        [...feed.querySelectorAll("details[open][id]")].map((d) => d.id),
+      );
+    let cursor = feed.firstElementChild;
+    for (let i = 0; i < rows.length; ) {
+      const start = i,
+        m = rows[i++];
+      if (isActivity(m) && !m.blocks?.some((b) => b.type === "image")) {
+        while (
+          i < rows.length &&
+          isActivity(rows[i]) &&
+          !rows[i].blocks?.some((b) => b.type === "image")
+        )
+          i++;
+      }
+      const group = rows.slice(start, i);
+      const key = activityKey(m, start);
+      let identity = m.kind + ":" + key;
+      if (next.has(identity)) identity += ":" + start;
+      const version = group
+        .map((r) =>
+          r.rowVersion
+            ? [r.rowVersion, r.phase, r.durationMs].join(":")
+            : JSON.stringify(r),
+        )
+        .join("|");
+      const old = rendered.get(identity);
+      const node =
+        old?.version === version
+          ? old.node
+          : isActivity(m)
+            ? activityList(group, start, expanded)
+            : messageArticle(m, key, expanded);
+      if (old && old.node !== node && old.node === cursor)
+        cursor = cursor.nextElementSibling;
+      if (old && old.node !== node) {
+        disposeCodeBlocks(old.node);
+        releaseImages(old.node);
+        old.node.remove();
+      }
+      if (node !== cursor) feed.insertBefore(node, cursor);
+      cursor = node.nextElementSibling;
+      if (!old && rendered.size && start >= renderedCount)
+        node.classList.add("new-message");
+      next.set(identity, { version, node });
+    }
+    for (const [id, old] of rendered)
+      if (!next.has(id)) {
+        disposeCodeBlocks(old.node);
+        releaseImages(old.node);
+        old.node.remove();
+      }
+    if (!atBottom) unread += Math.max(0, rows.length - renderedCount);
+    rendered = next;
+    setObservations(rows);
+    renderedCount = rows.length;
+    if (atBottom) scroll.scrollTop = scroll.scrollHeight;
+    showLatest();
+    refreshNav();
+    return true;
+  }
+  function setQuote(q) {
+    if (!currentKey) return;
+    draft().quote = q;
+    save();
+    showQuote();
+    input.focus();
+  }
+  function showQuote() {
+    drawFiles();
+    const q = $("#quote");
+    q.replaceChildren();
+    if (!draft().quote) return;
+    const clear = el("button", "", "×");
+    actionIcon(clear, "close", "Remove citation");
+    clear.onclick = () => setQuote(null);
+    q.append(el("div", "cite", draft().quote.text), clear);
+  }
+  function showPending() {
+    const items = actor === "leader" ? session.dialogs || [] : [],
+      native = actor === "leader" && session.nativePrompt,
+      key = JSON.stringify([items, native]);
+    if (key === dialogSignature) return;
+    dialogSignature = key;
+    const parent = $("#pending");
+    parent.replaceChildren();
+    const req = items[0];
+    if (!req) {
+      if (native)
+        parent.textContent =
+          (native.title || "Native prompt") + " · Respond in the Pi terminal";
+      return;
+    }
+    parent.append(
+      el("strong", "", req.title),
+      el("div", "", req.message || ""),
+    );
+    let field;
+    if (req.kind === "select") {
+      field = el("select");
+      for (const v of req.options) field.add(new Option(v, v));
+    }
+    if (req.kind === "input") {
+      field = el("input");
+      field.placeholder = req.placeholder || "";
+    }
+    if (field) parent.append(field);
+    for (const cancel of [false, true]) {
+      const b = el("button", "", cancel ? "Cancel" : "Confirm");
+      const gen = epoch;
+      b.onclick = async () => {
+        try {
+          await command("dialog.answer", {
+            id: req.id,
+            value: req.kind === "confirm" ? !cancel : field?.value,
+            cancelled: cancel,
+          });
+          if (gen === epoch) refresh(gen);
+        } catch (e) {
+          if (gen === epoch) notice(e.message, "error");
+        }
+      };
+      parent.append(b);
+    }
+  }
+  async function readSessionState(turn, observation) {
+    try {
+      return await command("state", observation);
+    } catch (error) {
+      if (error.message !== "Project connection changed, please refresh" || turn !== epoch)
+        throw error;
+      const current = (await api("/api/projects")).find(
+        (item) => item.id === project.id,
+      );
+      if (
+        !current?.connected ||
+        current.instance === project.instance ||
+        turn !== epoch
+      )
+        throw error;
+      Object.assign(project, current);
+      return command("state", observation);
+    }
+  }
+  async function refresh(
+    turn = epoch,
+    polling = false,
+    eventState,
+    fromEvent = false,
+  ) {
+    if (turn !== epoch) return;
+    if (refreshing) {
+      dirty = true;
+      return;
+    }
+    refreshing = true;
+    let delay = actor === "leader" ? 12000 : 4500;
+    try {
+      const reuseState =
+        polling &&
+        actor !== "leader" &&
+        session?.ready &&
+        Date.now() - stateCheckedAt < 30000;
+      const observation = {
+        knownTranscript: transcriptVersion,
+        sharedRead: polling || fromEvent || !currentKey,
+      };
+      const [s, view] = await Promise.all([
+        eventState ??
+          (reuseState ? session : readSessionState(turn, observation)),
+        actor === "leader"
+          ? null
+          : command("actor.read", { actorId: actor, ...observation }),
+      ]);
+      if (turn !== epoch) return;
+      const unchanged =
+        (view || s).transcriptVersion === transcriptVersion &&
+        (view ? !view.rows : !s.entries);
+      if (!view && unchanged) s.entries = session?.entries;
+      if (!s.ready || !s.sessionId) throw Error("Host is connecting");
+      if (catalogSession !== s.sessionId) {
+        const catalog = await command("commands");
+        if (turn !== epoch) return;
+        commandUI.updateCommands([
+          ...builtins,
+          ...(catalog || []).filter(
+            (c) => !builtins.some((b) => b.name === c.name),
+          ),
+        ]);
+        catalogSession = s.sessionId;
+      }
+      const idleChanged = session?.idle !== s.idle;
+      session = s;
+      if (["completed", "failed", "cancelled"].includes(view?.job?.status))
+        delay = 15000;
+      if (!reuseState) stateCheckedAt = Date.now();
+      actorInfo = view?.actor;
+      actorUsage = view?.job?.usage;
+      const key = JSON.stringify([
+        project.id,
+        actor,
+        actor === "leader" ? s.sessionId : actor,
+      ]);
+      const switching = currentKey && currentKey !== key;
+      if (switching) liveTools.clear();
+      if (currentKey !== key) {
+        if (draftTimer) save();
+
+        currentKey = key;
+        input.value = draft().text;
+        showQuote();
+        rendered = new Map();
+        commandUI.updateScope({
+          kind: actor === "leader" ? "leader" : "actor",
+          actorId: actor,
+          label: name(),
+        });
+      }
+      input.disabled = false;
+      const prompt = actor === "leader" && takeStarter(project.id, paneId);
+      if (prompt) {
+        input.value = [input.value, prompt].filter(Boolean).join("\n");
+        input.dispatchEvent(new Event("input"));
+        input.focus();
+      }
+
+      $("#attach").disabled = false;
+      $(".send").disabled = busy || !canSend();
+      $("#crumb").textContent = name();
+      $("#to").textContent = "→ " + name();
+      input.dataset.destination = "Message " + name();
+      fitComposer();
+      const status = view?.job?.status || leaderStatus(s);
+      statusLabel($("#status"), status);
+      if (
+        previousStatus &&
+        status !== previousStatus &&
+        ["completed", "failed", "input_required", "waiting", "ready"].includes(
+          status,
+        )
+      )
+        notifyShell("attention");
+      if (previousStatus !== status) {
+        surface.dataset.activity = isWorking(status)
+          ? "running"
+          : status === "failed"
+            ? "failed"
+            : "idle";
+        if (
+          previousStatus &&
+          isWorking(previousStatus) &&
+          ["ready", "completed"].includes(status) &&
+          !matchMedia("(prefers-reduced-motion: reduce)").matches
+        )
+          surface
+            .querySelector("main > header")
+            .animate(
+              [
+                { background: "var(--primary-container)" },
+                { background: "var(--theme-header)" },
+              ],
+              { duration: 420 },
+            );
+      }
+      previousStatus = status;
+      $("#working").hidden = !isWorking(status);
+      mode.hidden = actor !== "leader" || s.idle;
+      showPending();
+      const rows = view
+        ? view.rows
+        : unchanged && !pendingToolPaint && !idleChanged && !waitingForSelection
+          ? null
+          : leaderRows(s);
+      if (rows && view?.job?.status === "failed" && view.job.error) {
+        const text = String(view.job.error);
+        if (
+          !rows.some(
+            (r) => (r.isError || r.kind === "error") && r.text === text,
+          )
+        )
+          rows.push({ kind: "error", text });
+      }
+      const commit = () => {
+        if (turn !== epoch) return;
+        if (switching) {
+          disposeCodeBlocks(feed);
+          releaseImages(feed);
+          feed.replaceChildren();
+          streamView.reset();
+        }
+        if (rows && render(rows)) {
+          pendingToolPaint = false;
+          transcriptVersion = (view || s).transcriptVersion || "";
+        }
+      };
+      if (switching) await transitionSession(commit);
+      else commit();
+      if (turn !== epoch) return;
+      const banner = $("#notice");
+      if (
+        banner.dataset.source === "connection" ||
+        (banner.dataset.source === "model" &&
+          rows?.some((r) => r.error === banner.textContent))
+      )
+        notice("");
+      if (s.idle && !waitingForSelection) {
+        streamView.reset();
+      } else streamView.resume();
+      updateCommands(view);
+    } catch (e) {
+      if (turn === epoch) {
+        const connecting = bridgeStarting(e);
+        if (connecting) delay = 1000;
+        notice(connecting ? "" : e.message, connecting ? "info" : "error");
+        $("#notice").dataset.source = "connection";
+        $("#working").hidden = true;
+        statusLabel(
+          $("#status"),
+          connecting ? "connecting" : "connection_error",
+        );
+        input.disabled = true;
+        $(".send").disabled = true;
+      }
+    } finally {
+      if (turn === epoch) {
+        refreshing = false;
+        poller.cancel(paneId);
+        poller.schedule(
+          paneId,
+          project.id + "/" + actor,
+          () => refresh(turn, true),
+          delay,
+        );
+        if (dirty) {
+          dirty = false;
+          queueMicrotask(() => refresh(turn));
+        }
+      }
+    }
+  }
+  async function transitionSession(commit) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return commit();
+    if (feed.startViewTransition)
+      return feed.startViewTransition(commit).updateCallbackDone;
+    commit();
+    feed.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150 });
+  }
+  function updateCommands(view) {
+    const scope = {
+      kind: actor === "leader" ? "leader" : "actor",
+      actorId: actor,
+      label: name(),
+      busy: !session.idle,
+      nativePrompt: !!session.nativePrompt,
+    };
+    const next = JSON.stringify(scope);
+    if (next !== scopeSignature) {
+      scopeSignature = next;
+      commandUI.updateScope(scope);
+    }
+    const shown =
+      actor === "leader"
+        ? session.model?.id
+        : view?.job?.model || actorInfo?.model;
+    const effort =
+      actor === "leader"
+        ? session.thinking
+        : view?.job?.thinking || actorInfo?.thinking;
+    $("#model").textContent =
+      [shown?.split("/").at(-1) || "Model", effort].filter(Boolean).join(" · ") +
+      " ⌄";
+    $("#model").disabled = false;
+    $("#model").title = "Model & thinking level";
+    const usage = actor === "leader" ? session?.usage : view?.job?.contextUsage;
+    commandUI.updateContextUsage(usage);
+  }
+  input.oninput = () => {
+    if (!currentKey) return;
+    draft().text = input.value;
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(save, 300);
+    $(".send").disabled = busy || !canSend();
+  };
+  let selectionFrame;
+  document.addEventListener(
+    "selectionchange",
+    () => {
+      if (!selectionFrame)
+        selectionFrame = requestAnimationFrame(updateSelection);
+    },
+    { signal },
+  );
+  function updateSelection() {
+    selectionFrame = 0;
+    if (waitingForSelection && getSelection()?.isCollapsed) {
+      waitingForSelection = false;
+      refresh();
+    }
+    streamView.resume();
+    const s = getSelection(),
+      b = $(".selection");
+    b.hidden = true;
+    if (!s.rangeCount || s.isCollapsed) return;
+    const r = s.getRangeAt(0),
+      n = r.commonAncestorContainer;
+    const body = (n.nodeType === 1 ? n : n.parentElement)?.closest(
+      "article:not(.mine) .rich[data-key]",
+    );
+    if (!body || body.getRootNode() !== root) return;
+    selected = { key: body.dataset.key, text: s.toString() };
+    const rect = r.getBoundingClientRect();
+    const bounds = host.getBoundingClientRect();
+    b.style.left =
+      Math.min(host.clientWidth - 86, rect.left - bounds.left) + "px";
+    b.style.top = Math.max(0, rect.top - bounds.top - 34) + "px";
+    b.hidden = false;
+  }
+  $(".selection").onpointerdown = (e) => e.preventDefault();
+  $(".selection").onclick = () => {
+    setQuote(selected);
+    getSelection().removeAllRanges();
+  };
+  const uploads = new Map();
+  function canSend() {
+    return (
+      !!currentKey &&
+      !uploads.get(currentKey) &&
+      (!!input.value.trim() || !!draft().files?.length)
+    );
+  }
+  function drawFiles() {
+    const node = $("#attachments");
+    node.replaceChildren();
+    for (const f of draft().files || []) {
+      const chip = el("span", "attachment");
+      chip.title = f.path;
+      if (f.mime) {
+        const img = el("img");
+        img.src = imageURL(project.id, f.path);
+        img.alt = "";
+        chip.append(img);
+      }
+      chip.append(f.name);
+      const remove = actionIcon(el("button"), "close", "Remove attachment");
+      remove.title = remove.ariaLabel = "Remove " + f.name;
+      remove.onclick = () => {
+        draft().files = draft().files.filter((x) => x.id !== f.id);
+        save();
+        drawFiles();
+        $(".send").disabled = !canSend() || busy;
+      };
+      chip.append(remove);
+      node.append(chip);
+    }
+    if (uploads.get(currentKey)) node.append(el("small", "", "Uploading…"));
+  }
+  async function addFiles(files) {
+    if (!currentKey || input.disabled || !files.length) return;
+    const key = currentKey,
+      target = project.id,
+      d = draft();
+    uploads.set(key, (uploads.get(key) || 0) + 1);
+    drawFiles();
+    $(".send").disabled = true;
+    try {
+      for (const f of files) {
+        const item = await stage(target, f);
+        (d.files ??= []).push(item);
+        save();
+      }
+    } catch (e) {
+      notice(e.message, "error");
+    } finally {
+      uploads.set(key, uploads.get(key) - 1);
+      if (currentKey === key) {
+        drawFiles();
+        $(".send").disabled = busy || !canSend();
+      }
+    }
+  }
+  $("#attach").onclick = () => $("#files").click();
+  $("#files").onchange = (e) => {
+    addFiles([...e.target.files]);
+    e.target.value = "";
+  };
+  const box = $(".box");
+  box.ondragover = (e) => {
+    if (e.dataTransfer.types.includes("Files")) {
+      e.preventDefault();
+      box.classList.add("drag");
+    }
+  };
+  box.ondragleave = () => box.classList.remove("drag");
+  box.ondrop = (e) => {
+    box.classList.remove("drag");
+    if (e.dataTransfer.files.length) {
+      e.preventDefault();
+      addFiles([...e.dataTransfer.files]);
+    }
+  };
+  input.onpaste = (e) => {
+    if (e.clipboardData.files.length) {
+      e.preventDefault();
+      addFiles([...e.clipboardData.files]);
+    }
+  };
+  function fileReferences(files) {
+    return files.length
+      ? "\n\nAttachments (project paths)\n" + files.map((f) => f.path).join("\n")
+      : "";
+  }
+  async function send() {
+    if (!currentKey || input.disabled || busy || !canSend()) return;
+    const key = currentKey,
+      turn = epoch,
+      d = draft(),
+      raw = d.text.trim();
+    const files = [...(d.files || [])],
+      owner = session.sessionId;
+    let method, params;
+    if (raw.startsWith("/")) {
+      await commandUI.submit();
+      return;
+    }
+    const body =
+      (d.quote
+        ? "[Quote " +
+          name() +
+          " · " +
+          d.quote.key +
+          "]\n" +
+          d.quote.text +
+          "\n[End quote]\n\n"
+        : "") +
+      raw +
+      fileReferences(files);
+    if (actor === "leader") {
+      method = "prompt";
+      params = { message: body, behavior: mode.value };
+    } else {
+      method = "actor.send";
+      params = { actorId: actor, body, kind: "notify" };
+    }
+    const payload = JSON.stringify([method, params, session.sessionId]);
+    if (d.pending?.payload !== payload)
+      d.pending = { payload, id: crypto.randomUUID() };
+    save();
+    busy = true;
+    $(".send").disabled = true;
+    notice("");
+    try {
+      if (method === "prompt" && files.some((f) => f.mime)) {
+        params.images = await nativeImages(project.id, files);
+        if (turn !== epoch || owner !== session.sessionId) return;
+      }
+      const result = await command(method, params, d.pending.id);
+      if (turn !== epoch) return;
+      if (
+        memory.drafts[key] === d &&
+        d.text.trim() === raw &&
+        JSON.stringify(d.files || []) === JSON.stringify(files)
+      ) {
+        delete memory.drafts[key];
+        save();
+      }
+      if (turn === epoch) {
+        input.value = draft().text;
+        showQuote();
+        notice(
+          result?.status || "",
+          result?.status === "failed" ? "error" : "info",
+        );
+        await refresh(turn);
+      }
+    } catch (e) {
+      if (turn === epoch) notice(e.message, "error");
+    } finally {
+      if (turn === epoch) {
+        busy = false;
+        $(".send").disabled = input.disabled || !canSend();
+      }
+    }
+  }
+  $(".send").onclick = send;
+  input.onkeydown = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (commandUI.handleKeydown(e)) return;
+    if (
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      !e.isComposing &&
+      e.keyCode !== 229 &&
+      !e.defaultPrevented
+    ) {
+      e.preventDefault();
+      send();
+    }
+  };
+  async function executeSlash(op) {
+    if (!currentKey || busy || input.disabled) return;
+    if (
+      (draft().files?.length || uploads.get(currentKey)) &&
+      !op.fromToolbar &&
+      op.kind !== "actor-message"
+    ) {
+      notice("Send or remove attachments before running a command");
+      return;
+    }
+    if (uploads.get(currentKey)) return;
+    const turn = epoch,
+      key = currentKey,
+      old = input.value,
+      owner = session.sessionId;
+    async function finishSwitch(message) {
+      if (memory.drafts[key]?.text === old) {
+        delete memory.drafts[key];
+        save();
+      }
+      if (turn === epoch) {
+        await refresh(turn);
+        notice(message);
+      }
+    }
+    busy = true;
+    notice("");
+    $(".send").disabled = true;
+    try {
+      if (op.kind === "actor-message") {
+        if (op.actorId !== actor) throw Error("Actor switched");
+        const ref = draft().quote;
+        const body =
+          (ref
+            ? "[Quote " +
+              name() +
+              " · " +
+              ref.key +
+              "]\n" +
+              ref.text +
+              "\n[End quote]\n\n"
+            : "") + op.text;
+        await command("actor.send", {
+          actorId: actor,
+          kind: op.action,
+          body: body + fileReferences(draft().files || []),
+        });
+      } else {
+        if (actor !== "leader") throw Error("This command only applies to Leader");
+        const commandName = op.name || op.action;
+        const arg =
+          op.kind === "semantic-action"
+            ? op.args.trim()
+            : op.command.slice(commandName.length + 1).trim();
+        if (["model", "thinking"].includes(commandName) && !arg) {
+          await showModels();
+        } else if (commandName === "model") {
+          const list = await command("models");
+          if (turn !== epoch) return;
+          const id = arg;
+          if (!id || turn !== epoch) return;
+          if (owner !== session.sessionId) throw Error("Session changed");
+          const m =
+            list.find((x) => x.provider + "/" + x.id === id) ||
+            list.find((x) => x.id === id);
+          if (!m) throw Error("Model unavailable");
+          await command("model.set", { id: m.id, provider: m.provider });
+        } else if (commandName === "thinking") {
+          const level = arg;
+          if (!level || turn !== epoch) return;
+          if (owner !== session.sessionId) throw Error("Session changed");
+          await command("thinking.set", { level });
+        } else if (commandName === "session") {
+          notice(
+            [
+              session.name,
+              session.model?.provider + "/" + session.model?.id,
+              session.thinking,
+              session.sessionId,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          );
+        } else if (commandName === "copy") {
+          const row = messages(session.entries).findLast(
+            (m) => m.kind === "assistant",
+          );
+          if (!row) throw Error("No reply to copy");
+          await navigator.clipboard.writeText(row.text);
+          notice("Copied");
+        } else if (commandName === "resume") {
+          const base = "/api/projects/" + project.id;
+          const sessions = api(base + "/sessions");
+          if (turn !== epoch || session.sessionId !== owner) return;
+          const selected = await selectSession(root, sessions, owner);
+          if (!selected) return;
+          if (turn !== epoch || session.sessionId !== owner)
+            throw Error("Active session changed");
+          notice("Resuming session…");
+          await api(base + "/resume", {
+            instance: project.instance,
+            sessionId: owner,
+            target: selected,
+          });
+          await finishSwitch("Session resumed");
+          return;
+        } else if (commandName === "new") {
+          notice("Starting new session…");
+          try {
+            await command("terminal.command", { command: "/new" });
+          } catch (error) {
+            // A disconnect can lose the acknowledgement after /new was accepted.
+            // Check the new session identity without issuing the command twice.
+            if (error.message !== "Native bridge disconnected") throw error;
+          }
+          const confirmed = await waitFor(
+            async () => {
+              if (turn !== epoch) return true;
+              const next = await readSessionState(turn, {
+                view: "actor",
+              }).catch((e) => {
+                if (!bridgeStarting(e)) throw e;
+                return null;
+              });
+              return !!(
+                next?.ready &&
+                next.sessionId &&
+                next.sessionId !== owner
+              );
+            },
+            { signal, events: liveEvents, interval: 750, timeout: 30000 },
+          );
+          if (turn !== epoch) return;
+          if (!confirmed) throw Error("Host has not confirmed the new session; check connection");
+          await finishSwitch("New session started");
+          return;
+        } else await command("terminal.command", { command: op.command });
+      }
+      if (!op.fromToolbar && turn === epoch && input.value === old) {
+        delete memory.drafts[key];
+        save();
+        input.value = "";
+        showQuote();
+        input.dispatchEvent(new Event("input"));
+      }
+      if (turn === epoch) await refresh(turn);
+    } catch (e) {
+      if (turn === epoch) notice(e.message, "error");
+    } finally {
+      if (turn === epoch) {
+        busy = false;
+        $(".send").disabled = input.disabled || !canSend();
+      }
+    }
+  }
+  commandUI = createCommands({
+    surface,
+    signal,
+    input,
+    picker: $("#picker"),
+    contextMeter: $("#context"),
+    execute: executeSlash,
+    onUnsupported: notice,
+    onError: (e) => notice(e.message, "error"),
+  });
+  async function showModels(focusWindow = false) {
+    if (!session) return;
+    const turn = epoch,
+      owner = session.sessionId;
+    await openModelPanel({
+      root,
+      project,
+      session,
+      role: actorInfo?.role || "leader",
+      hostEvents: liveEvents,
+      focusWindow,
+      api,
+      command,
+      valid: () => turn === epoch && owner === session?.sessionId,
+      refresh: () => refresh(turn),
+    }).catch((e) => notice(e.message, "error"));
+  }
+  $("#model").onclick = () => showModels();
+  $("#context").onclick = () =>
+    session &&
+    showUsage(
+      root,
+      session,
+      actor,
+      () => showModels(true),
+      actorUsage,
+      () =>
+        api(
+          "/api/projects/" +
+            project.id +
+            "/usage?session=" +
+            encodeURIComponent(session.sessionId),
+        ),
+    );
+  const flushDraft = () => {
+    if (draftTimer) save();
+  };
+  window.addEventListener("pagehide", flushDraft, { signal });
+  document.addEventListener(
+    "visibilitychange",
+    () => {
+      if (document.hidden) flushDraft();
+    },
+    { signal },
+  );
+  choose({ ...workspace }, actorId).catch((error) =>
+    notice(error.message, "error"),
+  );
+  return {
+    layout,
+    openFiles: closePreview.openFiles,
+    openFile(ref) {
+      const [, path, line, end] = ref.match(/^(.*?)(?:#L(\d+)(?:-L?(\d+))?)?$/);
+      const link = el("a");
+      link.dataset.projectFile = path;
+      link.href = "#";
+      if (line) {
+        link.dataset.line = line;
+        link.dataset.lineEnd = end || line;
+      }
+      surface.append(link);
+      link.click();
+      link.remove();
+    },
+    event(type, data) {
+      liveEvents.dispatchEvent(new MessageEvent(type, { data }));
+    },
+    dispose() {
+      flushDraft();
+      epoch++;
+      poller.cancel(paneId);
+      clearTimeout(timer);
+      cancelAnimationFrame(selectionFrame);
+      observer.disconnect();
+      abort.abort();
+      closePreview.dispose();
+      streamView.dispose();
+      for (const dialog of root.querySelectorAll("dialog[open]"))
+        dialog.close();
+      releaseImages(root);
+    },
+  };
+}

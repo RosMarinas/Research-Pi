@@ -390,6 +390,10 @@ async function main() {
 		return spawnCore([...restartSessionArgs(args, sessionId, { emptyUnpersistedSession: record?.state?.emptyUnpersistedSession === true }), "--resident-runtime"], { background: argv.includes("--background") || !(process.stdin.isTTY && process.stdout.isTTY) });
 	}
 	if (argv[0] === "branch") return await branchCommand(argv.slice(1));
+	if (argv[0] === "ui") {
+		const { runUiCommand } = await import("../web/ui-cli.mjs");
+		return await runUiCommand(argv.slice(1));
+	}
 	if (argv[0] === "web") return await webCommand(argv.slice(1));
 	if (argv[0] === "watch") {
 		const { runSubagentWatch } = await import("../.pi/lib/subagent-watch-ui.mjs");

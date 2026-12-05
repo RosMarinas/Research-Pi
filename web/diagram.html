@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+      }
+      #drawing {
+        width: 100%;
+        text-align: center;
+      }
+      #drawing > svg {
+        display: block;
+        width: 100%;
+        height: auto;
+        margin: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="drawing"></div>
+    <script defer src="./vendor/mermaid-12.4.1.min.js"></script>
+    <script defer src="./diagram-frame.js"></script>
+  </body>
+</html>

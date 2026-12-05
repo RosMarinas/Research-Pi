@@ -18,6 +18,8 @@ node_modules
 .pi/subagents/
 .pi/runtime/
 .pi/web/
+.pi/web-ui/
+web/.local/
 .pi/capabilities/
 .pi/context-artifacts/
 /tmp/pi/

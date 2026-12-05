@@ -1,0 +1,1201 @@
+import { timelineBar, drawNetwork } from "./runtime-graph.js";
+import { starterCards, stageStarter } from "./starter-cards.js";
+import { createSidebar } from "./sidebar.js";
+import { subscribeWorkspace } from "./workspace-events.js";
+import { statusLabel } from "./status.js";
+import { mountQuickJump } from "./quick-jump.js";
+import { skeleton } from "./ui.js";
+import { createPanePoller } from "./pane-poll.js";
+import { removeLegacyEmptyPanes } from "./drafts.js";
+import { api, bridgeStarting } from "./api.js";
+import { mountExperimentHistory } from "./experiment-history.js";
+import { mountAppearance, assignTones } from "./appearance.js";
+import { leaf, leaves, change, insert, geometry, dropSide, splitHandle, describeHandle, placeBounds as bounds } from "./tiles.js";
+import { icon, mountIcons } from "./icons.js";
+mountIcons(document);
+const $ = (s) => document.querySelector(s);
+const make = (tag, cls, text) => {
+  const node = document.createElement(tag);
+  node.className = cls;
+  if (text) {
+    node.textContent = text;
+    icon(node, text);
+  }
+  return node;
+};
+const runtimePane = "@runtime";
+const runtimeCache = new Map();
+const runtimeReads = new Set();
+const paintedRuntime = new WeakMap();
+const store = "rpi-workspace-layout-v1";
+const { known: oldKnown, ...saved } = JSON.parse(
+  localStorage.getItem(store) || '{"layouts":{},"known":{}}',
+);
+const {
+  projects: legacyProjects,
+  actors: legacyActors,
+  project: legacyProject,
+} = JSON.parse(localStorage.getItem("rpi-live-v1") || "{}");
+const inventoryKey = "rpi-known-worktrees-v1";
+const known = {
+  ...legacyProjects,
+  ...oldKnown,
+  ...JSON.parse(localStorage.getItem(inventoryKey) || "{}"),
+};
+let stream;
+let project,
+  projects = [],
+  actors = [],
+  state,
+  gesture = null,
+  revision = 0,
+  lastView;
+const quickJump = mountQuickJump({
+  trees: () => projects,
+  current: () => project,
+  name: contextName,
+  roster: readRoster,
+  sessions: (p) => api("/api/projects/" + p.id + "/sessions"),
+  open: (p, actor) => (actor ? openTile(p, actor) : switchProject(p)),
+  resume: async (p, target) => {
+    const base = "/api/projects/" + p.id;
+    const { result } = await api(base + "/command", {
+      id: crypto.randomUUID(),
+      instance: p.instance,
+      method: "state",
+      params: {},
+    });
+    if (result.sessionId !== target)
+      await api(base + "/resume", {
+        instance: p.instance,
+        sessionId: result.sessionId,
+        target,
+      });
+    openTile(p, "leader");
+  },
+});
+const poller = createPanePoller();
+const frames = new Map(),
+  handles = new Map();
+function write() {
+  const recent = JSON.parse(localStorage.getItem(store) || "{}");
+  saved.layouts = { ...saved.layouts, ...recent.layouts };
+  if (project && state) saved.layouts[project.id] = state;
+  localStorage.setItem(store, JSON.stringify(saved));
+}
+mountAppearance();
+const shell = $("#app");
+shell.classList.add("workspace-shell");
+const sidebarKey = "rpi-sidebar-v1";
+const sidebar = JSON.parse(
+  localStorage.getItem(sidebarKey) || '{"width":240,"hidden":false}',
+);
+function needsMenu() {
+  return innerWidth <= 700 || sidebar.hidden;
+}
+function sidebarMax() {
+  return Math.max(172, Math.min(innerWidth - 80, 560));
+}
+function applySidebar() {
+  shell.style.setProperty(
+    "--sidebar-width",
+    Math.min(sidebar.width, sidebarMax()) + "px",
+  );
+  shell.classList.toggle("sidebar-hidden", sidebar.hidden);
+  shell.querySelector("aside").inert = sidebar.hidden && innerWidth > 700;
+  $("#sidebar-grip").setAttribute(
+    "aria-valuenow",
+    String(Math.round(sidebar.width)),
+  );
+}
+function toggleSidebar() {
+  if (innerWidth <= 700) document.body.classList.toggle("open");
+  else {
+    sidebar.hidden = !sidebar.hidden;
+    applySidebar();
+    localStorage.setItem(sidebarKey, JSON.stringify(sidebar));
+  }
+  draw();
+}
+$("#hide-sidebar").onclick = toggleSidebar;
+const grip = make("div", "");
+grip.id = "sidebar-grip";
+grip.tabIndex = 0;
+grip.role = "separator";
+grip.setAttribute("aria-label", "Sidebar width");
+grip.setAttribute("aria-orientation", "vertical");
+shell.append(grip);
+let resizeStart = null;
+const endSidebarResize = () => {
+  if (!resizeStart) return;
+  resizeStart = null;
+  shell.classList.remove("resize-sidebar");
+  localStorage.setItem(sidebarKey, JSON.stringify(sidebar));
+};
+grip.onpointerdown = (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  resizeStart = { x: e.clientX, w: grip.getBoundingClientRect().left + 4 };
+  grip.setPointerCapture(e.pointerId);
+  shell.classList.add("resize-sidebar");
+};
+grip.onpointermove = (e) => {
+  if (resizeStart) {
+    sidebar.width = Math.min(
+      sidebarMax(),
+      Math.max(172, resizeStart.w + e.clientX - resizeStart.x),
+    );
+    applySidebar();
+  }
+};
+grip.onpointerup = endSidebarResize;
+grip.onpointercancel = endSidebarResize;
+grip.onkeydown = (e) => {
+  if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  e.preventDefault();
+  sidebar.width = Math.max(
+    172,
+    Math.min(sidebarMax(), sidebar.width + (e.key === "ArrowLeft" ? -16 : 16)),
+  );
+  applySidebar();
+  localStorage.setItem(sidebarKey, JSON.stringify(sidebar));
+};
+grip.ondblclick = () => {
+  sidebar.width = 240;
+  applySidebar();
+  localStorage.setItem(sidebarKey, JSON.stringify(sidebar));
+};
+applySidebar();
+window.addEventListener("resize", applySidebar);
+window.addEventListener("keydown", (e) => {
+  if (
+    (e.metaKey || e.ctrlKey) &&
+    e.key.toLowerCase() === "b" &&
+    !e.altKey &&
+    !e.shiftKey
+  ) {
+    e.preventDefault();
+    toggleSidebar();
+  }
+});
+const board = make("section", "tile-board"),
+  canvas = make("div", "tile-canvas"),
+  hint = make("div", "tile-hint");
+hint.hidden = true;
+canvas.append(hint);
+board.append(canvas);
+$("main").replaceWith(board);
+const title = (id) =>
+  id === runtimePane
+    ? "Runtime"
+    : id === "leader"
+      ? "Leader"
+      : actors.find((a) => a.id === id)?.label || id;
+async function discover() {
+  projects = await api("/api/worktrees");
+  const discoveredGroups = new Set(projects.map((p) => p.projectKey)),
+    ids = new Set(projects.map((p) => p.id));
+  for (const p of projects)
+    known[p.id] = {
+      ...p,
+      connected: false,
+      running: false,
+      instance: undefined,
+    };
+  if (oldKnown && !localStorage.getItem(inventoryKey)) removeLegacyEmptyPanes();
+  localStorage.setItem(
+    inventoryKey,
+    JSON.stringify({
+      ...JSON.parse(localStorage.getItem(inventoryKey) || "{}"),
+      ...known,
+    }),
+  );
+  // Keep offline projects visible, while Git remains authoritative for registered trees of a discovered project.
+  projects.push(
+    ...Object.values(known).filter(
+      (p) => !ids.has(p.id) && !discoveredGroups.has(p.projectKey),
+    ),
+  );
+  write();
+}
+function activate(id) {
+  if (!frames.has(id) || state.active === id) return;
+  state.active = id;
+  write();
+  for (const [k, f] of frames)
+    f.parentElement.classList.toggle("focused", k === id);
+  nav();
+}
+function animateLayout(change) {
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return change();
+  const before = new Map(
+    [...frames].map(([id, f]) => [
+      id,
+      { content: f, rect: f.parentElement.getBoundingClientRect() },
+    ]),
+  );
+  change();
+  for (const [id, f] of frames) {
+    const node = f.parentElement,
+      old = before.get(id)?.rect,
+      now = node.getBoundingClientRect();
+    if (!now.width || !now.height) continue;
+    const from = old
+      ? {
+          opacity: before.get(id).content === f ? 1 : 0,
+          transformOrigin: "0 0",
+          transform: `translate(${old.x - now.x}px,${old.y - now.y}px) scale(${old.width / now.width},${old.height / now.height})`,
+        }
+      : { opacity: 0 };
+    node.animate([from, { transform: "none", opacity: 1 }], {
+      duration: 160,
+      easing: "ease-out",
+    });
+  }
+}
+function place(id, side, actor) {
+  if (!state || !leaves(state.tree).some((n) => n.id === id)) return;
+  const next = insert(state.tree, id, side, actor);
+  state.tree = next.tree;
+  state.active = next.selected;
+  write();
+  animateLayout(draw);
+  nav();
+}
+function closePane(id) {
+  if (!state.tree.axis) return;
+  state.tree = change(state.tree, id, () => null);
+  if (id !== "main")
+    localStorage.removeItem("rpi-live-pane-" + id + ":composer:" + project.id);
+  if (state.active === id) state.active = leaves(state.tree)[0].id;
+  write();
+  animateLayout(draw);
+  nav();
+}
+function openTile(p, actor, source) {
+  if (p !== project) switchProject(p);
+  const existing = leaves(state.tree).find((n) => n.actor === actor);
+  if (existing) {
+    activate(existing.id);
+    frames.get(existing.id)?.focus();
+  } else place(source || state.active, "center", actor);
+  document.body.classList.remove("open");
+}
+async function readRuntime(p) {
+  if (
+    runtimeReads.has(p.id) ||
+    Date.now() - (runtimeCache.get(p.id)?.checked || 0) < 4500
+  )
+    return;
+  runtimeReads.add(p.id);
+  let data;
+  try {
+    data = { rows: await api("/api/worktrees/" + p.id + "/runtime") };
+  } catch (err) {
+    data = { error: err.message };
+  } finally {
+    runtimeReads.delete(p.id);
+  }
+  const signature = JSON.stringify(data);
+  const previous = runtimeCache.get(p.id);
+  if (previous?.signature === signature) {
+    previous.checked = Date.now();
+    return;
+  }
+  runtimeCache.set(p.id, { ...data, signature, checked: Date.now() });
+  if (project === p) {
+    for (const panel of canvas.querySelectorAll(".runtime-pane"))
+      paintRuntime(panel);
+    const badge = document.querySelector(
+      ".runtime-entry[data-tree='" + p.id + "']",
+    );
+    if (badge) runtimeBadge(badge, p);
+  }
+}
+function runtimeBadge(button, p) {
+  const count = runtimeCache
+    .get(p.id)
+    ?.rows?.filter((r) => r.group === "user").length;
+  button.textContent = count ? "◉ " + count : "◉";
+  button.title =
+    treeName(p) + " · Runtime" + (count ? " · " + count + " awaiting reply" : "");
+  button.setAttribute("aria-label", button.title);
+}
+function makeRuntime(id) {
+  const panel = make("section", "tile-frame runtime-pane");
+  panel.dataset.pane = id;
+  panel.tabIndex = -1;
+  panel.addEventListener("pointerdown", () => activate(id), true);
+  panel.addEventListener("focusin", () => activate(id));
+  const header = make("header", "");
+  const menu = make("button", "runtime-menu", "☰");
+  menu.title = "Project sidebar";
+  menu.onclick = toggleSidebar;
+  const heading = make("strong", "", "Runtime");
+  heading.title = contextName(project) + " · Drag to split";
+  bindDrag(heading, runtimePane);
+  header.append(menu, heading);
+  const tabs = make("div", "runtime-tabs");
+  const history = make("button", "", "Experiments");
+  const agents = make("button", "runtime-agents-tab", "Subagent");
+  const experiments = make("div", "experiment-history");
+  const body = make("div", "runtime-body");
+  const p = project;
+  const load = mountExperimentHistory(
+    experiments,
+    () => api("/api/worktrees/" + p.id + "/experiments"),
+    {
+      project: p,
+      openFile: (path) => {
+        const existing = leaves(state.tree).find((n) => n.actor === "leader");
+        if (!existing) place(id, "right", "leader");
+        const frame = frames.get(existing?.id || state.active);
+        if (frame?.client) frame.client.openFile(path);
+        else if (frame) frame.pendingFile = path;
+      },
+    },
+  );
+  const time = make("button", "", "Timeline"),
+    lanes = make("div", "runtime-timeline");
+  lanes.hidden = true;
+  const topology = make("button", "", "Graph");
+  let version = 0;
+  topology.onclick = async () => {
+    const turn = ++version;
+    lanes.hidden = false;
+    body.hidden = experiments.hidden = true;
+    for (const b of [history, agents, time, topology])
+      b.setAttribute("aria-pressed", String(b === topology));
+    skeleton(lanes);
+    try {
+      const graph = await api("/api/worktrees/" + p.id + "/topology");
+      if (turn === version && panel.isConnected)
+        drawNetwork(lanes, graph, (id) =>
+          openTile(
+            p,
+            id === "research-leader" ? "leader" : id,
+            panel.dataset.pane,
+          ),
+        );
+    } catch (e) {
+      if (turn === version) lanes.textContent = e.message;
+    }
+  };
+  time.onclick = async () => {
+    const turn = ++version;
+    body.hidden = experiments.hidden = true;
+    lanes.hidden = false;
+    for (const b of [agents, history, time, topology])
+      b.setAttribute("aria-pressed", String(b === time));
+    skeleton(lanes);
+    try {
+      const rows = await api("/api/worktrees/" + p.id + "/timeline");
+      if (turn !== version || !panel.isConnected) return;
+      lanes.replaceChildren();
+      if (!rows.length) {
+        lanes.textContent = "No timeline events";
+        return;
+      }
+      for (const r of rows) {
+        const row = make("details", "timeline-row"),
+          head = make("summary", "", r.label),
+          bar = timelineBar(r.events);
+        head.append(bar);
+        row.append(head);
+        row.ontoggle = () => {
+          if (row.open && row.children.length === 1)
+            for (const e of r.events)
+              row.append(
+                make(
+                  "small",
+                  "",
+                  new Date(e.at).toLocaleString() + " · " + e.label,
+                ),
+              );
+        };
+        lanes.append(row);
+      }
+    } catch (e) {
+      if (turn === version) lanes.textContent = e.message;
+    }
+  };
+  function show(experimentTab) {
+    version++;
+    lanes.hidden = true;
+    time.setAttribute("aria-pressed", "false");
+    topology.setAttribute("aria-pressed", "false");
+    history.setAttribute("aria-pressed", String(experimentTab));
+    agents.setAttribute("aria-pressed", String(!experimentTab));
+    experiments.hidden = !experimentTab;
+    body.hidden = experimentTab;
+    if (experimentTab) load();
+    else {
+      paintRuntime(panel);
+      readRuntime(p);
+    }
+  }
+  history.onclick = () => show(true);
+  agents.onclick = () => show(false);
+  tabs.append(history, agents, time, topology);
+  panel.append(header, tabs, experiments, body, lanes);
+  show(true);
+  return panel;
+}
+function paintRuntime(panel) {
+  const id = panel.dataset.pane;
+  panel.querySelector(".runtime-menu").hidden = !needsMenu();
+  const data = runtimeCache.get(project.id);
+  panel.querySelector(".runtime-agents-tab").textContent =
+    "Subagent" + (data?.rows?.length ? " · " + data.rows.length : "");
+  const body = panel.querySelector(".runtime-body");
+  if (
+    body.hidden ||
+    (paintedRuntime.has(panel) && paintedRuntime.get(panel) === data)
+  )
+    return;
+  paintedRuntime.set(panel, data);
+  body.replaceChildren();
+  if (!project.connected)
+    body.append(make("small", "", "Host offline · Recent snapshot"));
+  if (!data || data.error || !data.rows.length) {
+    body.append(
+      make(
+        "p",
+        data?.error ? "runtime-error" : "",
+        !data ? "Loading…" : data.error || "No active subagents",
+      ),
+    );
+    return;
+  }
+  for (const [group, label] of [
+    ["user", "Waiting for you"],
+    ["waiting", "Waiting"],
+    ["running", "Running"],
+  ]) {
+    const rows = data.rows.filter((row) => row.group === group);
+    if (!rows.length) continue;
+    body.append(make("h3", "", label + " · " + rows.length));
+    for (const row of rows) {
+      const button = make("button", "runtime-actor");
+      button.dataset.actor = row.id;
+      const status = make("small", "actor-status");
+      statusLabel(status, row.group === "user" ? "user" : row.status);
+      button.append(status);
+      button.append(make("span", "", row.label));
+      if (row.detail && row.detail !== row.label)
+        button.append(make("small", "", row.detail));
+      button.title = "Open " + row.label;
+      if (project.connected) bindDrag(button, row.id);
+      button.onclick = async () => {
+        const p = project;
+        if (p.connected) return openTile(p, row.id, id);
+        button.disabled = true;
+        try {
+          const result = await api("/api/open", { cwd: p.cwd });
+          if (p !== project) return;
+          await discover();
+          if (p !== project) return;
+          const live = projects.find((tree) => tree.id === result.id);
+          if (!live) throw Error("Project is not connected");
+          project = null;
+          switchProject(live);
+          openTile(live, row.id);
+        } catch (err) {
+          body.append(make("p", "runtime-error", err.message));
+        } finally {
+          button.disabled = false;
+        }
+      };
+      body.append(button);
+    }
+  }
+}
+function mountPane(id, content) {
+  const pane = make("div", "workspace-pane");
+  const close = make("button", "pane-close", "×");
+  close.type = "button";
+  close.title = "Close pane";
+  close.setAttribute("aria-label", close.title);
+  close.onclick = () => closePane(id);
+  content.dataset.pane = id;
+  pane.append(content, close);
+  canvas.append(pane);
+  frames.set(id, content);
+}
+function removePane(content) {
+  content.client?.dispose();
+  content.parentElement.remove();
+}
+const baseTitle = document.title,
+  attention = new Set();
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    attention.clear();
+    document.title = baseTitle;
+  }
+});
+function markAttention(p, id) {
+  if (!document.hidden || p !== project) return;
+  attention.add(p.id + ":" + id);
+  document.title = "(" + attention.size + ") " + baseTitle;
+}
+function mountChat(content, node) {
+  const workspace = project;
+  const notifyShell = (action, actorId) => {
+    if (!content.isConnected || workspace !== project) return;
+    if (action === "attention" && document.hidden) {
+      markAttention(workspace, node.actor);
+    }
+    if (action === "actor") {
+      const target = actorId === "research-leader" ? "leader" : actorId;
+      if (target === "leader" || actors.some(a => a.id === target)) openTile(workspace, target, node.id);
+    }
+    if (action === "start") openDialog(workspace.cwd);
+    if (action === "focus") activate(node.id);
+    if (action === "menu") toggleSidebar();
+    if (action === "split")
+      place(
+        node.id,
+        "right",
+        actors.find((a) => a.id !== node.actor)?.id || "leader",
+      );
+  };
+  const load = () =>
+    import("./live.js")
+      .then(({ mountConversation }) => {
+        if (!content.isConnected) return;
+        content.client = mountConversation(content, {
+          workspace,
+          actorId: node.actor,
+          paneId: node.id,
+          notifyShell,
+          poller,
+          canReveal: sessionInfo?.localCapabilities?.revealInFinder !== false,
+        });
+        content.client.layout(content.layout);
+        if (browsingOffline && state.active === node.id) content.client.openFiles();
+        if (content.pendingFile) {
+          content.client.openFile(content.pendingFile);
+          delete content.pendingFile;
+        }
+      })
+      .catch((error) => {
+        if (!content.isConnected) return;
+        const retry = make("button", "", "Reload");
+        retry.onclick = () => {
+          removePane(content);
+          frames.delete(node.id);
+          draw();
+        };
+        const surface = content.shadowRoot || content;
+        surface.replaceChildren(
+          make("p", "runtime-error", error.message),
+          retry,
+        );
+      });
+  load();
+}
+let browsingOffline = false;
+function draw() {
+  if (!state || !project) return;
+  if (
+    !project.connected && !browsingOffline &&
+    !leaves(state.tree).some((n) => n.actor === runtimePane)
+  ) {
+    frames.forEach(removePane);
+    handles.forEach(node => { node.dispose(); node.remove(); });
+    frames.clear();
+    handles.clear();
+    lastView = null;
+    const p = project;
+    const start = make(
+      "button",
+      "",
+      (p.running ? "Connect " : "Start ") + treeName(p) + " Leader",
+    );
+    start.onclick = () => openDialog(p.cwd);
+    const browse = make("button", "", "Files");
+    browse.onclick = () => {
+      browsingOffline = true;
+      $("#workspace-error").replaceChildren();
+      draw();
+    };
+    $("#workspace-error").replaceChildren(start, browse);
+    return;
+  }
+  if (assignTones(leaves(state.tree))) write();
+  lastView = geometry(state.tree, board.clientWidth, board.clientHeight);
+  Object.assign(canvas.style, {
+    width: lastView.w + "px",
+    height: lastView.h + "px",
+  });
+  for (const [id, node] of frames)
+    if (!lastView.panes.some((r) => r.n.id === id)) {
+      removePane(node);
+      frames.delete(id);
+    }
+  for (const [id, node] of handles)
+    if (!lastView.bars.some((r) => r.n.id === id)) {
+      node.dispose();
+      node.remove();
+      handles.delete(id);
+    }
+  for (const r of lastView.panes) {
+    let f = frames.get(r.n.id);
+    const isRuntime = r.n.actor === runtimePane;
+    if (
+      f &&
+      (f.classList.contains("runtime-pane") !== isRuntime ||
+        (!isRuntime && f.dataset.actor !== r.n.actor))
+    ) {
+      removePane(f);
+      frames.delete(r.n.id);
+      f = null;
+    }
+    if (!f) {
+      f = isRuntime
+        ? makeRuntime(r.n.id)
+        : make("section", "tile-frame conversation");
+      f.dataset.actor = r.n.actor;
+      f.tabIndex = -1;
+      mountPane(r.n.id, f);
+      if (!isRuntime) mountChat(f, r.n);
+    }
+    const pane = f.parentElement;
+    pane.classList.toggle("focused", state.active === r.n.id);
+    pane.toggleAttribute("data-split", !!state.tree.axis);
+    bounds(pane, r);
+    if (isRuntime) {
+      $("#workspace-error")?.replaceChildren();
+      paintRuntime(f);
+      if (!runtimeCache.has(project.id)) readRuntime(project);
+      continue;
+    }
+    const layoutKey = [
+      !!state.tree.axis,
+      needsMenu(),
+      r.n.tone,
+      document.documentElement.dataset.palette,
+      document.documentElement.dataset.mode,
+    ].join(":");
+    if (f.dataset.layout !== layoutKey) {
+      f.dataset.layout = layoutKey;
+      f.layout = {
+        multiple: !!state.tree.axis,
+        drawer: needsMenu(),
+        tone: r.n.actor === "leader" ? null : r.n.tone,
+        contextName: contextName(project),
+      };
+      f.client?.layout(f.layout);
+    }
+    f.title = title(r.n.actor);
+  }
+  for (const r of lastView.bars) {
+    let bar = handles.get(r.n.id);
+    if (!bar) {
+      bar = splitHandle(canvas, () => lastView?.bars.find(b => b.n.id === r.n.id),
+        (ratio, persist) => resize(r.n.id, ratio, persist), "Resize pane");
+      bar.dataset.id = r.n.id;
+      handles.set(r.n.id, bar);
+      canvas.append(bar);
+    }
+    describeHandle(bar, r);
+  }
+}
+function resize(id, ratio, persist) {
+  const r = lastView.bars.find((b) => b.n.id === id);
+  if (!r) return;
+  r.n.ratio = Math.min(r.max / r.size, Math.max(r.min / r.size, ratio));
+  draw();
+  if (persist) write();
+}
+function hit(x, y) {
+  const rect = canvas.getBoundingClientRect(),
+    cx = x - rect.left,
+    cy = y - rect.top;
+  const r = lastView?.panes.find(
+    (r) => cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h,
+  );
+  if (!r) return;
+  const side = dropSide(
+    { left: rect.left + r.x, top: rect.top + r.y, width: r.w, height: r.h },
+    x,
+    y,
+  );
+  return { r, side };
+}
+let hintPosition;
+function mark(target) {
+  const position = target && target.r.n.id + ":" + target.side;
+  if (hintPosition === position) return;
+  hintPosition = position;
+  const previous = !hint.hidden && hint.getBoundingClientRect();
+  hint.hidden = !target;
+  if (!target) return;
+  const { r, side } = target;
+  const box = { ...r };
+  if (side === "left" || side === "right") {
+    box.w /= 2;
+    if (side === "right") box.x += box.w;
+  }
+  if (side === "top" || side === "bottom") {
+    box.h /= 2;
+    if (side === "bottom") box.y += box.h;
+  }
+  hint.style.width = box.w + "px";
+  hint.style.height = box.h + "px";
+  hint.style.transform = `translate(${box.x}px,${box.y}px)`;
+  if (previous && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const next = hint.getBoundingClientRect();
+    hint.animate(
+      [
+        {
+          transformOrigin: "0 0",
+          transform: `translate(${box.x + previous.left - next.left}px,${box.y + previous.top - next.top}px) scale(${previous.width / box.w},${previous.height / box.h})`,
+        },
+        { transform: hint.style.transform },
+      ],
+      { duration: 100, easing: "ease-out" },
+    );
+  }
+  hint.textContent = {
+    left: "Split left",
+    right: "Split right",
+    top: "Split top",
+    bottom: "Split bottom",
+    center: "Replace conversation",
+  }[side];
+}
+function finish() {
+  gesture = null;
+  mark(null);
+  canvas.classList.remove("interacting");
+}
+window.addEventListener("pointermove", (e) => {
+  if (!gesture || gesture.pointer !== e.pointerId) return;
+  if (
+    !gesture.started &&
+    Math.hypot(e.clientX - gesture.x, e.clientY - gesture.y) < 5
+  )
+    return;
+  if (gesture.owner !== project) {
+    const drag = gesture;
+    shell.setPointerCapture(e.pointerId);
+    switchProject(drag.owner);
+    gesture = drag;
+    if (!project.connected && !lastView) {
+      place(state.active, "center", runtimePane);
+    }
+  }
+  gesture.started = true;
+  shell.setPointerCapture(e.pointerId);
+  canvas.classList.add("interacting");
+  document.body.classList.remove("open");
+  mark(hit(e.clientX, e.clientY));
+});
+window.addEventListener("pointerup", (e) => {
+  if (!gesture || e.pointerId !== gesture.pointer) return;
+  const g = gesture;
+  finish();
+  if (!g.started) return;
+  const t = hit(e.clientX, e.clientY);
+  if (t) place(t.r.n.id, t.side, g.actor);
+  window.addEventListener(
+    "click",
+    (e) => {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    },
+    { capture: true, once: true, signal: AbortSignal.timeout(150) },
+  );
+});
+window.addEventListener("pointercancel", () => {
+  finish();
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && gesture) finish();
+});
+const expandedRepos = new Set(),
+  disclosures = new Map();
+function actorListState(id) {
+  if (!disclosures.has(id))
+    disclosures.set(id, {
+      open: false,
+      all: false,
+      query: "",
+      rows: [],
+      error: "",
+      loading: false,
+    });
+  return disclosures.get(id);
+}
+function treeName(p) {
+  return p.main ? "main" : p.name;
+}
+function contextName(p) {
+  return [p.projectName || p.name, treeName(p)].join(" / ");
+}
+function bindDrag(b, id, owner = project) {
+  b.draggable = true;
+  b.ondragstart = (e) => e.preventDefault();
+  b.onpointerdown = (e) => {
+    if (e.isPrimary && e.button === 0) {
+      gesture = {
+        kind: "drag",
+        pointer: e.pointerId,
+        actor: id,
+        owner,
+        x: e.clientX,
+        y: e.clientY,
+        started: false,
+      };
+      b.setPointerCapture(e.pointerId);
+    }
+  };
+}
+const nav = createSidebar({
+  getWorkspace: () => ({ projects, project, actors, state }),
+  $,
+  make,
+  expandedRepos,
+  saved,
+  switchProject,
+  actorListState,
+  treeName,
+  activate,
+  frames,
+  place,
+  bindDrag,
+  runtimeBadge,
+  openTile,
+  runtimePane,
+  readRoster,
+});
+async function readRoster(p) {
+  const cached = actorListState(p.id);
+  if (cached.instance === p.instance && Date.now() - cached.checked < 4500)
+    return cached.rows;
+  const { result } = await api("/api/projects/" + p.id + "/command", {
+    id: crypto.randomUUID(),
+    instance: p.instance,
+    method: "actors",
+    params: { view: "sidebar" },
+  });
+  cached.rows = result || [];
+  cached.instance = p.instance;
+  cached.checked = Date.now();
+  return cached.rows;
+}
+async function refreshActors() {
+  if (!project?.connected) return;
+  const p = project,
+    seq = revision;
+  try {
+    const roster = await readRoster(p);
+    if (
+      seq === revision &&
+      (actorListState(p.id).error ||
+        JSON.stringify(actors) !== JSON.stringify(roster))
+    ) {
+      actorListState(p.id).error = "";
+      actors = roster;
+      nav();
+      draw();
+    }
+  } catch (err) {
+    if (seq === revision) {
+      const items = actorListState(p.id);
+      items.error = bridgeStarting(err) ? "Connecting…" : err.message;
+      if (items.open) nav();
+    }
+  }
+}
+function switchProject(p) {
+  if (p.id === project?.id) {
+    document.body.classList.remove("open");
+    return;
+  }
+  finish();
+  stream?.close();
+  revision++;
+  browsingOffline = false;
+  project = p;
+  expandedRepos.add(p.projectKey || p.id);
+  actors = [];
+  document.body.classList.remove("open");
+  // Changing worktrees disposes the previous subscriptions and pane instances.
+  frames.forEach(removePane);
+  frames.clear();
+  shell.classList.toggle("workspace-live", !!p.connected);
+  handles.forEach(f => { f.dispose(); f.remove(); });
+  handles.clear();
+  lastView = null;
+  Object.assign(
+    saved.layouts,
+    JSON.parse(localStorage.getItem(store) || "{}").layouts,
+  );
+  state = saved.layouts[p.id] ??= {
+    tree: leaf(legacyActors?.[p.id] || "leader", "main"),
+    active: "main",
+  };
+  (saved.lastTree ??= {})[p.projectKey || p.id] = p.id;
+  saved.project = p.id;
+  write();
+  nav();
+  $("#workspace-error").replaceChildren();
+  draw();
+  if (!p.connected) {
+    return;
+  }
+  refreshActors();
+  readRuntime(p);
+  stream = subscribeWorkspace(
+    p,
+    frames,
+    () => project,
+    readRoster,
+    (id) => markAttention(p, id),
+  );
+}
+const folderDialog = $("#openProject"),
+  folderInput = folderDialog.querySelector("input"),
+  browse = $("#browse-folder");
+let dialogGeneration = 0;
+folderDialog.addEventListener("close", () => {
+  dialogGeneration++;
+  folderDialog.classList.remove("drag-folder");
+});
+async function browseFolder() {
+  const generation = dialogGeneration;
+  browse.disabled = true;
+  try {
+    const picked = await api("/api/choose-folder", {});
+    if (!folderDialog.open || generation !== dialogGeneration) return;
+    if (picked.path) {
+      folderInput.value = picked.path;
+      folderDialog
+        .querySelector("form")
+        .requestSubmit(folderDialog.querySelector('[type="submit"]'));
+    } else if (!picked.available) {
+      $("#openError").textContent = "Drop a folder or enter directory path";
+      folderInput.focus();
+    }
+  } catch (e) {
+    if (folderDialog.open && generation === dialogGeneration)
+      $("#openError").textContent = e.message;
+  } finally {
+    browse.disabled = false;
+  }
+}
+function openDialog(path = "", starter = "") {
+  folderDialog.dataset.starter = starter;
+  folderInput.value = path;
+  $("#openError").textContent = "";
+  folderDialog.showModal();
+  if (!path && !browse.hidden) browseFolder();
+}
+browse.onclick = browseFolder;
+folderDialog.ondragover = (e) => {
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+  folderDialog.classList.add("drag-folder");
+};
+folderDialog.ondragleave = (e) => {
+  if (!folderDialog.contains(e.relatedTarget))
+    folderDialog.classList.remove("drag-folder");
+};
+folderDialog.ondrop = async (e) => {
+  e.preventDefault();
+  folderDialog.classList.remove("drag-folder");
+  $("#openError").textContent = "";
+  const dt = e.dataTransfer,
+    entry = dt.items[0]?.webkitGetAsEntry?.(),
+    name = entry?.name || dt.files[0]?.name;
+  if (entry?.isFile || dt.files.length > 1) {
+    $("#openError").textContent = "Drop a single folder";
+    return;
+  }
+  let path =
+    dt
+      .getData("text/uri-list")
+      .split(/\r?\n/)
+      .find((s) => s && !s.startsWith("#")) || dt.getData("text/plain").trim();
+  const generation = dialogGeneration;
+  try {
+    if (path.startsWith("file:")) {
+      const u = new URL(path);
+      path =
+        u.hostname && u.hostname !== "localhost"
+          ? ""
+          : decodeURIComponent(u.pathname);
+    }
+    if (!path.startsWith("/") && name)
+      path = (await api("/api/dropped-folder", { name })).path || "";
+    if (!folderDialog.open || generation !== dialogGeneration) return;
+    if (!path.startsWith("/")) {
+      folderInput.value = "";
+      $("#openError").textContent =
+        "The browser only provided the folder name; click Choose folder or enter the path";
+      return;
+    }
+    folderInput.value = path;
+    folderInput.focus();
+  } catch (err) {
+    if (generation === dialogGeneration)
+      $("#openError").textContent = err.message;
+  }
+};
+$("#add").onclick = () => openDialog();
+$("#cancelOpen").onclick = () => $("#openProject").close();
+$("#shade").onclick = () => document.body.classList.remove("open");
+$("#openProject form").onsubmit = async (e) => {
+  e.preventDefault();
+  const submit =
+    e.submitter || e.currentTarget.querySelector('[type="submit"]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  try {
+    const { id } = await api("/api/open", {
+      cwd: $("#openProject input").value.trim(),
+    });
+    await discover();
+    $("#openProject").close();
+    project = null;
+    const opened = projects.find((p) => p.id === id);
+    switchProject(opened);
+    if (folderDialog.dataset.starter) {
+      openTile(opened, "leader");
+      stageStarter(id, state.active, folderDialog.dataset.starter);
+    }
+  } catch (err) {
+    $("#openError").textContent = err.message;
+  } finally {
+    submit.disabled = false;
+  }
+};
+new ResizeObserver(draw).observe(board);
+window.addEventListener("rpi-theme-change", draw);
+function pollWorkspace(id, delay, run) {
+  const tick = () => {
+    run();
+    poller.schedule(id, id, tick, delay);
+  };
+  poller.schedule(id, id, tick, delay);
+}
+pollWorkspace("workspace-roster", 20000, () => {
+  refreshActors();
+  if (
+    project &&
+    (project.connected || canvas.querySelector(".runtime-pane")) &&
+    !canvas.querySelector(".runtime-body:not([hidden])")
+  )
+    readRuntime(project);
+});
+pollWorkspace("workspace-runtime", 5000, () => {
+  if (project && canvas.querySelector(".runtime-body:not([hidden])"))
+    readRuntime(project);
+});
+const restore = make("button", "", "☰");
+restore.id = "restore-sidebar";
+restore.setAttribute("aria-label", "Expand sidebar");
+restore.title = "Expand sidebar";
+restore.onclick = toggleSidebar;
+board.append(restore);
+const error = make("div", "");
+error.id = "workspace-error";
+board.append(error);
+
+let sessionInfo = {
+  remote: false,
+  localCapabilities: { folderPicker: true, revealInFinder: true },
+};
+function applyCapabilities() {
+  const canPick = sessionInfo?.localCapabilities?.folderPicker !== false;
+  browse.hidden = !canPick;
+  if (!canPick) folderInput.placeholder = "Enter absolute project path";
+}
+async function ensureSession() {
+  const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const hashToken = hashParams.get("token");
+  if (hashToken) {
+    history.replaceState(null, "", location.pathname + location.search);
+    await api("/api/login", { token: hashToken });
+  }
+  try {
+    sessionInfo = await api("/api/session-info");
+    applyCapabilities();
+    return true;
+  } catch (err) {
+    if (err.status !== 401) throw err;
+    if (["127.0.0.1", "localhost"].includes(location.hostname)) {
+      await api("/api/local-session", {}, false);
+      sessionInfo = await api("/api/session-info");
+      applyCapabilities();
+      return true;
+    }
+    return false;
+  }
+}
+async function bootWorkspace() {
+  await discover();
+  const p =
+    projects.find((x) => x.id === (saved.project || legacyProject)) ||
+    projects.find((x) => x.connected) ||
+    projects[0];
+  if (p) switchProject(p);
+  else {
+    nav();
+    document.body.classList.add("open");
+    const start = make("button", "", "Open project"),
+      jump = make("button", "", "Find session · ⌘K");
+    start.onclick = () => openDialog();
+    jump.onclick = quickJump;
+    error.replaceChildren(
+      start,
+      jump,
+      starterCards((text) => openDialog("", text)),
+    );
+  }
+}
+function renderRemoteAuth() {
+  const form = make("form", "remote-auth-card");
+  const title = make("strong", "", "Sign in to Research Pi");
+  const hintText = make(
+    "p",
+    "",
+    "Open the #token=... URL printed by ./run-pi.sh ui status, or paste the access token below.",
+  );
+  const inputToken = make("input", "");
+  inputToken.type = "password";
+  inputToken.placeholder = "Access token";
+  inputToken.autocomplete = "current-password";
+  inputToken.required = true;
+  const submit = make("button", "", "Sign in");
+  submit.type = "submit";
+  const authErr = make("small", "remote-auth-error", "");
+  form.append(title, hintText, inputToken, submit, authErr);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    submit.disabled = true;
+    authErr.textContent = "";
+    try {
+      await api("/api/login", { token: inputToken.value.trim() });
+      sessionInfo = await api("/api/session-info");
+      applyCapabilities();
+      error.replaceChildren();
+      await bootWorkspace();
+    } catch (err) {
+      authErr.textContent = err.message;
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  error.replaceChildren(form);
+}
+
+try {
+  if (await ensureSession()) await bootWorkspace();
+  else renderRemoteAuth();
+} catch (err) {
+  error.textContent = err.message;
+}

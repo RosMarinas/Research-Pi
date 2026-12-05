@@ -9,6 +9,7 @@ const require = createRequire(import.meta.url);
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json" };
 const secretEquals = (a, b) => typeof a === "string" && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const fail = (status, message) => Object.assign(new Error(message), { status });
+const refreshReads = new Set(["actors", "actor.read", "models", "commands", "runtime", "state"]);
 const MAX_BODY = 8 * 1024 * 1024;
 
 export async function createWebGateway({ port = 8787, publicOrigin, tailscaleLogin, assetsRoot, command, terminal, token = randomBytes(32).toString("base64url") }) {
@@ -85,7 +86,8 @@ export async function createWebGateway({ port = 8787, publicOrigin, tailscaleLog
 		// Only retain settled requests; never evict an in-flight request.
 		promise.finally(() => {
 			const entry = calls.get(input.id);
-			if (entry) entry.settled = true;
+			if (input.transientRead === true && refreshReads.has(input.method)) calls.delete(input.id);
+			else if (entry) entry.settled = true;
 			if (calls.size > 512) for (const [id, entry] of calls) {
 				if (entry.settled) calls.delete(id);
 				if (calls.size <= 384) break;

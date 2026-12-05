@@ -1,0 +1,35 @@
+// @ts-check
+const states = {
+  connecting: ["neutral", "Connecting…"],
+  disconnected: ["neutral", "Disconnected"],
+  offline: ["neutral", "Gateway disabled"],
+  connection_error: ["error", "Connection error"],
+  starting: ["running", "Starting"],
+  running: ["running", "Running"],
+  cancelling: ["running", "Cancelling"],
+  waiting: ["waiting", "Waiting"],
+  input_required: ["waiting", "Needs input"],
+  user: ["waiting", "Waiting for you"],
+  completed: ["done", "Completed"],
+  failed: ["error", "Failed"],
+  cancelled: ["done", "Cancelled"],
+  ready: ["done", "Ready"],
+};
+/** @param {HTMLElement} node @param {string} status */
+export function statusLabel(node, status) {
+  const [kind, label] = states[status] || ["neutral", status || ""];
+  node.dataset.state = kind;
+  node.textContent = label;
+}
+
+/** @param {{idle?:boolean,dialogs?:unknown[],nativePrompt?:unknown,entries?:{message?:{stopReason?:string}}[]}} session */
+export function leaderStatus(session) {
+  if (session.dialogs?.length || session.nativePrompt) return "input_required";
+  if (session.idle === false) return "running";
+  return session.entries?.at(-1)?.message?.stopReason === "error"
+    ? "failed"
+    : "ready";
+}
+export function isWorking(status) {
+  return states[status]?.[0] === "running";
+}
