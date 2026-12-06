@@ -10,7 +10,7 @@ import { removeLegacyEmptyPanes } from "./drafts.js";
 import { api, bridgeStarting } from "./api.js";
 import { mountExperimentHistory } from "./experiment-history.js";
 import { mountAppearance, assignTones } from "./appearance.js";
-import { leaf, leaves, change, insert, geometry, dropSide, splitHandle, describeHandle, placeBounds as bounds } from "./tiles.js";
+import { leaf, leaves, change, insert, moveLeaf, geometry, dropSide, splitHandle, describeHandle, placeBounds as bounds } from "./tiles.js";
 import { icon, mountIcons } from "./icons.js";
 mountIcons(document);
 const $ = (s) => document.querySelector(s);
@@ -333,7 +333,7 @@ function makeRuntime(id) {
   menu.onclick = toggleSidebar;
   const heading = make("strong", "", "Runtime");
   heading.title = contextName(project) + " · Drag to split";
-  bindDrag(heading, runtimePane);
+  bindDrag(header, runtimePane, project, id);
   header.append(menu, heading);
   const tabs = make("div", "runtime-tabs");
   const history = make("button", "", "Experiments");
@@ -572,6 +572,7 @@ function mountChat(content, node) {
           poller,
           canReveal: sessionInfo?.localCapabilities?.revealInFinder !== false,
         });
+        bindDrag(content.shadowRoot.querySelector("main > header"), node.actor, workspace, node.id);
         content.client.layout(content.layout);
         if (browsingOffline && state.active === node.id) content.client.openFiles();
         if (content.pendingFile) {
@@ -763,7 +764,7 @@ function mark(target) {
     right: "Split right",
     top: "Split top",
     bottom: "Split bottom",
-    center: "Replace conversation",
+    center: gesture?.source ? "Swap panes" : "Replace conversation",
   }[side];
 }
 function finish() {
@@ -791,7 +792,8 @@ window.addEventListener("pointermove", (e) => {
   shell.setPointerCapture(e.pointerId);
   canvas.classList.add("interacting");
   document.body.classList.remove("open");
-  mark(hit(e.clientX, e.clientY));
+  const target = hit(e.clientX, e.clientY);
+  mark(target?.r.n.id === gesture.source ? null : target);
 });
 window.addEventListener("pointerup", (e) => {
   if (!gesture || e.pointerId !== gesture.pointer) return;
@@ -799,7 +801,15 @@ window.addEventListener("pointerup", (e) => {
   finish();
   if (!g.started) return;
   const t = hit(e.clientX, e.clientY);
-  if (t) place(t.r.n.id, t.side, g.actor);
+  if (t && g.source && g.source !== t.r.n.id) {
+    state.tree = moveLeaf(state.tree, g.source, t.r.n.id, t.side);
+    state.active = g.source;
+    write();
+    animateLayout(draw);
+    nav();
+  } else if (t && !g.source) {
+    place(t.r.n.id, t.side, g.actor);
+  }
   window.addEventListener(
     "click",
     (e) => {
@@ -835,13 +845,21 @@ function treeName(p) {
 function contextName(p) {
   return [p.projectName || p.name, treeName(p)].join(" / ");
 }
-function bindDrag(b, id, owner = project) {
-  b.draggable = true;
-  b.ondragstart = (e) => e.preventDefault();
+function bindDrag(b, id, owner = project, source = null) {
+  if (source) {
+    b.classList.add("pane-move-handle");
+    b.title = "Drag to move pane · drop in center to swap";
+  } else {
+    b.draggable = true;
+    b.ondragstart = (e) => e.preventDefault();
+  }
   b.onpointerdown = (e) => {
+    // Buttons and the inner file-layout title have their own gestures.
+    if (source && (!state?.tree.axis || e.target.closest("button, a, input, select, [draggable=true]"))) return;
     if (e.isPrimary && e.button === 0) {
       gesture = {
         kind: "drag",
+        source,
         pointer: e.pointerId,
         actor: id,
         owner,

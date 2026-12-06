@@ -838,6 +838,12 @@
   #models-panel .apply:disabled {
     opacity: 0.4;
   }
+  .pane-move-handle {
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+  }
+  .pane-move-handle:active { cursor: grabbing; }
   .actor[draggable] {
     cursor: grab;
     user-select: none;
