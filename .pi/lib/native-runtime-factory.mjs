@@ -8,6 +8,7 @@ import { initTheme, setThemeJsonValidator } from "../../node_modules/@earendil-w
 import { validateThemeJson } from "../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme-schema.js";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/trust-manager.js";
 import { processFileArguments } from "../../node_modules/@earendil-works/pi-coding-agent/dist/cli/file-processor.js";
+import { installAcpContextUsage } from "./acp-context-usage.mjs";
 import { buildInitialMessage } from "../../node_modules/@earendil-works/pi-coding-agent/dist/cli/initial-message.js";
 import { openLazySession, discoverSessionHeaders } from "./lazy-session-history.mjs";
 import { runtimeMemoryExtension } from "./runtime-memory.mjs";
@@ -36,6 +37,7 @@ export async function createResearchSessionRuntime({ args, cwd, agentDir, sessio
 		const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent,
 			model: sessionStartEvent ? undefined : model ?? resolved.model, thinkingLevel: sessionStartEvent ? undefined : parsed.thinking ?? resolved.thinkingLevel,
 			scopedModels, tools: parsed.tools, excludeTools: parsed.excludeTools, noTools: parsed.noTools ? "all" : parsed.noBuiltinTools ? "builtin" : undefined });
+		installAcpContextUsage(created.session);
 		initTheme(services.settingsManager.getTheme(), false);
 		return { ...created, services, diagnostics: services.diagnostics };
 	};

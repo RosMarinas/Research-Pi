@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	buildSessionProjection,
 	convertToLlm,
+	estimateTokens,
 	serializeConversation,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -26,6 +27,12 @@ import { DEFAULT_WORKSTREAM_ID, resolveSessionWorkstream } from "../lib/research
 
 import { reserveRuntimeCompaction } from "../lib/runtime-compaction-gate.mjs";
 
+import { acpContextUsage } from "../lib/acp-context-usage.mjs";
+
+function contextUsage(ctx: ExtensionContext) {
+	return ctx.sessionManager?.buildSessionProjection ? acpContextUsage(ctx) ?? ctx.getContextUsage() : ctx.getContextUsage();
+}
+
 function fileLists(fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> }) {
 	const modified = new Set([...fileOps.written, ...fileOps.edited]);
 	return {
@@ -43,7 +50,13 @@ export default function (pi: ExtensionAPI) {
 	let compactTimer: ReturnType<typeof setTimeout> | undefined;
 	let scheduledCompaction: "soft" | "hard" | undefined;
 
-	pi.on("session_start", () => {
+	const markAcpEstimate = (ctx: ExtensionContext, provider?: string) => {
+		if (ctx.hasUI) ctx.ui.setStatus("acp-context-estimate", provider === "antigravity-acp" ? "ACP context: estimated" : undefined);
+	};
+	pi.on("model_select", (event, ctx) => markAcpEstimate(ctx, event.model.provider));
+
+	pi.on("session_start", (_event, ctx) => {
+		markAcpEstimate(ctx, ctx.model?.provider);
 		if (compactTimer) clearTimeout(compactTimer);
 		compactTimer = undefined;
 		releaseCompaction?.();
@@ -68,7 +81,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", (_event, ctx) => {
-		const usage = ctx.getContextUsage();
+		const usage = contextUsage(ctx);
 		const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
 		if (compactionRunning) return;
 		if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
@@ -111,7 +124,7 @@ export default function (pi: ExtensionAPI) {
 			scheduledCompaction = undefined;
 			// A native ACP compaction or model switch can lower context pressure
 			// after a tool turn scheduled this request. Use the settled context.
-			const usage = ctx.getContextUsage();
+			const usage = contextUsage(ctx);
 			const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
 			if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
 				finish();
@@ -130,6 +143,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
+		const acpUsage = acpContextUsage(ctx);
+		if (acpUsage) event.preparation.tokensBefore = acpUsage.tokens;
 		if (!ctx.model) {
 			ctx.ui.notify("Research compaction could not resolve the active model; falling back to Pi compaction.", "warning");
 			return;
