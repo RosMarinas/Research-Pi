@@ -116,7 +116,9 @@ For GPT subscription use, `/login openai-codex` keeps the existing Codex route. 
       },
       "retry": {
         "enabled": true,
-        "maxRetries": 2,
+        "maxRetries": 6,
+        "baseDelayMs": 2000,
+        "maxAgentDelayMs": 30000,
         "provider": {
           "maxRetries": 0,
           "maxRetryDelayMs": 30000
@@ -138,7 +140,9 @@ Research Pi bundles and explicitly loads `pi-token-speed` 0.11.0 by default. The
 
 In the terminal UI, TPS and TTFT occupy a separate performance row below the editor. Narrow terminals wrap the measurements instead of clipping TTFT. This row does not share the native extension-status line with task descriptions. Runtime status omits the project ID, and worker status shows counts, waiting/cancelling state, heartbeat and the latest failure or incomplete outcome. Job IDs, task names, models and activity details remain in the Runtime Dock and `/watch`. Local tool status keeps the tool name, count, duration and failure state; the tool card retains its arguments and result.
 
-Research Pi explicitly loads `builtin:codemode` and `builtin:tool-search`. The Leader and Pi child runners keep installed extensions enabled, including provider packages such as `pi-antigravity-acp-provider`; neither adds `--no-extensions` by default. Codemode is enabled by default; the `on` mode retains direct tool calls as well. MCP and llama.cpp remain opt-in (`-e builtin:mcp` or `-e builtin:llama.cpp`). Analysis Sessions keep their read-only tool allowlist and do not expose codemode's model operations.
+Research Pi explicitly loads `builtin:codemode` `builtin:tool-search`, and `builtin:mcp`. The Leader and Pi child runners keep installed extensions enabled, including provider packages such as `pi-antigravity-acp-provider`; neither adds `--no-extensions` by default. Codemode is enabled by default; the `on` mode retains direct tool calls as well. MCP connects servers configured in `<agentDir>/mcp.json` and trusted project `.pi/mcp.json`; use `--no-mcp` to disable it for one run. llama.cpp remains opt-in (`-e builtin:llama.cpp`). Analysis Sessions keep their read-only tool allowlist and do not expose codemode's model operations.
+
+Retryable failures such as `fetch failed` use Pi Core's existing capped exponential backoff: up to six retries after the initial attempt, waiting 2, 4, 8, 16, 30 and 30 seconds (90 seconds total). Request execution time is additional, so this is not a 90-second overall deadline. Provider-level retries remain disabled to avoid multiplying attempts. This policy applies to Pi Core sessions, not the separate Codex or Antigravity backends. Restart the Runtime after changing it.
 
 ## Subagent runners
 
@@ -342,7 +346,11 @@ The DeepSeek V4 Pro anchor is no longer in the default extension loadout. Its ex
 
 ## Skills, UI and diagnostics
 
+`resources.providerExtensions` lists trusted provider extension files loaded by both the Leader and new Pi subagents. The default is an empty list. To opt in, add the installed extension path, for example `~/.local/share/research-pi/acp-provider/npm/node_modules/pi-antigravity-acp-provider/extensions/index.ts`; missing paths are skipped, and an empty list disables them. Install the provider separately, restart the project Runtime with `pi restart`, then use `/login` and select Google Antigravity (ACP). Choose backend `pi` for a subagent using an `antigravity-acp/` model. Provider-native tools follow the provider's own permission policy; `/antigravity-acp permissions default` enables prompts.
+
 Research Pi uses Pi's `--no-skills`, loads the packaged `research-briefing`, `research-project-management`, `experiment-systems-optimization`, and `research-html` skills, and then loads the external allowlist in `resources.skills`. Missing external paths are skipped. One-off `--skill` and explicitly trusted `--extension` paths remain available.
+
+To add a skill to an existing session, install its directory containing `SKILL.md`, add that directory to `resources.skills` in the effective Research Pi config, then run `/reload` while the Leader is idle. The configuration extension re-reads this allowlist during resource discovery, so newly added paths do not require a Host restart. Skills already passed as startup `--skill` arguments remain in that Host's loadout; restart the Host to remove those paths. Invoke a loaded skill with `/skill:<name>` or ask for it by name, for example `/skill:humanizer-zh` followed by the Chinese text to edit.
 
 Three Research Pi palettes are bundled:
 
@@ -358,7 +366,7 @@ Pi Core's `dark` and `light` remain available. Persist a Research Pi theme with 
     "density": "balanced",
     "runtimeStrip": "auto",
     "configPanelRows": 8,
-    "web": { "mode": "off", "persistent": true, "port": 0, "httpsPort": 8443 }
+    "web": { "mode": "local", "persistent": true, "port": 0, "httpsPort": 8443 }
   },
   "diagnostics": {
     "trace": false,
@@ -371,7 +379,9 @@ Pi Core's `dark` and `light` remain available. Persist a Research Pi theme with 
 
 The Runtime Dock updates only when its semantic state changes. A separate one-line footer pulse updates once per second while a worker can run. The pulse uses the worker lease, not elapsed wall time. `live` means the lease is fresh; `stale` means no fresh heartbeat was observed. An `input_required` job stops the pulse and shows a waiting state. Heartbeat samples are UI-only. They are not written to the Runtime ledger or model context.
 
-`pi config web tailscale` opts into automatic private Web access on interactive launches; `local` limits it to this computer and `off` disables automatic access. With `persistent=true`, each workspace has one background Pi and desktop terminals attach to it. Closing a terminal leaves it running; `pi web status` prints the private pairing URL and `pi web stop` stops it. Port 0 lets the OS choose a local port; HTTPS starts at `httpsPort` and skips occupied Serve/Funnel ports unless explicitly pinned on the command line. See [mobile access](mobile-web.md).
+Ordinary `pi` launches now default to full access, a resident Native Runtime and local Web access. Running `pi` again attaches to the existing Runtime without changing its permissions. `pi restart` stops the workspace's Runtime, waits for it to exit, then starts the updated code and restores its current Session. It interrupts current model/subagent work; it does not replay unfinished tasks automatically. `pi restart --background` restarts without attaching a terminal. `pi stop` stops the Runtime and Web gateway. Closing a terminal only detaches it.
+
+Use `--no-full-access` for project-bound permissions, `--no-web` to disable Web for a launch, or `--no-resident-runtime --no-web` for a standalone terminal. Analysis remains read-only. Print/RPC, help and version invocations do not start a resident host by default. Existing explicit Web configuration is respected; `pi config web local` enables the new local default on an older installation. `pi config web tailscale` enables private mobile access; no Tailscale exposure is enabled by default. `pi web stop` stops only the gateway when using Native Runtime; use `pi stop` to stop everything. Port 0 lets the OS choose a local port; HTTPS starts at `httpsPort` and skips occupied Serve/Funnel ports unless explicitly pinned. See [mobile access](mobile-web.md).
 
 `diagnostics.trace` enables sensitive prompt/tool tracing. `diagnostics.codexSqliteLogs` restores Codex App Server TRACE/DEBUG SQLite logging. Both default to false because they can cause substantial disk writes and should only be enabled briefly for diagnosis.
 
@@ -408,6 +418,8 @@ In the TUI:
 This is sufficient for an ordinary route check. Long-context continuation, compact quality and cache behavior are best judged during real project use.
 
 ### Ending Actor participation
+
+Codex worker heartbeat freshness is separate from process liveness. A stale heartbeat with a live local process retains the active job and its write claims; mailbox delivery waits for the heartbeat to recover. A confirmed exit without a final record still requires reconciliation if execution may have produced side effects. Only disappearance outcomes can recover automatically, and only when a newer heartbeat carries the same worker-instance identity; explicit cancellation, reconciled outcomes and completed results are not reopened. This does not restart a worker or replay an experiment. Network reconnection remains the backend's responsibility.
 
 A completed turn leaves its Actor available for follow-up. `cancel` stops execution; `release_resources` manages Codex resource claims. Neither retires an Actor.
 
@@ -470,6 +482,14 @@ Generation-aware Memory now uses `memory/memory-v5.sqlite`, separate from v4 ind
 ### Offline legacy handoff
 
 `pi branch migrate --keep <name> --fresh-workspace <path> --fresh-name <name> --session <id>` previews adoption of legacy research history by the current workspace and a clean start for its sibling. Add `--apply` only after the relevant Native Hosts have stopped and all Runtime work and ownership have settled. The migration records immutable backups and a source checksum, preserves the retained Session ID, seals the old ledger, and gives each workspace its own branch. Other historical/Analysis transcripts are admitted lazily rather than rewritten while open. See the Runtime guide for recovery and provenance details.
+
+### Antigravity ACP context accounting
+
+ACP prompt token usage may aggregate several internal model calls. Research Pi preserves that usage for accounting but uses the retained Pi transcript estimate for the context footer, native automatic threshold checks and Research compaction scheduling. `ACP context: estimated` identifies this source; it is not a server-measured context occupancy and does not include hidden ACP state. Cache-read tokens remain part of usage accounting; they are not simply subtracted to estimate context.
+
+Below the context threshold, native automatic compaction is filtered before `compaction_start`, rather than cancelled in `session_before_compact`. Above the threshold, automatic compaction remains enabled. Explicit overflow/length recovery with retry and manual `/compact` remain available. ACP compaction `tokensBefore` uses the same retained-transcript estimate. Other providers keep the native accounting behavior.
+
+The adapter uses the compaction entry points when available in the pinned Pi Core; run `node --test tests/acp-context-usage.test.mjs tests/runtime-compaction-scheduling.test.mjs` when upgrading Pi. Server-measured occupancy remains unavailable until the ACP provider exposes an independent, current context measurement; cumulative prompt usage must not be substituted for it.
 
 ## Expose Research Pi to a local MCP client
 
