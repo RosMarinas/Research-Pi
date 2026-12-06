@@ -1,11 +1,11 @@
 import { openVsCodeTerminal } from "./vscode-terminal.mjs";
 import { captureTerminalContext, launchTerminal, terminalCommand } from "./terminal-launcher.mjs";
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { CodexActivityCursor } from "./codex-activity.mjs";
-import { publicSubagentText } from "./subagent-activity.mjs";
+import { directedMessageText, publicSubagentText } from "./subagent-activity.mjs";
 import { readCodexJob, publicJobView } from "./codex-jobs.mjs";
 import { queueSubagentMessage } from "./runtime-subagents.mjs";
 import { runtimeActorRetired, readRuntimeSnapshot, resolveResearchRuntime, resolveRuntimeActor, runtimeActorBackend, runtimeActorTarget, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
@@ -54,9 +54,21 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		let events = [];
 		if (jobId && /^[a-zA-Z0-9-]+$/.test(jobId)) {
 			if (!cursors.has(jobId)) cursors.set(jobId, new CodexActivityCursor(join(stateRoot, backend === "codex" ? "codex/jobs" : "subagents", jobId, "events.jsonl")));
-			events = await cursors.get(jobId).poll();
+			const cursor = cursors.get(jobId);
+			events = await cursor.poll();
+			// Old journals erased the initial dispatch when its text mentioned e.g. "token".
+			// Recover only that first turn from this job's saved task, never a follow-up.
+			const initial = events.find(e => e.category === "message" && e.source === RESEARCH_LEADER_ACTOR_ID
+				&& e.turn === 1 && !e.messageId && e.text === "[protected content]");
+			if (initial && backend === "pi" && cursor.taskLookupStamp !== stamp) {
+				cursor.taskLookupStamp = stamp;
+				const stored = await readFile(join(stateRoot, "subagents", jobId, "result.json"), "utf8")
+					.then(JSON.parse).catch(() => null);
+				if (stored?.task) initial.text = directedMessageText(stored.task);
+			}
 		}
-		const messages = snapshot.messages.filter((message) => message.to === actor.id || (message.from === actor.id && message.type !== "result")).slice(-80);
+		const messages = snapshot.messages.filter((message) => message.to === actor.id || (message.from === actor.id && message.type !== "result")).slice(-80)
+			.map(message => ({ ...message, body: directedMessageText(message.body, message.metadata?.secret) }));
 		return { actor, job, events, messages, actors, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
 	};
 	const send = async (actor, body, type = "notify") => {
@@ -70,7 +82,8 @@ export function subagentWatchTranscript(view) {
 	const rows = [];
 	const tools = new Map();
 	for (const event of view.events) {
-		const text = publicSubagentText(event.text ?? event.summary ?? "");
+		const text = event.category === "message" && event.source === RESEARCH_LEADER_ACTOR_ID
+			? directedMessageText(event.text) : publicSubagentText(event.text ?? event.summary ?? "");
 		if (!text) continue;
 		const previous = rows.at(-1);
 		if (event.category === "tool" && event.tool) {
@@ -104,7 +117,7 @@ export function subagentWatchTranscript(view) {
 		const recipient = message.to === view.actor.id ? "agent" : message.to;
 		const kind = message.type === "notify" ? "" : ` ${message.type}`;
 		rows.push({ kind: "user", label: `${sender} → ${recipient}${kind} · ${message.status}`,
-			text: publicSubagentText(message.body), timestamp: message.queuedAt });
+			text: directedMessageText(message.body, message.metadata?.secret), timestamp: message.queuedAt });
 	}
 	return rows.sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")));
 }

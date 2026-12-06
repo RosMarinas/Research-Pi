@@ -10,6 +10,18 @@ export function publicSubagentText(value, limit = 16000) {
 	return safe === "[protected content]" ? safe : text.slice(0, limit);
 }
 
+// Directed conversation text often discusses token budgets and credentials.
+// Mask credential values in place, keeping the research instructions readable.
+export function directedMessageText(value, secret = false) {
+	if (secret) return "[protected content]";
+	return stripTerminalSequences(String(value ?? ""))
+		.replace(/-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?(?:-----END \1-----|$)/g, "[redacted key]")
+		.replace(/\bBearer\s+[^\s"',;]+/gi, "Bearer [redacted]")
+		.replace(/(\b[\w-]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|authorization|credential)s?["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi, "$1[redacted]")
+		.replace(/\b(?:(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{12,}|AKIA[A-Z0-9]{12,})/g, "[redacted]")
+		.slice(0, 16000);
+}
+
 // A display journal, not a second task/mailbox protocol. Stream fragments are
 // batched into one append; they never become canonical Runtime progress events.
 export function createSubagentActivityWriter(path, { batchBytes = 512 * 1024 } = {}) {
@@ -34,7 +46,8 @@ export function createSubagentActivityWriter(path, { batchBytes = 512 * 1024 } =
 		const delta = event.raw?.step_type === "agent_response" ? event.raw.text_delta : null;
 		const category = ["assistant_delta", "thinking_delta"].includes(event.type) ? event.type : delta ? "assistant_delta" : event.type === "assistant" || event.type === "done" ? "assistant"
 			: event.type === "message" ? "message" : event.tool ? "tool" : "lifecycle";
-		const text = publicSubagentText(delta ?? event.text ?? (event.type === "done" ? job.result?.summary : null) ?? event.summary);
+		const text = category === "message" && !event.messageId && event.source === "research-leader"
+			? directedMessageText(event.text) : publicSubagentText(delta ?? event.text ?? (event.type === "done" ? job.result?.summary : null) ?? event.summary);
 		if (!text) return;
 		const previous = buffer.at(-1);
 		if (["assistant_delta", "thinking_delta"].includes(category) && previous?.category === category && previous.turn === job.turn && previous.text.length + text.length <= 16000) previous.text += text;
