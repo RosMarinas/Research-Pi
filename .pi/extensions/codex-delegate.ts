@@ -277,6 +277,7 @@ function inferBackend(jobId: string | undefined, requested: string | undefined, 
 const ACTIVE_JOB_STATUSES = new Set(["starting", "running", "cancelling"]);
 
 function jobActivityText(job: any): string {
+	if (ACTIVE_JOB_STATUSES.has(job.status) && job.workerResponsive === false) return "worker heartbeat delayed; retaining the existing job";
 	if (job.currentActivity?.summary) return `now: ${boundedProgress(job.currentActivity.summary)}`;
 	if (job.lastActivity?.summary) return `last: ${boundedProgress(job.lastActivity.summary)}`;
 	const progress = boundedProgress(job.progress);
@@ -1045,6 +1046,8 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			});
 			const latest = selectCodexMailboxJob(jobs, jobId, message.metadata?.requestId);
 			if (!latest) return { status: "queued", detail: `${actor.label} has no resumable Codex thread yet` };
+			if (latest.status === "outcome_unknown") return { status: "queued", detail: "Worker outcome needs reconciliation; message retained without resuming" };
+			if (!TERMINAL_JOB_STATUSES.has(latest.status) && latest.workerResponsive === false) return { status: "queued", detail: "Worker heartbeat is temporarily unavailable; message retained for recovery" };
 			const ownerCheck = projectJobManagementScope(ctx, owner);
 			const live = !TERMINAL_JOB_STATUSES.has(latest.status);
 			const instruction = runtimeMessageText(message, (await readRuntimeSnapshot(runtime)).actors);
@@ -1086,7 +1089,11 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						});
 					});
 				} catch (error) {
-					if (error?.code !== "CODEX_MISSION_BUSY") throw error;
+					if (error?.code !== "CODEX_MISSION_BUSY") {
+						const current = await readCodexJob(latest.id, ownerCheck);
+						if (current.status === "outcome_unknown") return { status: "queued", detail: "Worker outcome changed during delivery; reconcile before resuming" };
+						throw error;
+					}
 					return { status: "queued", detail: "A Codex continuation became active during delivery; retry against the current Actor turn" };
 				}
 				if (!nextJob) return { status: "queued", detail: `${actor.label} has no resumable Codex thread` };

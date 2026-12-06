@@ -219,7 +219,7 @@ export async function resolveResearchRuntime(cwd, options = {}) {
 	const boundary = await resolveCodexWorkspaceBoundary(cwd);
 	const runtimeRoot = resolve(options.runtimeRoot ?? process.env.RESEARCH_PI_RUNTIME_DIR ?? DEFAULT_RESEARCH_RUNTIME_ROOT);
 	if (options.scope && !options.scope.branchId) {
-		const projectKey = options.scope.projectKey ?? (await resolveCodexWorkspaceIdentity(cwd)).projectKey;
+		const projectKey = options.scope.projectKey ?? (await resolveCodexWorkspaceIdentity(cwd, { runtimeRoot })).projectKey;
 		const context = researchBranchContext({ ...boundary, projectKey }, runtimeRoot);
 		return { ...context, legacySealed: Boolean(await readLegacyMigration(context)) };
 	}
@@ -227,7 +227,7 @@ export async function resolveResearchRuntime(cwd, options = {}) {
 	if (options.scope && (binding?.branchId !== options.scope.branchId || binding?.projectKey !== options.scope.projectKey)) {
 		throw new Error("Stored job belongs to a different research branch binding");
 	}
-	const identity = binding ? { ...boundary, projectKey: binding.projectKey } : await resolveCodexWorkspaceIdentity(cwd);
+	const identity = binding ? { ...boundary, projectKey: binding.projectKey } : await resolveCodexWorkspaceIdentity(cwd, { runtimeRoot });
 	const context = researchBranchContext(identity, runtimeRoot, binding);
 	return { ...context, legacySealed: !binding && Boolean(await readLegacyMigration(context)) };
 }

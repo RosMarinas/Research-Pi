@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { access, appendFile, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RESEARCH_PRINCIPLES, researchRolePrompt } from "./research-prompts.mjs";
 import { SUBAGENT_WORKSPACE_POLICY } from "./subagent-message.mjs";
@@ -166,7 +166,7 @@ export async function resolveCodexWorkspaceBoundary(inputCwd) {
 	return { cwd, workspaceRoot, workspaceKey: identityKey("workspace", workspaceRoot) };
 }
 
-export async function resolveCodexWorkspaceIdentity(inputCwd) {
+export async function resolveCodexWorkspaceIdentity(inputCwd, options = {}) {
 	const { cwd, workspaceRoot, workspaceKey } = await resolveCodexWorkspaceBoundary(inputCwd);
 	let projectAnchor = workspaceRoot;
 	let commonDir = await runGit(workspaceRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -175,6 +175,18 @@ export async function resolveCodexWorkspaceIdentity(inputCwd) {
 	}
 	if (commonDir.code === 0 && commonDir.stdout) {
 		projectAnchor = await realpath(resolve(workspaceRoot, commonDir.stdout)).catch(() => resolve(workspaceRoot, commonDir.stdout));
+		// git init must not strand an existing directory-based Runtime. Use the
+		// common directory's parent so linked worktrees resolve the same identity.
+		if (basename(projectAnchor) === ".git") {
+			const directoryAnchor = dirname(projectAnchor);
+			const runtimeRoot = options.runtimeRoot ?? process.env.RESEARCH_PI_RUNTIME_DIR ?? join(RESEARCH_PI_STATE_ROOT, "runtime", "projects");
+			try {
+				await access(join(runtimeRoot, identityKey("project", directoryAnchor), "events.jsonl"));
+				projectAnchor = directoryAnchor;
+			} catch (error) {
+				if (error.code !== "ENOENT") throw error;
+			}
+		}
 	}
 	return {
 		cwd,
@@ -220,7 +232,7 @@ export function buildDelegationPrompt({
 		? hostCapabilities.map((grant) => `- ${capabilityGrantSummary(grant)}`).join("\n")
 		: "- None. If host authority becomes necessary, call research_pi_host with the exact operation; its missing-grant path pauses for a Pi TUI decision instead of handing terminal commands to the user.";
 	const interaction = "Retain your own judgment. Use consult_research_pi for discussion without ending the task; wait when an answer is needed. Use research_pi_collaborate with active peers, or ask the Leader to arrange an advisor. No routine reporting is required.";
-	const resultInstruction = "Give brief updates when useful. Call submit_research_pi_result once when this task or consultation is finished, then acknowledge in phase=final_answer. State the actual result; optional fields need not be filled.";
+	const resultInstruction = "Keep routine progress in activity logs. Use discussion messages for questions, disagreements or findings that affect another participant's next decision; do not send receipt acknowledgements or repeat a handoff through consult_research_pi. Call submit_research_pi_result once when finished, then briefly acknowledge in phase=final_answer. Optional fields need not be filled.";
 	const ownership = mode === "advisor" ? "" : `\n<write_ownership>\nWrite only: ${JSON.stringify(writeScope)}. Preserve others' edits. Ask Pi before expanding scope. ${writeScope.includes(".") ? "This job owns the workspace." : "Outside this scope, do not stage, commit, reset, switch branches, install shared dependencies, or change shared run state. Pi integrates."} This is coordination, not OS permission.\n</write_ownership>\n`;
 	const experimentContext = [
 		resourceClaims.length ? `Reserved resource keys: ${JSON.stringify(resourceClaims)}. Register external runs with research_pi_run; worker completion cannot release a live run.` : "",
@@ -422,11 +434,13 @@ export async function maintainCodexJobRetention(options = {}) {
 }
 
 export async function updateJobFile(jobDir, update) {
-	const jobPath = join(jobDir, "job.json");
-	const current = await readJson(jobPath);
-	const next = typeof update === "function" ? await update(current) : { ...current, ...update };
-	await writeJsonAtomic(jobPath, next);
-	return next;
+	return await withOwnerFileLock(join(jobDir, "job-update.lock"), async () => {
+		const jobPath = join(jobDir, "job.json");
+		const current = await readJson(jobPath);
+		const next = typeof update === "function" ? await update(current) : { ...current, ...update };
+		if (next !== current) await writeJsonAtomic(jobPath, next);
+		return next;
+	});
 }
 
 function workspaceHash(cwd) {
@@ -505,7 +519,7 @@ async function acquireWriterLock(jobRoot, cwd, jobId, writeScope, maxExecutors, 
 			const alive = claim.workerInstanceId
 				? await workerLeaseIsFresh(jobRoot, claim.jobId, claim.workerInstanceId)
 				: processIsAlive(claim.pid);
-			if ((!job || !isTerminalStatus(job.status)) && (alive || Date.now() - Date.parse(claim.createdAt) < 15_000)) {
+			if ((!job || !isTerminalStatus(job.status)) && (job?.workerAlive || alive || Date.now() - Date.parse(claim.createdAt) < 15_000)) {
 				active.push({ ...claim, missionKey: claim.missionKey ?? job?.missionKey });
 			} else {
 				await releaseWriterLock(path, claim.jobId);
@@ -590,6 +604,20 @@ export async function readCodexWorkerLease(jobRoot, jobId, workerInstanceId) {
 export async function workerLeaseIsFresh(jobRoot, jobId, workerInstanceId, maxAgeMs = 15_000) {
 	const lease = await readCodexWorkerLease(jobRoot, jobId, workerInstanceId);
 	return Boolean(lease && Date.now() - Date.parse(lease.heartbeatAt) <= maxAgeMs);
+}
+
+// Heartbeat freshness is not proof of process exit: laptop sleep pauses timers.
+export async function observeCodexWorker(jobRoot, job) {
+	const lease = job.workerInstanceId ? await readCodexWorkerLease(jobRoot, job.id, job.workerInstanceId) : null;
+	const responsive = lease ? Date.now() - Date.parse(lease.heartbeatAt) <= 15_000 : !job.workerInstanceId && processIsAlive(job.workerPid);
+	return { alive: responsive || processIsAlive(job.workerPid), responsive, heartbeatAt: lease?.heartbeatAt ?? null };
+}
+
+function lostWorkerOutcome(job) {
+	if (!["outcome_unknown", "failed"].includes(job.status) || !job.workerInstanceId || job.sideEffect?.reconciledAt) return false;
+	if (job.workerLoss) return job.workerLoss.instanceId === job.workerInstanceId && job.workerLoss.priorStatus !== "cancelling";
+	return ["Codex worker disappeared after the execution turn was durably marked started; external effects must be reconciled",
+		"Codex job worker disappeared before recording completion"].includes(job.error);
 }
 
 export async function getGitSnapshot(cwd) {
@@ -1134,51 +1162,35 @@ export async function readCodexJob(jobId, options = {}) {
 	}
 	await assertCodexJobWorkspace(job, options.expectedCwd);
 	assertCodexJobLeader(job, options);
-	let observedWorkerAlive = null;
-	let observedWorkerHeartbeatAt = null;
-	if (!archived && options.reconcile !== false && !isTerminalStatus(job.status)) {
-		const createdAge = Date.now() - Date.parse(job.createdAt);
-		const workerLease = job.workerInstanceId
-			? await readCodexWorkerLease(jobRoot, job.id, job.workerInstanceId)
-			: null;
-		observedWorkerHeartbeatAt = workerLease?.heartbeatAt ?? null;
-		const identifiedWorkerAlive = workerLease
-			? Date.now() - Date.parse(workerLease.heartbeatAt) <= 15_000
-			: job.workerInstanceId
-				? false
-				: processIsAlive(job.workerPid);
-		observedWorkerAlive = identifiedWorkerAlive;
-		if (job.workerPid && !identifiedWorkerAlive && createdAge > 15_000) {
-			const unknownOutcome = job.mode === "executor" && job.sideEffect?.state === "started";
-			job = await updateJobFile(jobDir, (current) => ({
-				...current,
-				status: unknownOutcome ? "outcome_unknown" : current.status === "cancelling" ? "cancelled" : "failed",
-				finishedAt: now(),
-				currentActivity: null,
-				activeActivities: [],
-				activeActivityCount: 0,
-				progress: unknownOutcome ? "worker exited after side effects may have started" : "worker exited without a terminal record",
-				error: current.error ?? (unknownOutcome
-					? "Codex worker disappeared after the execution turn was durably marked started; external effects must be reconciled"
-					: "Codex job worker disappeared before recording completion"),
-				sideEffect: unknownOutcome ? { ...current.sideEffect, state: "unknown", unknownAt: now() } : current.sideEffect,
-			}));
-		} else if (!job.workerPid && createdAge > 15000) {
-			job = await updateJobFile(jobDir, (current) => ({
-				...current,
-				status: "failed",
-				finishedAt: now(),
-				currentActivity: null,
-				activeActivities: [],
-				activeActivityCount: 0,
-				progress: "worker failed to start",
-				error: current.error ?? "Codex job worker did not publish its PID",
-			}));
+	if (!archived && options.reconcile !== false) {
+		let observation = await observeCodexWorker(jobRoot, job);
+		if (lostWorkerOutcome(job) && observation.responsive && Date.parse(observation.heartbeatAt) > Date.parse(job.finishedAt)) {
+			job = await updateJobFile(jobDir, async (current) => {
+				const live = await observeCodexWorker(jobRoot, current);
+				if (!lostWorkerOutcome(current) || !live.responsive || Date.parse(live.heartbeatAt) <= Date.parse(current.finishedAt)) return current;
+				return { ...current, status: current.pendingRequest ? "input_required" : "running", finishedAt: null,
+					error: null, progress: "same worker heartbeat recovered; continuing existing turn",
+					workerLoss: null, sideEffect: current.sideEffect?.state === "unknown"
+						? { ...current.sideEffect, state: "started", unknownAt: null } : current.sideEffect };
+			});
+		} else if (!isTerminalStatus(job.status) && !observation.alive && Date.now() - Date.parse(job.createdAt) > 15_000) {
+			job = await updateJobFile(jobDir, async (current) => {
+				const live = await observeCodexWorker(jobRoot, current);
+				if (isTerminalStatus(current.status) || live.alive) return current;
+				const unknown = current.mode === "executor" && current.sideEffect?.state === "started";
+				return { ...current, status: unknown ? "outcome_unknown" : current.status === "cancelling" ? "cancelled" : "failed",
+					finishedAt: now(), currentActivity: null, activeActivities: [], activeActivityCount: 0,
+					workerLoss: { instanceId: current.workerInstanceId, priorStatus: current.status },
+					progress: "worker exited without a terminal record",
+					error: unknown ? "Codex worker disappeared after the execution turn was durably marked started; external effects must be reconciled"
+						: "Codex job worker disappeared before recording completion",
+					sideEffect: unknown ? { ...current.sideEffect, state: "unknown", unknownAt: now() } : current.sideEffect };
+			});
 		}
-	}
-	if (!isTerminalStatus(job.status) && observedWorkerAlive !== null) {
-		job.workerAlive = observedWorkerAlive;
-		job.workerHeartbeatAt = observedWorkerHeartbeatAt;
+		observation = await observeCodexWorker(jobRoot, job);
+		job.workerAlive = observation.alive;
+		job.workerResponsive = observation.responsive;
+		job.workerHeartbeatAt = observation.heartbeatAt;
 	}
 	if (!archived && job.resultPath) {
 		try {
@@ -1465,6 +1477,7 @@ export function publicJobView(job) {
 		lastActivity: job.lastActivity ?? null,
 		lastActivityAt: job.lastActivityAt ?? null,
 		workerAlive: job.workerAlive ?? null,
+		workerResponsive: job.workerResponsive ?? null,
 		workerHeartbeatAt: job.workerHeartbeatAt ?? null,
 		exitCode: job.exitCode,
 		gitBefore: summarizeGit(job.gitBefore),
