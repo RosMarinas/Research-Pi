@@ -1959,6 +1959,9 @@
     font-weight: 600;
     color: var(--primary);
   }
+  .activity-mark[data-phase="completed"] {
+    color: light-dark(#246740, #8ed6aa);
+  }
   .activity-mark[data-phase="failed"] {
     color: var(--error);
   }

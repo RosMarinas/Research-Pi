@@ -195,18 +195,12 @@ export function createFeedRenderer({
       activitySummary(rows),
     );
     const running = rows.some((r) => r.phase === "running");
-    const mark = el(
-      "span",
-      "activity-mark",
-      running
-        ? ""
-        : rows.some((r) => r.isError)
-          ? "!"
-          : rows.every((r) => r.kind === "tool" && r.phase !== "unconfirmed")
-            ? "✓"
-            : "",
-    );
-    mark.dataset.phase = running ? "running" : "recorded";
+    const phase = running ? "running"
+      : rows.some((r) => r.isError) ? "failed"
+      : rows.every((r) => r.kind === "tool" && r.phase !== "unconfirmed") ? "completed"
+      : "recorded";
+    const mark = el("span", "activity-mark", { completed: "✓", failed: "!" }[phase] || "");
+    mark.dataset.phase = phase;
     summary.prepend(mark);
     group.append(summary);
     fillOnOpen(group, expanded.has(group.id), () => group.append(buildList()));
