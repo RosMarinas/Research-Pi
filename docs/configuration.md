@@ -470,3 +470,11 @@ Generation-aware Memory now uses `memory/memory-v5.sqlite`, separate from v4 ind
 ### Offline legacy handoff
 
 `pi branch migrate --keep <name> --fresh-workspace <path> --fresh-name <name> --session <id>` previews adoption of legacy research history by the current workspace and a clean start for its sibling. Add `--apply` only after the relevant Native Hosts have stopped and all Runtime work and ownership have settled. The migration records immutable backups and a source checksum, preserves the retained Session ID, seals the old ledger, and gives each workspace its own branch. Other historical/Analysis transcripts are admitted lazily rather than rewritten while open. See the Runtime guide for recovery and provenance details.
+
+## Expose Research Pi to a local MCP client
+
+For a source checkout, register the absolute path to `run-pi.sh` as the command with one argument, `mcp`. The launcher uses the checkout’s `.pi/` state. For an installed package, use the installed `pi` executable with the same argument to query the installed state. Both commands use stdio. Node must be on the client process’s PATH.
+
+In the Gemini desktop app, open **Connectors → Custom → Local MCP**. Enter a name and the full command on one line, for example `/Users/polaris/Documents/Utils/Pi/run-pi.sh mcp`. The connector needs access to its launcher, state directory and the workspace it queries. Gemini’s **View logs** shows startup errors.
+
+Every tool requires an absolute `workspace`. Use `research_memory_search` followed by `research_memory_read` with the returned identifiers. Use `research_leader_sessions` and `research_leader_session_tail` for recent messages, or `research_analysis_context` for the current project view. Only call `research_analysis_send` when the user explicitly requests delivery to the Leader mailbox.
