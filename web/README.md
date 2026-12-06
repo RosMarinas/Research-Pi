@@ -9,41 +9,35 @@ Unified Web interface for managing local Research Pi Runtime Hosts, worktrees, s
 
 ## CLI Entrypoints
 
-Run via `./run-pi.sh` (or `pi` when installed):
+Each project directory or Git worktree can run its own Runtime Host for its Leader session and tools. Workspaces using the same installation and state directory share one Web Hub. For browser-first use, run `pi open` in the worktree. It starts or reuses the Host and Hub and opens the browser on macOS. To open two projects from any directory:
 
 ```sh
-# Workspace Host + TUI (also ensures Web Hub if `pi config web` is enabled)
-./run-pi.sh
-
-# Open workspace in background Host + Web Hub (no terminal occupied)
-./run-pi.sh open [--tailscale] [--no-browser]
-
-# Inspect workspace or all running Runtime Hosts
-./run-pi.sh status
-./run-pi.sh ps
-
-# Stop or restart Runtime Hosts (only the workspace Host, or --all)
-./run-pi.sh stop [--all]
-./run-pi.sh restart [--all]
-./run-pi.sh runtime [ls|start|attach|status|restart|stop] [--all]
+pi open --workspace "/path/to/project-a"
+pi open --workspace "/path/to/project-b" --no-browser
+pi ps
 ```
 
-### Global Web Hub (`pi web`)
+Switch projects in the sidebar of the same browser page. The default local URL is [127.0.0.1:8174](http://127.0.0.1:8174/). For the TUI, run `pi` in the worktree and detach with `Ctrl+]` to leave its Host running.
 
-```sh
-# Local-only mode (http://127.0.0.1:8174)
-./run-pi.sh web start
+| Task | Command |
+|---|---|
+| Start a background Host | `pi runtime start --workspace "/path/to/project-a"` |
+| Inspect the workspace and Hub | `pi status --workspace "/path/to/project-a"` |
+| Attach to the running Host | `pi runtime attach --workspace "/path/to/project-a"` |
+| Restart the workspace Host in the background | `pi restart --workspace "/path/to/project-a" --background --no-web` |
+| Stop the workspace Host | `pi stop --workspace "/path/to/project-a"` |
+| Start the shared local Hub | `pi web start --local` |
+| Show Hub URL and mode | `pi web status` |
+| Restart the shared Hub | `pi web restart` |
+| Stop the shared Hub | `pi web stop` |
 
-# Local + Tailscale Serve HTTPS remote access
-./run-pi.sh web start --tailscale
+After a GUI update, restart the Hub and refresh the page. Workspace tasks keep running. After a Runtime or startup configuration change, restart the affected Host. This interrupts its current turn and attempts to restore its previous session. Unfinished operations are not automatically replayed.
 
-# Check status and print the #token=... remote URL
-./run-pi.sh web status
+Omit `--workspace` when running workspace commands in the target directory. For a source checkout, use the absolute path to its `run-pi.sh` in place of `pi`. If an older installation has Web explicitly set to `off`, use `pi config web local` to enable automatic local Web access for interactive launches.
 
-# Stop or restart Web Hub (never touches running Runtime Hosts)
-./run-pi.sh web stop
-./run-pi.sh web restart --tailscale
-```
+### Tailscale access
+
+Use `pi web restart --tailscale` to switch the shared Hub to private remote access. Retrieve the URL with `pi web status`. Use `pi web restart --local` to switch back.
 
 Options:
 - `--port <n>`: Local HTTP port (default `8174`)

@@ -202,91 +202,37 @@ Leader 判断上下文是否相关：同一 `mission` 默认继续，同一 Acto
 
 Codex 保留持久任务、同工作区并发、写入范围协调及恢复机制。Pi／Antigravity runner 使用独立长驻进程承接后续消息，**目前只在所属 Pi 进程存活期间可继续操作，退出时会关闭，重启后不自动恢复**。统一入口不代表三个 backend 的恢复和授权能力完全相同。
 
-## 手机网页访问
+## 项目 Runtime 与统一网页入口
 
-Native Runtime Host 唯一拥有模型、工具、权限和 Session。桌面 TUI 与手机 Web 都连接这个 Host，不会各自启动一个 Agent。Leader 可以使用 full access；Analysis 使用同一项目视图，但始终保持只读，并使用独立 Host。
+每个项目目录或 Git 工作树可以运行自己的 Runtime Host，持有该工作区的 Leader 会话和工具执行。同一安装、同一状态目录下的工作区共用一个 Web Hub。**主要用网页时，在目标工作树运行 `pi open`**，它会启动或复用 Host 和 Hub，在 macOS 上还会打开浏览器。从任意目录也可以依次打开两个项目：
 
-先保存一次 Tailscale Web 偏好：
-
-```bash
-pi config web tailscale
+```sh
+pi open --workspace "/path/to/project-a"
+pi open --workspace "/path/to/project-b" --no-browser
+pi ps
 ```
 
-### 场景一：项目使用 full access，同时开启 Analysis 与远程 Web
+两个项目在同一网页的左栏切换。默认本机入口是 [127.0.0.1:8174](http://127.0.0.1:8174/)，实际地址以 `pi web status` 为准。主要用终端时，在工作树目录运行 `pi` 进入 TUI，按 `Ctrl+]` 断开后 Host 继续工作。
 
-在第一个终端从项目目录启动 Leader：
+| 操作 | 命令 |
+|---|---|
+| 后台启动项目 | `pi runtime start --workspace "/path/to/project-a"` |
+| 查看项目与 Hub 状态 | `pi status --workspace "/path/to/project-a"` |
+| 接回正在运行的 TUI | `pi runtime attach --workspace "/path/to/project-a"` |
+| 后台重启项目 | `pi restart --workspace "/path/to/project-a" --background --no-web` |
+| 停止项目 | `pi stop --workspace "/path/to/project-a"` |
+| 启动共享本机网页 | `pi web start --local` |
+| 查看网页地址与模式 | `pi web status` |
+| 重启共享网页 | `pi web restart` |
+| 关闭共享网页 | `pi web stop` |
 
-```bash
-cd /path/to/project
-pi --resident-runtime --full-access --web-tailscale
-```
+**只更新了 GUI** 时，重启 Web Hub 后刷新浏览器，项目任务继续运行。**更新了 Runtime 或启动配置** 时，重启受影响的工作树。Host 重启会中断当前轮次，并尝试恢复原 Session，未完成的操作不会自动重放。
 
-终端会显示私有配对网址。手机加入当前登录的同一个 Tailscale 网络后打开该网址，即可操作这个 Leader Session。Full access 已默认开启，保存过 Web 偏好后，启动命令可简化为 `pi --resident-runtime`。
+项目命令在目标工作树目录内可省略 `--workspace`。使用源码版时，把示例中的 `pi` 换成同一仓库的 `/path/to/Research-Pi/run-pi.sh`。旧安装若显式配置了 Web 为 `off`，用 `pi config web local` 恢复交互启动时自动开启本机网页。
 
-在第二个终端启动独立 Analysis：
+### 手机网页访问
 
-```bash
-cd /path/to/project
-pi --resident-runtime --analysis --no-web
-```
-
-默认 full access 适用于 Leader 与新建的执行型 subagent；Analysis／advisor 仍只读。Analysis 可用 `/analysis send <综合>` 把当前判断、依据和建议投递给 Leader。当前远程 Web 主要连接 Leader，Analysis 建议继续使用独立 TUI。
-
-### 场景二：终端关闭后恢复 TUI 和 Web
-
-关闭桌面终端不会关闭 Native Host 或 Web Gateway。回到同一个项目运行 `pi` 会自动发现并重新连接已有 Leader：
-
-```bash
-cd /path/to/project
-pi
-```
-
-也可以显式连接 Leader 或 Analysis：
-
-```bash
-pi native-runtime attach --workspace /path/to/project
-pi native-runtime attach --analysis --workspace /path/to/project
-```
-
-建议用 `Ctrl+]` 主动断开 TUI；它不会中断 Runtime。如果 Host 仍在而 Web Gateway 已停止，只重开 Web：
-
-```bash
-pi web start --workspace /path/to/project --web-tailscale
-```
-
-Web token 保存在 Research Pi 状态目录中，手机浏览器配对后还会保存站点 cookie。使用同一个浏览器和 Tailscale 地址、不清理站点数据且不使用无痕模式时，Gateway 重启通常不需要重新认证。如果电脑重启或 Host 已被显式停止，可以重新启动并选择原会话：
-
-```bash
-cd /path/to/project
-pi --resident-runtime --full-access --web-tailscale --resume
-```
-
-### 场景三：忘记网址或检查运行状态
-
-在项目目录查看 Web 状态和私有网址：
-
-```bash
-pi web status
-```
-
-从其他目录检查时显式指定项目：
-
-```bash
-pi web status --workspace /path/to/project
-pi native-runtime status --workspace /path/to/project
-```
-
-如果状态显示 Native Runtime 正在运行但没有 Web Gateway，执行 `pi web start --workspace /path/to/project --web-tailscale` 即可恢复网页。以下两个停止操作的范围不同：
-
-```bash
-# 只关闭 Web，模型 Session 与 TUI Host 继续运行
-pi web stop --workspace /path/to/project
-
-# 显式停止整个 Leader Host
-pi native-runtime stop --workspace /path/to/project
-```
-
-配对网址包含私有认证信息，不要分享或提交。仅本机试用可用 `--web`；服务只监听 localhost，并要求令牌与同源请求。Tailscale 模式限定当前登录用户身份，不启用 Funnel。源码开发版使用 `run-pi.sh`，以保留本项目 `.pi` 中的登录与历史；直接运行 `node bin/pi.mjs` 可能读取另一套用户级目录。[Web 功能与安全说明](docs/mobile-web.md)，[Native Runtime 生命周期与边界](docs/native-ui-runtime-boundary.md)。
+在已登录 Tailscale 的电脑上运行 `pi web restart --tailscale`，在手机上打开 `pi web status` 输出的私有链接。切回仅本机访问用 `pi web restart --local`。[手机访问说明](docs/mobile-web.md)
 
 ## 项目记忆，而非无限增长的聊天
 
@@ -378,10 +324,6 @@ npm run check:package
 
 原创代码与文档采用 [MIT License](LICENSE)。第三方组件保留各自许可证，见 [Third-Party Notices](THIRD_PARTY_NOTICES.md)。
 
-## 原生 TUI / Runtime 分离候选方案
-
-独立 Host 保留完整 Pi InteractiveMode，桌面终端与 Web Gateway 可以分离退出。当前需显式启用 `pi --resident-runtime --web`，默认启动行为保持不变。[边界、使用与验收](docs/native-ui-runtime-boundary.md)。
-
-### Mac Ghostty 远程分屏
+## Mac Ghostty 远程分屏
 
 使用 Mac Ghostty 通过普通 `ssh` 连接 Linux 时，可安装 [Ghostty SSH 集成](integrations/ghostty-ssh/README.md)。`/watch` 会在发起请求的面板右侧原生分屏，自动 SSH 并打开对应子代理；`/watch --here` 保留当前面板切换。安装入口为 `sh integrations/ghostty-ssh/install.sh`，在 Mac 上执行，支持重复安装与卸载。

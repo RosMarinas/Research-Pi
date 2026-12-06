@@ -203,6 +203,38 @@ The Leader decides whether context is useful: keep the same `mission` to continu
 
 Codex retains durable jobs, same-workspace concurrency, write-scope coordination, and recovery. Pi and Antigravity runners keep independent processes for follow-up messages. **They are currently operable only while their owning Pi process is alive; shutdown closes them, and restart does not automatically recover them.** A unified entry point does not imply identical recovery or authorization capabilities.
 
+## Workspace Runtimes and the shared Web Hub
+
+Each project directory or Git worktree can run its own Runtime Host for its Leader session and tools. Workspaces using the same installation and state directory share one Web Hub. For browser-first use, run `pi open` in the worktree. It starts or reuses the Host and Hub and opens the browser on macOS. To open two projects from any directory:
+
+```sh
+pi open --workspace "/path/to/project-a"
+pi open --workspace "/path/to/project-b" --no-browser
+pi ps
+```
+
+Switch projects in the sidebar of the same browser page. The default local URL is [127.0.0.1:8174](http://127.0.0.1:8174/). For the TUI, run `pi` in the worktree and detach with `Ctrl+]` to leave its Host running.
+
+| Task | Command |
+|---|---|
+| Start a background Host | `pi runtime start --workspace "/path/to/project-a"` |
+| Inspect the workspace and Hub | `pi status --workspace "/path/to/project-a"` |
+| Attach to the running Host | `pi runtime attach --workspace "/path/to/project-a"` |
+| Restart the workspace Host in the background | `pi restart --workspace "/path/to/project-a" --background --no-web` |
+| Stop the workspace Host | `pi stop --workspace "/path/to/project-a"` |
+| Start the shared local Hub | `pi web start --local` |
+| Show Hub URL and mode | `pi web status` |
+| Restart the shared Hub | `pi web restart` |
+| Stop the shared Hub | `pi web stop` |
+
+After a GUI update, restart the Hub and refresh the page. Workspace tasks keep running. After a Runtime or startup configuration change, restart the affected Host. This interrupts its current turn and attempts to restore its previous session. Unfinished operations are not automatically replayed.
+
+Omit `--workspace` when running workspace commands in the target directory. For a source checkout, use the absolute path to its `run-pi.sh` in place of `pi`. If an older installation has Web explicitly set to `off`, use `pi config web local` to enable automatic local Web access for interactive launches.
+
+### Mobile browser access
+
+On a signed-in Tailscale host, run `pi web restart --tailscale`, then open the private link from `pi web status` on your phone. Use `pi web restart --local` to switch back to local-only access.
+
 ## Project memory, not an ever-growing chat
 
 - **ProjectView:** a fixed snapshot at initialization and compaction. Later progress enters through conversation, tool results, and messages instead of repeatedly rewriting the sent prefix.
@@ -294,21 +326,6 @@ Use `pi-raw` for comparison against the pinned, unmodified Pi Core. Keep `tests/
 Original code and documentation are [MIT licensed](LICENSE). Third-party components retain their own licenses; see [Third-Party Notices](THIRD_PARTY_NOTICES.md).
 
 
-## Mobile browser access
-
-Save the preference once, then normal interactive launches start or attach to the workspace's resident Pi:
-
-    pi config web tailscale
-    pi --workspace /path/to/project
-
-Closing the desktop terminal leaves Pi running; Ctrl+] detaches explicitly. Use pi web start for a background launch, pi web status for its pairing URL, and pi web stop to stop it. These commands accept --workspace. Use --no-web for one ordinary launch; noninteractive model calls do not automatically start Web access.
-
-Open the private pairing link printed in the terminal from a phone on the existing Tailscale account. Chat, Actors, and Project Runtime have mobile views; the shared terminal preserves native dialogs, custom TUI components, commands, and session navigation. Browser disconnects do not stop the agent. Use --web for localhost only.
-
-Keep using your usual pi launcher. For a source checkout, run-pi.sh preserves authentication and sessions in that checkout's .pi directory; add --resume to select an existing conversation. Direct node bin/pi.mjs defaults to separate user-level storage, which can appear as missing login and session history.
-
-The gateway requires authentication and exact same-origin requests. Tailscale access uses the currently signed-in identity without replacing existing Serve endpoints. An already running Pi process needs a planned restart into Web mode. See [mobile access and security](docs/mobile-web.md).
-
-### Mac Ghostty over SSH
+## Mac Ghostty over SSH
 
 Install the optional [Ghostty SSH integration](integrations/ghostty-ssh/README.md) on the Mac, then keep using ordinary `ssh` commands. `/watch` opens a native right split beside the requesting pane, reconnects to the same host and attaches the selected subagent. `/watch --here` stays in the current pane. Run `sh integrations/ghostty-ssh/install.sh` on the Mac; repeat installation and uninstall are supported.
