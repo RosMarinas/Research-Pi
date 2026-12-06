@@ -4,7 +4,7 @@
 
 ## 1. 启动
 
-首次使用先按 [README 的三步教程](../README.md#快速开始) 安装、填入 API key 并选择模型。
+首次使用先按 [中文 README 的快速开始](../README.zh-CN.md#快速开始) 与 [配置说明](configuration.md#api-keys-one-file-for-all-three-providers) 安装、填入 API key 并选择模型。
 
 ```bash
 cd /path/to/research-project

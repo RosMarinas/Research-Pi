@@ -1,0 +1,108 @@
+# Research Pi
+
+[English](README.md) · 简体中文
+
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.19-339933)](docs/installation.md)
+[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.4.0-0f766e)](#)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL2-475569)](docs/installation.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> **Session is not enough for research. Project is.**
+
+面向科研的多 Agent 工作台（基于 **Pi Core 1.4.0**，支持 macOS、Linux 与 WSL2）。它关心的不只是“代码跑没跑通”，而是：**实验是否检验了预期假设、证据支持什么结论、下一步做什么最有信息量**。
+
+![Research Pi Web Hub](docs/assets/web-hub.png)
+
+## 为什么选择 Research Pi？
+
+真实的科研往往跨越数天、多个分支和几十轮实验——普通对话会在关闭终端时中断，也会在越聊越长的上下文里丢失最初的假设与证据。**Research Pi** 把研究目标、实验账本和多 Agent 协作留在**项目层面**，同时让每个工作区的 **Runtime Host** 在后台常驻，你可以随时在终端 TUI、电脑浏览器和手机之间无缝切换。
+
+## 核心亮点
+
+- **项目记忆，而不是越聊越长的对话**：目标、假设、实验记录和关键决定都留在项目中。轮换 Session 或更换模型，都不必从头解释研究主线。
+- **一个 Leader，带一支混合团队**：把代码实现与审查交给 **Codex**，环境配置交给 **Antigravity**，通用任务交给任意 **Pi** 模型——你也可以随时直接查看或 `/steer` 任意子代理。
+- **关掉终端，研究照样在跑**：每个工作区拥有独立的后台 Runtime Host（`Ctrl+]` 安全断开终端）。全局共享的 **Web Hub** 通过 **Tailscale** 为电脑与手机提供统一网页入口。
+- **轻量实验账本**：用一条结构化记录写下问题、干预、观察和下一步，即使上下文压缩也能完整保留证据来源。
+- **双 Session 工作台**：一个终端推进主线执行，另一个独立的只读 `pi --analysis` 会话专门读结果、做讨论，只把有价值的综合结论发回主线。
+- **按需隔离**：默认完全访问以保证科研效率；只需 `--no-full-access` 即可切入项目沙箱。
+
+## 界面预览
+
+| 双 Session 工作台 | 架构总览 |
+|---|---|
+| ![Research Pi 双 Session 工作台](docs/assets/dual-session-workbench.png) | ![Research Pi 架构图](docs/assets/research-pi-architecture.png) |
+
+## 快速开始
+
+需要 **Node.js `>=22.19`** 与 **Git**（Linux/WSL2 依赖见 [安装说明](docs/installation.md#linux--wsl2-sandbox-dependencies)）。
+
+```sh
+# 1. 安装并初始化配置
+npm install -g 'git+https://github.com/RosMarinas/Research-Pi.git#main'
+pi setup
+
+# 2. 填入 API key（支持 DeepSeek / OpenCode Go / Z.AI）或进入后使用 /login
+#    路径与各家配置说明见 docs/configuration.md
+
+# 3. 在科研项目目录启动（TUI + 网页）或直接后台启动并打开网页
+cd /path/to/your-research-project
+pi          # 启动交互式 TUI（或执行 `pi open` 后台启动并打开浏览器）
+```
+
+<details>
+<summary>Linux / WSL2 系统依赖与源码运行方式</summary>
+
+- **Ubuntu / Debian**：`sudo apt-get update && sudo apt-get install -y ripgrep bubblewrap socat`
+- **从源码运行**：
+  ```sh
+  git clone https://github.com/RosMarinas/Research-Pi.git && cd Research-Pi
+  npm ci --ignore-scripts && ./run-pi.sh setup
+  ./run-pi.sh --workspace /path/to/your-research-project
+  ```
+- 若本机同时安装过原生 Pi，入口区分与排查见 [常见问题](docs/troubleshooting.md)。
+
+</details>
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    T["TUI 客户端 (pi)"] --> H1["工作区 A Runtime Host"]
+    W["全局 Web Hub (pi web)"] <-->|"Unix Socket"| H1
+    W <-->|"Unix Socket"| H2["工作区 B Runtime Host"]
+    M["手机 / 远程访问 (Tailscale HTTPS)"] <--> W
+    H1 --> L["Pi Leader"]
+    L <--> R["Runtime Mailbox 与实验账本"]
+    R <--> C["Codex"]
+    R <--> A["Antigravity"]
+    R <--> P["Pi Runners"]
+    D["独立讨论 (pi --analysis)"] -.->|"短综合"| R
+```
+
+- **重启或关闭 Web Hub（`pi web restart`）**：只刷新网页服务，不会中断任何正在后台运行的 Runtime Host。
+- **断开终端（`Ctrl+]`）**：只断开当前客户端视图，工作区 Host 与全部子代理继续在后台执行。
+
+## 常用命令
+
+| 命令 | 用途 |
+|---|---|
+| `pi` / `pi open` | 启动或接入工作区 Host（`open` 后台运行并打开浏览器） |
+| `pi ps` / `pi status` | 查看全部运行中的 Runtime Hosts 与 Web Hub 状态 |
+| `pi stop` / `pi restart` | 停止或重启当前工作区 Host（加 `--all` 可批量操作全部 Host） |
+| `pi web start [--tailscale]` | 启动全局共享 Web Hub（支持本机或 Tailscale HTTPS 远程访问） |
+| `pi web autostart enable` | 开启 macOS 登录自启（LaunchAgent） |
+| `/models` · `/config` | 配置 Leader 与各角色 subagent 的模型与思考强度 |
+| `/actors` · `/watch @actor` | 实时查看 subagent 活动与输出，或发送 `/steer` 调整方向 |
+| `/memory <query>` | 检索项目历史 Session 与实验记录 |
+| `pi --analysis` · `/analysis send` | 开启独立只读讨论窗口，向主线投递简短综合 |
+| `/boundary doctor` | 检查项目、Git、Python、沙箱与 Codex 环境 |
+
+## 文档导航
+
+- **入门与配置**：[安装与前置依赖](docs/installation.md) · [基本使用指南](docs/pi-basic-guide.md) · [配置与 API Key](docs/configuration.md) · [常见问题排查](docs/troubleshooting.md)
+- **架构与进阶**：[Subagent 协作机制](docs/subagent-conversations.md) · [共享 Web Hub 说明](web/README.md) · [手机网页访问](docs/mobile-web.md) · [安全模型](docs/security-model.md)
+- **集成与开发**：[Mac Ghostty 远程分屏](integrations/ghostty-ssh/README.md) · [更新日志](CHANGELOG.md) · [参与开发](CONTRIBUTING.md)
+
+## License
+
+原创代码与文档采用 [MIT License](LICENSE)。第三方组件保留各自许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
