@@ -12,7 +12,7 @@ import { adoptPaneStyles } from "./pane-styles.js";
 import { createFeedRenderer } from "./feed-render.js";
 import { releaseImages } from "./image-data.js";
 import { createStreamView } from "./stream-view.js";
-import { hasDraft } from "./drafts.js";
+import { composeMessage, hasDraft } from "./drafts.js";
 import { api, bridgeStarting, createHostCommand } from "./api.js";
 import { createCommands } from "./commands.js";
 import { createHistory } from "./history.js";
@@ -136,7 +136,7 @@ export function mountConversation(
     element.dataset.kind = kind;
     element.textContent = message || "";
   }
-  const draft = () => (memory.drafts[currentKey] ??= { text: "", quote: null });
+  const draft = () => (memory.drafts[currentKey] ??= { text: "" });
   const name = () =>
     actor === "leader"
       ? session?.name && !["Research Pi", "Leader"].includes(session.name)
@@ -494,21 +494,49 @@ export function mountConversation(
     return true;
   }
   function setQuote(q) {
-    if (!currentKey) return;
-    draft().quote = q;
+    if (!currentKey || !q) return;
+    const d = draft();
+    (d.citations ??= []).push({ ...q, source: name(), comment: "" });
     save();
-    showQuote();
-    input.focus();
+    showQuote(d.citations.at(-1));
   }
-  function showQuote() {
+  function showQuote(editing) {
     drawFiles();
-    const q = $("#quote");
-    q.replaceChildren();
-    if (!draft().quote) return;
-    const clear = el("button", "", "×");
-    actionIcon(clear, "close", "Remove citation");
-    clear.onclick = () => setQuote(null);
-    q.append(el("div", "cite", draft().quote.text), clear);
+    const d = draft(), container = $("#quote");
+    if (d.quote) {
+      d.citations = [{ ...d.quote, source: name(), comment: "" }];
+      delete d.quote;
+      save();
+    }
+    container.replaceChildren();
+    for (const citation of d.citations || []) {
+      const card = el("details"), summary = el("summary");
+      const excerpt = el("span", "", citation.text);
+      excerpt.title = citation.source + " · " + citation.text;
+      const remove = actionIcon(el("button"), "close", "Remove citation");
+      remove.onclick = e => {
+        e.preventDefault();
+        d.citations = d.citations.filter(c => c !== citation);
+        save(); showQuote(); input.focus();
+      };
+      summary.append(excerpt, remove);
+      const comment = el("textarea");
+      comment.rows = 2;
+      comment.placeholder = "Comment…";
+      comment.setAttribute("aria-label", "Comment on " + citation.text.slice(0, 80));
+      comment.value = citation.comment;
+      comment.oninput = () => {
+        citation.comment = comment.value;
+        clearTimeout(draftTimer);
+        draftTimer = setTimeout(save, 300);
+        $(".send").disabled = busy || !canSend();
+      };
+      card.append(summary, comment);
+      card.open = editing === citation;
+      container.append(card);
+      if (card.open) comment.focus();
+    }
+    $(".send").disabled = input.disabled || busy || !canSend();
   }
   function showPending() {
     const items = actor === "leader" ? session.dialogs || [] : [],
@@ -859,7 +887,7 @@ export function mountConversation(
     return (
       !!currentKey &&
       !uploads.get(currentKey) &&
-      (!!input.value.trim() || !!draft().files?.length)
+      (!!input.value.trim() || draft().citations?.some(c => c.comment.trim()) || !!draft().files?.length)
     );
   }
   function drawFiles() {
@@ -956,18 +984,8 @@ export function mountConversation(
       await commandUI.submit();
       return;
     }
-    const body =
-      (d.quote
-        ? "[Quote " +
-          name() +
-          " · " +
-          d.quote.key +
-          "]\n" +
-          d.quote.text +
-          "\n[End quote]\n\n"
-        : "") +
-      raw +
-      fileReferences(files);
+    const snapshot = JSON.stringify([d.text, d.citations, d.files]);
+    const body = composeMessage(d.citations, raw) + fileReferences(files);
     if (actor === "leader") {
       method = "prompt";
       params = { message: body, behavior: mode.value };
@@ -991,8 +1009,7 @@ export function mountConversation(
       if (turn !== epoch) return;
       if (
         memory.drafts[key] === d &&
-        d.text.trim() === raw &&
-        JSON.stringify(d.files || []) === JSON.stringify(files)
+        JSON.stringify([d.text, d.citations, d.files]) === snapshot
       ) {
         delete memory.drafts[key];
         save();
@@ -1044,6 +1061,7 @@ export function mountConversation(
     const turn = epoch,
       key = currentKey,
       old = input.value,
+      snapshot = JSON.stringify(draft()),
       owner = session.sessionId;
     async function finishSwitch(message) {
       if (memory.drafts[key]?.text === old) {
@@ -1061,17 +1079,7 @@ export function mountConversation(
     try {
       if (op.kind === "actor-message") {
         if (op.actorId !== actor) throw Error("Actor switched");
-        const ref = draft().quote;
-        const body =
-          (ref
-            ? "[Quote " +
-              name() +
-              " · " +
-              ref.key +
-              "]\n" +
-              ref.text +
-              "\n[End quote]\n\n"
-            : "") + op.text;
+        const body = composeMessage(draft().citations, op.text);
         await command("actor.send", {
           actorId: actor,
           kind: op.action,
@@ -1168,7 +1176,7 @@ export function mountConversation(
           return;
         } else await command("terminal.command", { command: op.command });
       }
-      if (!op.fromToolbar && turn === epoch && input.value === old) {
+      if (!op.fromToolbar && turn === epoch && input.value === old && JSON.stringify(draft()) === snapshot) {
         delete memory.drafts[key];
         save();
         input.value = "";

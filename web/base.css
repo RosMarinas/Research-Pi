@@ -304,16 +304,17 @@
     font-size: 11px;
   }
   #quote {
-    display: flex;
-    align-items: flex-start;
-    gap: 5px;
-  }
-  #quote .cite {
-    max-height: 82px;
+    display: grid;
+    gap: 3px;
+    max-height: 24vh;
     overflow: auto;
-    flex: 1;
-    margin-bottom: 8px;
   }
+  #quote details, .citation-comment { border-inline-start: 2px solid var(--line); padding-inline-start: 6px; }
+  #quote summary { display: flex; align-items: center; gap: 4px; cursor: pointer; font-size: 0.85em; }
+  #quote summary::before { content: "›"; }
+  #quote details[open] summary::before { content: "⌄"; }
+  #quote summary span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #quote textarea { height: auto; min-height: 2lh; }
   #quote:empty {
     display: none;
   }

@@ -1,3 +1,4 @@
+import { parseMessage } from "./drafts.js";
 import { addFileChip } from "./file-links.js";
 import { actionIcon } from "./icons.js";
 import { decorateResearch } from "./research-cards.js";
@@ -24,6 +25,38 @@ export function createFeedRenderer({
     return img;
   }
   function messageText(text, opts, user) {
+    const { citations, text: bodyText } = parseMessage(text);
+    if (citations.length) {
+      const fragment = document.createDocumentFragment();
+      for (const citation of citations) {
+        const b = el("button", "cite", "↳ " + citation.text);
+        b.onclick = () => {
+          const src = root.getElementById("msg-" + citation.key);
+          if (src) {
+            src.scrollIntoView({
+              block: "center",
+              behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
+                ? "instant"
+                : "smooth",
+            });
+            src.classList.remove("flash");
+            void src.offsetWidth;
+            src.classList.add("flash");
+          } else openHistory(citation.key);
+        };
+        fragment.append(b);
+        if (citation.comment) {
+          const comment = el("div", "rich citation-comment");
+          comment.append(renderMarkdown(citation.comment, opts));
+          fragment.append(comment);
+        }
+      }
+      fragment.append(renderBody(bodyText, opts, user));
+      return fragment;
+    }
+    return renderBody(text, opts, user);
+  }
+  function renderBody(text, opts, user) {
     const markers = ["Attachments (project paths)\n", "附件（项目内路径）\n"];
     let pos = -1,
       marker = "";
@@ -288,44 +321,19 @@ export function createFeedRenderer({
     }
     {
       const original = m.text || "";
-      const parts =
-        original.match(
-          /^\[Quote (.+?) · ([^\n]+)\]\n([\s\S]*?)\n\[End quote\]\n\n([\s\S]*)$/,
-        ) ||
-        original.match(
-          /^〔引用 (.+?) · ([^\n]+)〕\n([\s\S]*?)\n〔引用结束〕\n\n([\s\S]*)$/,
-        );
-      if (m.kind !== "user" || m.label)
-        article.append(el("div", "who", m.label || name()));
-      if (parts) {
-        const b = el("button", "cite", "↳ " + parts[3]);
-        b.onclick = () => {
-          const src = root.getElementById("msg-" + parts[2]);
-          if (src) {
-            src.scrollIntoView({
-              block: "center",
-              behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
-                ? "instant"
-                : "smooth",
-            });
-            src.classList.remove("flash");
-            void src.offsetWidth;
-            src.classList.add("flash");
-          } else openHistory(parts[2]);
-        };
-        article.append(b);
-      }
-      const body = el("div", "body rich");
-      body.dataset.key = key;
       const project = getProject();
       const opts = { root, projectId: project.id, cwd: project.cwd };
+      if (m.kind !== "user" || m.label)
+        article.append(el("div", "who", m.label || name()));
+      const body = el("div", "body rich");
+      body.dataset.key = key;
       if (m.blocks?.some((b) => b.type === "image")) {
         for (const block of m.blocks) {
           if (block.type === "image") body.append(nativeImage(block));
           else
             body.append(
               messageText(
-                parts ? parts[4] : block.text,
+                block.text || "",
                 opts,
                 m.kind === "user",
               ),
@@ -333,7 +341,7 @@ export function createFeedRenderer({
         }
       } else
         body.append(
-          messageText(parts ? parts[4] : original, opts, m.kind === "user"),
+          messageText(original, opts, m.kind === "user"),
         );
       for (const table of body.querySelectorAll("table")) {
         const wrap = table.closest(".pi-table-wrap");
