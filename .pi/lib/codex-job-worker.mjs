@@ -987,7 +987,7 @@ async function main() {
 			{
 				type: "function",
 				name: "consult_research_pi",
-				description: "Discuss a question, discovery or disagreement with the Leader or user. Default queues a discussion and lets you continue; set wait=true only when you need an answer before proceeding. For an advisor not currently available, ask the Leader to arrange a consultation.",
+				description: "Discuss questions, disagreements or findings that affect the Leader's or user's next decision. Routine progress and receipt acknowledgements belong in activity logs; final handoffs use submit_research_pi_result without a duplicate consultation. Default queues a discussion while you continue; set wait=true when you need an answer. Ask the Leader to arrange an unavailable advisor when useful.",
 				inputSchema: {
 					type: "object",
 					additionalProperties: false,

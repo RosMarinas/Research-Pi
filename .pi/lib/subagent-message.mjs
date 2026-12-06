@@ -283,7 +283,7 @@ export function runtimeDirectedMessageCard(message, actors = []) {
 		metadata.jobId ? `Job: ${line(metadata.jobId)}.` : undefined,
 		metadata.requestId ? `Request: ${line(metadata.requestId)}.` : undefined,
 		metadata.kind ? `Purpose: ${line(metadata.kind)}.` : undefined,
-		metadata.kind === "research_discussion" ? `Audience: ${line(metadata.audience) || "leader"}. Reply to ${line(message.from)} through the subagent mailbox; the sender may still be working.` : undefined,
+		metadata.kind === "research_discussion" ? `Audience: ${line(metadata.audience) || "leader"}. Reply through the subagent mailbox only if an answer or change of direction is needed. No acknowledgement is required; the sender may still be working.` : undefined,
 		message?.type === "ask"
 			? "Reply to the sender only if a decision or answer is needed. This participant message is not a structured subagent approval request."
 			: "No acknowledgement or status lookup is required. Act only on information relevant to the current task.",
