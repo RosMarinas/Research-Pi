@@ -1,29 +1,53 @@
-# Research Pi Web Workspace
+# Research Pi Web Hub
 
-Web interface for managing local Research Pi Hosts, worktrees, subagents, experiment ledgers, and artifacts.
+Unified Web interface for managing local Research Pi Runtime Hosts, worktrees, subagents, experiment ledgers, and artifacts.
 
-## Starting the Web UI
+## Two-Layer Architecture
 
-Run from the repository root:
+1. **Per-Workspace Runtime Host**: Each workspace runs one resident Runtime Host (`native-runtime-process.mjs`) owning execution, tools, subagents, and session files. Detaching the TUI (`Ctrl+]`) or stopping/restarting the Web Hub never interrupts background Runtime Hosts.
+2. **Global Web Hub**: One `web/server.mjs` process connects directly to every active Runtime Host over Unix sockets and serves the browser UI + optional Tailscale HTTPS gateway.
+
+## CLI Entrypoints
+
+Run via `./run-pi.sh` (or `pi` when installed):
+
+```sh
+# Workspace Host + TUI (also ensures Web Hub if `pi config web` is enabled)
+./run-pi.sh
+
+# Open workspace in background Host + Web Hub (no terminal occupied)
+./run-pi.sh open [--tailscale] [--no-browser]
+
+# Inspect workspace or all running Runtime Hosts
+./run-pi.sh status
+./run-pi.sh ps
+
+# Stop or restart Runtime Hosts (only the workspace Host, or --all)
+./run-pi.sh stop [--all]
+./run-pi.sh restart [--all]
+./run-pi.sh runtime [ls|start|attach|status|restart|stop] [--all]
+```
+
+### Global Web Hub (`pi web`)
 
 ```sh
 # Local-only mode (http://127.0.0.1:8174)
-./run-pi.sh ui start
+./run-pi.sh web start
 
 # Local + Tailscale Serve HTTPS remote access
-./run-pi.sh ui start --tailscale
+./run-pi.sh web start --tailscale
 
 # Check status and print the #token=... remote URL
-./run-pi.sh ui status
+./run-pi.sh web status
 
-# Stop or restart
-./run-pi.sh ui stop
-./run-pi.sh ui restart --tailscale
+# Stop or restart Web Hub (never touches running Runtime Hosts)
+./run-pi.sh web stop
+./run-pi.sh web restart --tailscale
 ```
 
 Options:
 - `--port <n>`: Local HTTP port (default `8174`)
-- `--tailscale`: Expose via `tailscale serve --https=<port>` with dual authentication (`tailscale-user-login` + persisted access token)
+- `--tailscale` / `--local`: Force Tailscale Serve mode or local-only mode
 - `--https-port <n>`: Tailscale Serve HTTPS port (default `8443`)
 - `--auto-https-port`: Pick the next free HTTPS port if `8443` is occupied
 - `--open`: Open the local URL in the default browser on macOS
@@ -33,11 +57,11 @@ Options:
 
 ```sh
 # Enable login autostart (with optional --tailscale)
-./run-pi.sh ui autostart enable --tailscale
+./run-pi.sh web autostart enable --tailscale
 
 # Check status or disable
-./run-pi.sh ui autostart status
-./run-pi.sh ui autostart disable
+./run-pi.sh web autostart status
+./run-pi.sh web autostart disable
 ```
 
 ## Remote Access Security

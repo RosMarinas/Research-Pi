@@ -23,7 +23,7 @@ const useAdvertisedCatalog = `			const legacy = state.models?.availableModels ??
 				currentModelId,
 				availableModels: modelOptions.flatMap((modelOpt) => {
 					if (qualified(modelOpt.value)) return [{ modelId: modelOpt.value, name: modelOpt.name }];
-					const advertised = legacy.filter((entry) => splitEffortSuffix(entry.modelId)?.base === modelOpt.value);
+					const advertised = legacy.filter((entry) => entry.modelId === modelOpt.value || splitEffortSuffix(entry.modelId)?.base === modelOpt.value);
 					return advertised.length ? advertised : thoughtOptions.map((thoughtOpt) => ({
 						modelId: modelOpt.value + "-" + thoughtOpt.value,
 						name: modelOpt.name + " (" + thoughtOpt.name + ")",
@@ -31,8 +31,7 @@ const useAdvertisedCatalog = `			const legacy = state.models?.availableModels ??
 				}),
 			};`;
 
-export function prepareAntigravityAcpCatalog(agentDir) {
-	const root = join(agentDir, "npm", "node_modules", "pi-antigravity-acp-provider");
+export function prepareAntigravityAcpCatalog(root) {
 	let path, source;
 	try {
 		const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));

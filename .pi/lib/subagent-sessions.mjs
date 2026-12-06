@@ -165,6 +165,7 @@ export function buildPiRunnerArgs(input) {
 	}
 	if (input.boundaryExtension) args.push("--extension", input.boundaryExtension);
 	args.push("--extension", fileURLToPath(new URL("../extensions/research-mode.ts", import.meta.url)));
+	for (const extension of input.providerExtensions ?? []) args.push("--extension", extension);
 	if (input.model && input.model !== "inherit") args.push("--model", input.model);
 	if (input.thinking && input.thinking !== "inherit") {
 		args.push("--thinking", input.thinking === "none" ? "off" : input.thinking);
@@ -325,7 +326,7 @@ export function createSubagentSessionManager(options = {}) {
 		job.sessionId ??= randomUUID();
 		job.closed = false; job.residency = "warm";
 		await persistJob(job);
-		const args = buildPiRunnerArgs({ ...job, sessionDir, boundaryExtension, resumeSessionFile: job.resumeSessionFile });
+		const args = buildPiRunnerArgs({ ...job, sessionDir, boundaryExtension, resumeSessionFile: job.resumeSessionFile, providerExtensions: options.providerExtensions?.() ?? [] });
 		const child = spawnProcess(process.execPath, [options.piRunner ?? fileURLToPath(new URL("./subagent-native-process.mjs", import.meta.url)), ...args], {
 			cwd: job.cwd,
 			env: { ...(options.environment ?? process.env),

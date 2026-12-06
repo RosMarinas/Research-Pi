@@ -12,9 +12,11 @@ import {
   removeUiStateIfOwned,
   resolveInstallRoot,
 } from "./ui-auth.mjs";
+import { listNativeRuntimes } from "../.pi/lib/native-runtime-launcher.mjs";
 
 const runFile = promisify(execFile);
-const LAUNCH_LABEL = "com.research-pi.ui";
+const LAUNCH_LABEL = "com.research-pi.web";
+const LEGACY_LAUNCH_LABEL = "com.research-pi.ui";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function escapeXml(value) {
@@ -31,6 +33,7 @@ export function buildLaunchAgentPlist({
   nodePath = process.execPath,
   serverPath,
   installRoot,
+  stateRoot,
   logPath,
   args = [],
 }) {
@@ -46,6 +49,9 @@ export function buildLaunchAgentPlist({
     "/usr/sbin",
     "/sbin",
   ].join(":");
+  const stateDirEntry = stateRoot
+    ? `\n    <key>RESEARCH_PI_STATE_DIR</key>\n    <string>${escapeXml(stateRoot)}</string>`
+    : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -63,7 +69,7 @@ ${programArgs}
     <key>PATH</key>
     <string>${escapeXml(pathValue)}</string>
     <key>RESEARCH_PI_INSTALL</key>
-    <string>${escapeXml(installRoot)}</string>
+    <string>${escapeXml(installRoot)}</string>${stateDirEntry}
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -83,6 +89,7 @@ function parseUiFlags(argv) {
     port: 8174,
     portSpecified: false,
     tailscale: false,
+    local: false,
     httpsPort: 8443,
     httpsPortSpecified: false,
     autoHttpsPort: false,
@@ -96,6 +103,7 @@ function parseUiFlags(argv) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--tailscale") opts.tailscale = true;
+    else if (arg === "--local") opts.local = true;
     else if (arg === "--auto-https-port") opts.autoHttpsPort = true;
     else if (arg === "--open") opts.open = true;
     else if (arg === "--foreground") opts.foreground = true;
@@ -118,44 +126,51 @@ function parseUiFlags(argv) {
       rest.push(arg);
     }
   }
-  if (!Number.isInteger(opts.port) || opts.port < 1 || opts.port > 65535)
+  if (opts.tailscale && opts.local) {
+    throw new Error("Cannot combine --tailscale and --local");
+  }
+  if (!Number.isInteger(opts.port) || opts.port < 1 || opts.port > 65535) {
     throw new Error("Invalid --port value: " + opts.port);
+  }
   if (
     !Number.isInteger(opts.httpsPort) ||
     opts.httpsPort < 1 ||
     opts.httpsPort > 65535
-  )
+  ) {
     throw new Error("Invalid --https-port value: " + opts.httpsPort);
+  }
   return { opts, rest };
 }
 
 function buildServerArgs(opts) {
   const args = ["--port", String(opts.port)];
   if (opts.tailscale) args.push("--tailscale");
-  if (opts.httpsPortSpecified)
+  if (opts.httpsPortSpecified) {
     args.push("--https-port", String(opts.httpsPort));
+  }
   if (opts.autoHttpsPort) args.push("--auto-https-port");
   return args;
 }
 
 function printHelp() {
   process.stdout.write(`Usage:
-  ./run-pi.sh ui [start] [--tailscale] [--port <n>] [--https-port <n>] [--auto-https-port] [--open] [--foreground]
-  ./run-pi.sh ui status [--json]
-  ./run-pi.sh ui stop
-  ./run-pi.sh ui restart [start options...]
-  ./run-pi.sh ui autostart <enable|disable|status> [--tailscale] [--port <n>] [--https-port <n>] [--auto-https-port]
+  pi web [start] [--tailscale|--local] [--port <n>] [--https-port <n>] [--auto-https-port] [--open] [--foreground]
+  pi web status [--json]
+  pi web stop
+  pi web restart [start options...]
+  pi web autostart <enable|disable|status> [--tailscale|--local] [--port <n>] [--https-port <n>] [--auto-https-port]
 `);
 }
 
-function plistPath() {
-  return join(homedir(), "Library", "LaunchAgents", LAUNCH_LABEL + ".plist");
+function plistPath(label = LAUNCH_LABEL) {
+  return join(homedir(), "Library", "LaunchAgents", label + ".plist");
 }
 
 async function launchdStatus() {
-  if (process.platform !== "darwin")
+  if (process.platform !== "darwin") {
     return { supported: false, installed: false, loaded: false };
-  const path = plistPath();
+  }
+  const path = plistPath(LAUNCH_LABEL);
   let installed = false;
   try {
     await readFile(path, "utf8");
@@ -174,17 +189,19 @@ async function launchdStatus() {
   return { supported: true, installed, loaded, plistPath: path };
 }
 
+async function buildTailscaleAccessUrl(state, stateRoot) {
+  if (!state?.tailscaleUrl) return null;
+  const token = await persistentUiToken(stateRoot).catch(() => null);
+  return `${state.tailscaleUrl}${token ? "/#token=" + token : ""}`;
+}
+
 async function printRunningState(state, stateRoot, logPath) {
-  const token = state.tailscaleUrl
-    ? await persistentUiToken(stateRoot).catch(() => null)
-    : null;
-  process.stdout.write(`Research Pi Web UI: running (PID ${state.pid})\n`);
+  const tailscaleAccessUrl = await buildTailscaleAccessUrl(state, stateRoot);
+  process.stdout.write(`Research Pi Web Hub: running (PID ${state.pid})\n`);
   process.stdout.write(`Mode: ${state.mode}\n`);
   process.stdout.write(`Local URL: ${state.localUrl}\n`);
-  if (state.tailscaleUrl) {
-    process.stdout.write(
-      `Tailscale URL: ${state.tailscaleUrl}${token ? "/#token=" + token : ""}\n`,
-    );
+  if (tailscaleAccessUrl) {
+    process.stdout.write(`Tailscale URL: ${tailscaleAccessUrl}\n`);
   }
   if (logPath) process.stdout.write(`Log: ${logPath}\n`);
 }
@@ -213,30 +230,56 @@ async function stopServer(stateRoot) {
   return true;
 }
 
-async function startServer({ opts, stateRoot, serverPath, installRoot }) {
-  const existing = await readUiState(stateRoot);
+export async function ensureWebHub({
+  stateRoot,
+  installRoot,
+  serverPath = join(dirname(fileURLToPath(import.meta.url)), "server.mjs"),
+  port = 8174,
+  portSpecified = false,
+  tailscale = false,
+  httpsPort = 8443,
+  httpsPortSpecified = false,
+  autoHttpsPort = false,
+  foreground = false,
+  preferExisting = true,
+  quiet = false,
+  open = false,
+}) {
   const logPath = join(stateRoot, "web-ui", "server.log");
+  const existing = await readUiState(stateRoot);
   if (existing && isPidAlive(existing.pid)) {
-    const wantedMode = opts.tailscale ? "tailscale" : "local";
+    const wantedMode = tailscale ? "tailscale" : "local";
     if (
-      existing.mode !== wantedMode ||
-      (opts.portSpecified && existing.port !== opts.port)
+      !preferExisting &&
+      (existing.mode !== wantedMode ||
+        (portSpecified && existing.port !== port))
     ) {
       throw new Error(
-        `Web UI is already running (${existing.mode} on port ${existing.port}). Run "./run-pi.sh ui restart" to apply new options.`,
+        `Web Hub is already running (${existing.mode} on port ${existing.port}). Run "pi web restart" to apply new options.`,
       );
     }
-    await printRunningState(existing, stateRoot, logPath);
-    if (opts.open && process.platform === "darwin") {
+    const tailscaleAccessUrl = await buildTailscaleAccessUrl(existing, stateRoot);
+    if (!quiet) await printRunningState(existing, stateRoot, logPath);
+    if (open && process.platform === "darwin") {
       await runFile("/usr/bin/open", [existing.localUrl]).catch(() => {});
     }
-    return;
+    return { state: existing, started: false, tailscaleAccessUrl };
   }
 
-  const serverArgs = buildServerArgs(opts);
-  const env = { ...process.env, RESEARCH_PI_INSTALL: installRoot };
+  const serverArgs = buildServerArgs({
+    port,
+    tailscale,
+    httpsPort,
+    httpsPortSpecified,
+    autoHttpsPort,
+  });
+  const env = {
+    ...process.env,
+    RESEARCH_PI_INSTALL: installRoot,
+    RESEARCH_PI_STATE_DIR: stateRoot,
+  };
 
-  if (opts.foreground) {
+  if (foreground) {
     await new Promise((resolveRun, rejectRun) => {
       const child = spawn(process.execPath, [serverPath, ...serverArgs], {
         cwd: installRoot,
@@ -250,7 +293,7 @@ async function startServer({ opts, stateRoot, serverPath, installRoot }) {
         resolveRun();
       });
     });
-    return;
+    return { state: null, started: false, tailscaleAccessUrl: null };
   }
 
   await mkdir(join(stateRoot, "web-ui"), { recursive: true, mode: 0o700 });
@@ -282,7 +325,7 @@ async function startServer({ opts, stateRoot, serverPath, installRoot }) {
         .slice(-10)
         .join("\n");
       throw new Error(
-        `Web UI failed to start (code ${exited.code ?? exited.signal}).${tail ? "\n" + tail : ""}`,
+        `Web Hub failed to start (code ${exited.code ?? exited.signal}).${tail ? "\n" + tail : ""}`,
       );
     }
     const candidate = await readUiState(stateRoot);
@@ -293,42 +336,67 @@ async function startServer({ opts, stateRoot, serverPath, installRoot }) {
     await sleep(150);
   }
   if (!state) {
-    throw new Error(`Timed out waiting for Web UI to start. Check ${logPath}`);
+    throw new Error(`Timed out waiting for Web Hub to start. Check ${logPath}`);
   }
-  await printRunningState(state, stateRoot, logPath);
-  if (opts.open && process.platform === "darwin") {
+  const tailscaleAccessUrl = await buildTailscaleAccessUrl(state, stateRoot);
+  if (!quiet) await printRunningState(state, stateRoot, logPath);
+  if (open && process.platform === "darwin") {
     await runFile("/usr/bin/open", [state.localUrl]).catch(() => {});
   }
+  return { state, started: true, tailscaleAccessUrl };
 }
 
-export async function runUiCommand(argv = []) {
+export async function runWebCommand(argv = [], context = {}) {
   const { opts, rest } = parseUiFlags(argv);
   if (opts.help || rest[0] === "help") {
     printHelp();
     return;
   }
   const here = dirname(fileURLToPath(import.meta.url));
-  const installRoot = await resolveInstallRoot(here);
-  const stateRoot = join(installRoot, ".pi");
+  const installRoot = context.installRoot || (await resolveInstallRoot(here));
+  const stateRoot =
+    context.stateRoot ||
+    process.env.RESEARCH_PI_STATE_DIR ||
+    join(installRoot, ".pi");
   const serverPath = join(here, "server.mjs");
+  const webDefaults = context.webDefaults || {};
   const subcommand = rest[0] || "start";
+
+  const resolvedPort = opts.portSpecified
+    ? opts.port
+    : webDefaults.port > 0
+      ? webDefaults.port
+      : opts.port;
+  const resolvedTailscale = opts.local
+    ? false
+    : opts.tailscale || webDefaults.mode === "tailscale";
+  const resolvedHttpsPort = opts.httpsPortSpecified
+    ? opts.httpsPort
+    : webDefaults.httpsPort > 0
+      ? webDefaults.httpsPort
+      : opts.httpsPort;
 
   if (subcommand === "status") {
     const state = await readUiState(stateRoot);
     const running = Boolean(state && isPidAlive(state.pid));
-    const token =
-      running && state.tailscaleUrl
-        ? await persistentUiToken(stateRoot).catch(() => null)
-        : null;
+    const tailscaleAccessUrl = running
+      ? await buildTailscaleAccessUrl(state, stateRoot)
+      : null;
     const autostart = await launchdStatus();
+    const hosts = await listNativeRuntimes(stateRoot).catch(() => []);
     const payload = {
       running,
       state: running ? state : null,
-      tailscaleAccessUrl:
-        running && state.tailscaleUrl && token
-          ? `${state.tailscaleUrl}/#token=${token}`
-          : null,
+      tailscaleAccessUrl,
       autostart,
+      hosts: hosts.map((h) => ({
+        id: h.id,
+        pid: h.pid,
+        cwd: h.cwd,
+        ready: Boolean(h.state?.ready),
+        idle: Boolean(h.state?.idle),
+        sessionId: h.state?.sessionId ?? null,
+      })),
     };
     if (opts.json) {
       process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
@@ -341,8 +409,11 @@ export async function runUiCommand(argv = []) {
         join(stateRoot, "web-ui", "server.log"),
       );
     } else {
-      process.stdout.write("Research Pi Web UI: stopped\n");
+      process.stdout.write("Research Pi Web Hub: stopped\n");
     }
+    process.stdout.write(
+      `Runtime Hosts: ${hosts.length} running${hosts.length ? " (use 'pi ps' to list)" : ""}\n`,
+    );
     if (autostart.supported) {
       process.stdout.write(
         `Autostart (LaunchAgent): ${autostart.loaded ? "enabled and loaded" : autostart.installed ? "installed (not loaded)" : "disabled"}\n`,
@@ -354,7 +425,9 @@ export async function runUiCommand(argv = []) {
   if (subcommand === "stop") {
     const stopped = await stopServer(stateRoot);
     process.stdout.write(
-      stopped ? "Stopped Research Pi Web UI\n" : "Research Pi Web UI is not running\n",
+      stopped
+        ? "Stopped Research Pi Web Hub (background Runtime Hosts continue running)\n"
+        : "Research Pi Web Hub is not running\n",
     );
     return;
   }
@@ -362,20 +435,48 @@ export async function runUiCommand(argv = []) {
   if (subcommand === "restart") {
     const previous = await readUiState(stateRoot);
     await stopServer(stateRoot);
-    const merged = {
-      ...opts,
-      port: opts.portSpecified ? opts.port : (previous?.port || opts.port),
-      tailscale: opts.tailscale || previous?.mode === "tailscale",
+    await ensureWebHub({
+      stateRoot,
+      installRoot,
+      serverPath,
+      port: opts.portSpecified
+        ? opts.port
+        : previous?.port || resolvedPort,
+      portSpecified: opts.portSpecified,
+      tailscale: opts.local
+        ? false
+        : opts.tailscale ||
+          (previous
+            ? previous.mode === "tailscale"
+            : webDefaults.mode === "tailscale"),
       httpsPort: opts.httpsPortSpecified
         ? opts.httpsPort
-        : (previous?.tailscaleHttpsPort || opts.httpsPort),
-    };
-    await startServer({ opts: merged, stateRoot, serverPath, installRoot });
+        : previous?.tailscaleHttpsPort || resolvedHttpsPort,
+      httpsPortSpecified:
+        opts.httpsPortSpecified || Boolean(previous?.tailscaleHttpsPort),
+      autoHttpsPort: opts.autoHttpsPort,
+      foreground: opts.foreground,
+      open: opts.open,
+      preferExisting: false,
+    });
     return;
   }
 
   if (subcommand === "start") {
-    await startServer({ opts, stateRoot, serverPath, installRoot });
+    await ensureWebHub({
+      stateRoot,
+      installRoot,
+      serverPath,
+      port: resolvedPort,
+      portSpecified: opts.portSpecified,
+      tailscale: resolvedTailscale,
+      httpsPort: resolvedHttpsPort,
+      httpsPortSpecified: opts.httpsPortSpecified,
+      autoHttpsPort: opts.autoHttpsPort,
+      foreground: opts.foreground,
+      open: opts.open,
+      preferExisting: false,
+    });
     return;
   }
 
@@ -384,7 +485,8 @@ export async function runUiCommand(argv = []) {
       throw new Error("LaunchAgent autostart is only supported on macOS");
     }
     const action = rest[1] || "status";
-    const file = plistPath();
+    const file = plistPath(LAUNCH_LABEL);
+    const legacyFile = plistPath(LEGACY_LAUNCH_LABEL);
     const domain = `gui/${process.getuid()}`;
     if (action === "status") {
       const status = await launchdStatus();
@@ -395,8 +497,10 @@ export async function runUiCommand(argv = []) {
     }
     if (action === "disable") {
       await runFile("launchctl", ["bootout", domain, file]).catch(() => {});
+      await runFile("launchctl", ["bootout", domain, legacyFile]).catch(() => {});
       await rm(file, { force: true });
-      process.stdout.write("Disabled Research Pi Web UI autostart\n");
+      await rm(legacyFile, { force: true });
+      process.stdout.write("Disabled Research Pi Web Hub autostart\n");
       return;
     }
     if (action === "enable") {
@@ -408,14 +512,25 @@ export async function runUiCommand(argv = []) {
         nodePath: process.execPath,
         serverPath,
         installRoot,
+        stateRoot,
         logPath,
-        args: buildServerArgs(opts),
+        args: buildServerArgs({
+          port: resolvedPort,
+          tailscale: resolvedTailscale,
+          httpsPort: resolvedHttpsPort,
+          httpsPortSpecified: opts.httpsPortSpecified,
+          autoHttpsPort: opts.autoHttpsPort,
+        }),
       });
+      await runFile("launchctl", ["bootout", domain, legacyFile]).catch(() => {});
+      await rm(legacyFile, { force: true });
       await writeFile(file, plist, { mode: 0o644 });
       await chmod(file, 0o644);
       await runFile("launchctl", ["bootout", domain, file]).catch(() => {});
       await runFile("launchctl", ["bootstrap", domain, file]);
-      process.stdout.write(`Enabled Research Pi Web UI autostart\nPlist: ${file}\nLog: ${logPath}\n`);
+      process.stdout.write(
+        `Enabled Research Pi Web Hub autostart\nPlist: ${file}\nLog: ${logPath}\n`,
+      );
       const deadline = Date.now() + 8000;
       while (Date.now() < deadline) {
         const state = await readUiState(stateRoot);
@@ -427,10 +542,10 @@ export async function runUiCommand(argv = []) {
       }
       return;
     }
-    throw new Error("Usage: ./run-pi.sh ui autostart <enable|disable|status>");
+    throw new Error("Usage: pi web autostart <enable|disable|status>");
   }
 
   throw new Error(
-    `Unknown ui subcommand: ${subcommand}. Run "./run-pi.sh ui --help" for usage.`,
+    `Unknown web subcommand: ${subcommand}. Run "pi web --help" for usage.`,
   );
 }

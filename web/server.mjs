@@ -6,7 +6,9 @@ import { cloudSeries, slurmJob } from "./research-data.mjs";
 import { actorEventMetadata } from "./research-events.js";
 import { toolArgs, memoryHits, researchReceipt } from "./tool-activity.js";
 import { listSessions, resumeSession } from "./resume.mjs";
+import { createHostBridgePool } from "./host-bridge.mjs";
 import { residentRequest } from "../.pi/lib/web-terminal.mjs";
+import { stopNativeRuntime } from "../.pi/lib/native-runtime-launcher.mjs";
 import { chooseFolder, droppedFolder } from "./folder-picker.mjs";
 import {
   actorNetwork,
@@ -52,8 +54,9 @@ const run = promisify(execFile);
 const unzip = promisify(gunzip);
 const here = dirname(fileURLToPath(import.meta.url));
 const install = await resolveInstallRoot(here);
-const root = join(install, ".pi");
+const root = process.env.RESEARCH_PI_STATE_DIR || join(install, ".pi");
 const highlightCode = createShikiService(install);
+const bridges = createHostBridgePool({ stateRoot: root });
 
 function parseServerArgs(argv) {
   let port = Number(process.env.PORT || 8174);
@@ -79,8 +82,6 @@ function parseServerArgs(argv) {
 const serverConfig = parseServerArgs(process.argv.slice(2));
 const uiToken = await persistentUiToken(root);
 const sessionCookieName = uiSessionCookieName(uiToken);
-const cookieName = (value) =>
-  "rpi_web_" + createHash("sha256").update(value).digest("hex").slice(0, 16);
 let tailnet = null;
 let tailscaleLib = null;
 if (serverConfig.tailscale) {
@@ -120,20 +121,19 @@ const hostsDir = join(root, "native-hosts");
 async function projectById(id) {
   if (!/^[a-f0-9]{24}$/.test(id)) return null;
   try {
-    const host = await json(join(hostsDir, id, "access.json"));
+    const directory = join(hostsDir, id);
+    const host = await json(join(directory, "access.json"));
     process.kill(host.pid, 0);
-    let gateway;
-    try {
-      const g = await json(join(hostsDir, id, "native-gateway.json"));
-      process.kill(g.pid, 0);
-      gateway = new URL(g.localUrl);
-    } catch {}
     return {
       id,
+      pid: host.pid,
       cwd: await realpath(host.cwd),
       name: basename(host.cwd),
-      gateway,
       instance: host.instance,
+      terminalSocket: host.terminalSocket,
+      bridgeSocket: host.bridgeSocket,
+      directory,
+      connected: true,
     };
   } catch {
     return null;
@@ -152,8 +152,12 @@ async function projects() {
     if (e.code === "ENOENT") return [];
     throw e;
   });
-  const hosts = await Promise.all(ids.map(projectById));
-  return hosts.filter(Boolean).sort((a, b) => a.name.localeCompare(b.name));
+  const live = (await Promise.all(ids.map(projectById)))
+    .filter(Boolean)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  await bridges.prune(new Set(live.map((h) => h.id))).catch(() => {});
+  await Promise.all(live.map((h) => bridges.ensure(h).catch(() => {})));
+  return live;
 }
 // Actor panes render their own transcript. Keep only the Leader session metadata.
 function actorSession({ entries, ...state }) {
@@ -317,7 +321,6 @@ const index = assets
   .bytes.toString()
   .replace(/(href|src)="\/(?!\/)/g, '$1="' + prefix + "/");
 const zip = promisify(gzip);
-const WS = requireInstall("ws");
 const server = http.createServer(async (req, res) => {
   const output = (code, data) => {
     if (res.destroyed) return;
@@ -487,15 +490,52 @@ const server = http.createServer(async (req, res) => {
       try {
         await run(
           join(install, "run-pi.sh"),
-          ["web", "start", "--workspace", cwd, "--web"],
-          { cwd: install, timeout: 90000 },
+          ["runtime", "start", "--workspace", cwd],
+          {
+            cwd: install,
+            env: { ...process.env, RESEARCH_PI_STATE_DIR: root },
+            timeout: 90000,
+          },
         );
       } catch {
         throw Error("Failed to start Host; check the project's Host logs");
       }
       const found = (await projects()).find((p) => p.cwd === cwd);
-      if (!found?.gateway) throw Error("Project gateway is not ready yet");
+      if (!found) throw Error("Project Host is not ready yet");
+      await bridges.ensure(found);
       return output(200, { id: found.id });
+    }
+    const lifecycleRoute = /^\/api\/projects\/([a-f0-9]{24})\/(stop|restart)$/.exec(
+      path,
+    );
+    if (lifecycleRoute && req.method === "POST") {
+      const project = await projectById(lifecycleRoute[1]);
+      if (!project) return output(404, { error: "Project is not running" });
+      if (lifecycleRoute[2] === "stop") {
+        await stopNativeRuntime(project);
+        await bridges.dispose(project.id);
+        return output(200, { ok: true, id: project.id });
+      }
+      try {
+        await run(
+          join(install, "run-pi.sh"),
+          ["restart", "--workspace", project.cwd, "--background", "--no-web"],
+          {
+            cwd: install,
+            env: { ...process.env, RESEARCH_PI_STATE_DIR: root },
+            timeout: 90000,
+          },
+        );
+      } catch {
+        throw Error("Failed to restart Host; check the project's Host logs");
+      }
+      const restarted = await projectById(project.id);
+      if (restarted) await bridges.ensure(restarted);
+      return output(200, {
+        ok: true,
+        id: project.id,
+        instance: restarted?.instance ?? null,
+      });
     }
     const runtimeRoute =
       /^\/api\/worktrees\/([a-f0-9]{24})\/(runtime|timeline|experiments|topology|memory-entry|watch-job)$/.exec(
@@ -603,11 +643,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && path === "/api/projects")
       return output(
         200,
-        (await projects()).map(({ id, name, cwd, gateway, instance }) => ({
+        (await projects()).map(({ id, name, cwd, instance }) => ({
           id,
           name,
           cwd,
-          connected: !!gateway,
+          connected: true,
           instance,
         })),
       );
@@ -615,21 +655,14 @@ const server = http.createServer(async (req, res) => {
       /^\/api\/projects\/([a-f0-9]{24})\/(sessions|resume)$/.exec(path);
     if (sessionRoute) {
       const project = await projectById(sessionRoute[1]);
-      if (
-        !project?.gateway ||
-        project.gateway.hostname !== "127.0.0.1" ||
-        project.gateway.protocol !== "http:"
-      )
-        throw Error("Project is not connected");
+      if (!project) throw Error("Project is not connected");
       const directory = join(root, "sessions");
       if (req.method === "GET" && sessionRoute[2] === "sessions")
         return output(200, await listSessions(directory, project.cwd));
       if (req.method === "POST" && sessionRoute[2] === "resume") {
         if (input.instance !== project.instance)
           throw Error("Worktree Host changed");
-        const token = new URLSearchParams(project.gateway.hash.slice(1)).get(
-          "token",
-        );
+        const bridge = await bridges.ensure(project);
         const checkOtherOwners = async (target) => {
           const base = join(root, "native-hosts");
           await Promise.all(
@@ -659,11 +692,10 @@ const server = http.createServer(async (req, res) => {
           await resumeSession({
             directory,
             project,
+            bridge,
             target: input.target,
             owner: input.sessionId,
-            WS,
             Terminal: requireInstall("@xterm/headless").Terminal,
-            cookie: cookieName(token) + "=" + token,
             checkOtherOwners,
           }),
         );
@@ -675,7 +707,7 @@ const server = http.createServer(async (req, res) => {
       );
     if (artifactRoute && req.method === "GET") {
       const p = await projectById(artifactRoute[1]);
-      if (!p?.gateway) throw Error("Project is not connected");
+      if (!p) throw Error("Project is not connected");
       const params = url.searchParams;
       if (artifactRoute[2] === "session-image")
         return await sessionArtifacts(join(root, "sessions"), p, params, res);
@@ -688,7 +720,7 @@ const server = http.createServer(async (req, res) => {
       /^\/api\/projects\/([a-f0-9]{24})\/(history|usage)$/.exec(path);
     if (historyRoute && req.method === "GET") {
       const p = await projectById(historyRoute[1]);
-      if (!p?.gateway) throw Error("Project is not connected");
+      if (!p) throw Error("Project is not connected");
       const id = url.searchParams.get("session");
       return output(
         200,
@@ -802,29 +834,20 @@ const server = http.createServer(async (req, res) => {
     }
     const events = /^\/api\/projects\/([a-f0-9]{24})\/events$/.exec(path);
     if (events && req.method === "GET") {
-      const gateway = (await projectById(events[1]))?.gateway;
+      const project = await projectById(events[1]);
       // A worktree switch can close the EventSource while host discovery awaits I/O.
-      // Its close event has already fired, so no upstream socket should be opened.
       if (res.destroyed) return;
-      if (
-        !gateway ||
-        gateway.hostname !== "127.0.0.1" ||
-        gateway.protocol !== "http:"
-      )
-        throw Error("Project is not connected");
-      const secret = new URLSearchParams(gateway.hash.slice(1)).get("token");
-      const socket = new WS("ws://" + gateway.host + "/ws", {
-        origin: gateway.origin,
-        headers: { Cookie: cookieName(secret) + "=" + secret },
-      });
+      if (!project) throw Error("Project is not connected");
+      const bridge = await bridges.ensure(project);
+      if (res.destroyed) return;
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         Connection: "keep-alive",
       });
       res.write(": connected\n\n");
-      socket.on("message", (raw) => {
+      const unsubscribe = bridge.subscribe((event) => {
         try {
-          const event = JSON.parse(raw);
+          if (!event) return;
           const ended =
             event.type === "agent_event" && event.event?.type === "message_end"
               ? event.event.message
@@ -887,18 +910,14 @@ const server = http.createServer(async (req, res) => {
             res.write("event: changed\ndata: {}\n\n");
         } catch {}
       });
-      socket.on("error", () => res.end());
-      socket.on("close", () => res.end());
-      res.on("close", () => socket.terminate());
+      res.on("close", unsubscribe);
       return;
     }
     const match = /^\/api\/projects\/([a-f0-9]{24})\/command$/.exec(path);
     if (!match || req.method !== "POST")
       return output(404, { error: "Endpoint not found" });
     const project = await projectById(match[1]);
-    const url_gateway = project?.gateway;
-    if (!url_gateway || url_gateway.protocol !== "http:" || url_gateway.hostname !== "127.0.0.1")
-      throw Error("Project gateway is not connected");
+    if (!project) throw Error("Project is not connected");
     if (!allowed.has(input.method) || input.instance !== project.instance)
       throw Error("Project connection changed, please refresh");
     if (
@@ -908,33 +927,27 @@ const server = http.createServer(async (req, res) => {
       )
     )
       throw Error("Enter a single-line Pi command");
-    const credential = new URLSearchParams(url_gateway.hash.slice(1)).get("token");
+    const bridge = await bridges.ensure(project);
     if (input.method === "state") {
       const key = input.params?.sharedRead
         ? JSON.stringify([project.id, project.instance, "state"])
         : null;
-      const { status, data } = await readWhilePending(key, async () => {
-        const snap = await fetch(url_gateway.origin + "/api/session", {
-          redirect: "error",
-          signal: AbortSignal.timeout(15000),
-          headers: { Cookie: cookieName(credential) + "=" + credential },
-        });
-        return { status: snap.status, data: await snap.json() };
-      });
+      const result = await readWhilePending(key, () => bridge.getState());
       if (res.destroyed) return;
-      if (!data.result) return output(status, data);
+      const data = { ok: true, result };
+      if (!data.result) return output(200, data);
       if (input.params?.view === "actor")
-        return output(status, { ...data, result: actorSession(data.result) });
+        return output(200, { ...data, result: actorSession(data.result) });
       if (typeof input.params?.knownTranscript === "string") {
-        const result = conditionalTranscript(
+        const nextResult = conditionalTranscript(
           { ...data.result },
           "entries",
           input.params.knownTranscript,
           data.result.sessionId,
         );
-        return output(status, { ...data, result });
+        return output(200, { ...data, result: nextResult });
       }
-      return output(status, data);
+      return output(200, data);
     }
     const sidebar =
       input.method === "actors" && input.params?.view === "sidebar";
@@ -954,22 +967,16 @@ const server = http.createServer(async (req, res) => {
           input.params,
         ])
       : null;
-    const { status, response } = await readWhilePending(key, async () => {
-      const upstream = await fetch(url_gateway.origin + "/api/command", {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(40000),
-        headers: {
-          Origin: url_gateway.origin,
-          "Content-Type": "application/json",
-          Cookie: cookieName(credential) + "=" + credential,
-        },
-        body: JSON.stringify({ ...input, transientRead: true }),
-      });
-      return { status: upstream.status, response: await upstream.json() };
-    });
+    const result = await readWhilePending(key, () =>
+      bridge.command({
+        id: input.id,
+        sessionId: input.sessionId,
+        method: input.method,
+        params: input.params,
+      }),
+    );
     if (res.destroyed) return;
-    const data = { ...response };
+    const data = { ok: true, result };
     if (sidebar && data.ok)
       data.result = data.result.map(({ id, label, role, action }) => ({
         id,
@@ -1029,7 +1036,7 @@ const server = http.createServer(async (req, res) => {
         );
       }
     }
-    return output(status, data);
+    return output(200, data);
   } catch (e) {
     if (!res.headersSent) output(e.status || 400, { error: e.message });
     else res.destroy();
@@ -1041,6 +1048,7 @@ let closing = false;
 async function shutdown(signalName) {
   if (closing) return;
   closing = true;
+  await bridges.closeAll().catch(() => {});
   if (tailnetServe) await tailnetServe.stop().catch(() => {});
   server.closeAllConnections?.();
   await new Promise((resolveClose) => server.close(resolveClose));
@@ -1084,3 +1092,4 @@ await writeUiState(root, {
 });
 console.log(localOrigin);
 if (tailnet) console.log(tailnet.origin + "/#token=" + uiToken);
+void projects().catch(() => {});

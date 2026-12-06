@@ -10,6 +10,8 @@ export function createSidebar({
   expandedRepos,
   saved,
   switchProject,
+  restartHost,
+  stopHost,
   actorListState,
   treeName,
   activate,
@@ -23,6 +25,22 @@ export function createSidebar({
 }) {
   const groupHeaders = new Map();
   const treeViews = new WeakMap();
+  let activeMenuId = null;
+  let busyHostId = null;
+  if (typeof document !== "undefined") {
+    document.addEventListener("pointerdown", (event) => {
+      if (activeMenuId && !event.target?.closest?.(".worktree-line")) {
+        activeMenuId = null;
+        nav();
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && activeMenuId) {
+        activeMenuId = null;
+        nav();
+      }
+    });
+  }
   function nav() {
     const { projects, project, actors, state } = getWorkspace();
     const n = $("nav");
@@ -80,6 +98,9 @@ export function createSidebar({
             : null;
         const viewKey = JSON.stringify([
           p === project,
+          p.connected,
+          activeMenuId === p.id,
+          busyHostId === p.id,
           items.open,
           items.loading,
           items.error,
@@ -137,6 +158,63 @@ export function createSidebar({
         runtime.onclick = () => openTile(p, runtimePane);
         bindDrag(runtime, runtimePane, p);
         line.append(button, runtime);
+        if (p.connected && (restartHost || stopHost)) {
+          const actions = make("button", "worktree-toggle worktree-actions-btn", "⋯");
+          actions.type = "button";
+          actions.disabled = busyHostId === p.id;
+          actions.title = "Host actions";
+          actions.setAttribute("aria-label", "Host actions for " + treeName(p));
+          actions.setAttribute("aria-expanded", String(activeMenuId === p.id));
+          actions.onclick = (event) => {
+            event.stopPropagation();
+            activeMenuId = activeMenuId === p.id ? null : p.id;
+            nav();
+          };
+          line.append(actions);
+          if (activeMenuId === p.id) {
+            const menu = make("div", "worktree-menu");
+            menu.setAttribute("role", "menu");
+            if (restartHost) {
+              const restartBtn = make("button", "", busyHostId === p.id ? "Restarting…" : "Restart Host");
+              restartBtn.type = "button";
+              restartBtn.setAttribute("role", "menuitem");
+              restartBtn.disabled = busyHostId === p.id;
+              restartBtn.onclick = async (event) => {
+                event.stopPropagation();
+                activeMenuId = null;
+                busyHostId = p.id;
+                nav();
+                try {
+                  await restartHost(p);
+                } finally {
+                  busyHostId = null;
+                  nav();
+                }
+              };
+              menu.append(restartBtn);
+            }
+            if (stopHost) {
+              const stopBtn = make("button", "danger", busyHostId === p.id ? "Stopping…" : "Stop Host");
+              stopBtn.type = "button";
+              stopBtn.setAttribute("role", "menuitem");
+              stopBtn.disabled = busyHostId === p.id;
+              stopBtn.onclick = async (event) => {
+                event.stopPropagation();
+                activeMenuId = null;
+                busyHostId = p.id;
+                nav();
+                try {
+                  await stopHost(p);
+                } finally {
+                  busyHostId = null;
+                  nav();
+                }
+              };
+              menu.append(stopBtn);
+            }
+            line.append(menu);
+          }
+        }
         view.line = line;
         children.push(line);
         if (!p.connected) continue;

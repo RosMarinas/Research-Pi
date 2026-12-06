@@ -853,6 +853,60 @@ function bindDrag(b, id, owner = project) {
     }
   };
 }
+async function restartHost(p) {
+  try {
+    const wasActive = project?.id === p.id;
+    await api("/api/projects/" + p.id + "/restart", {});
+    await discover();
+    const updated = projects.find((x) => x.id === p.id) || projects[0];
+    if (wasActive && updated) {
+      project = null;
+      switchProject(updated);
+    } else {
+      nav();
+    }
+  } catch (err) {
+    $("#workspace-error").replaceChildren(
+      make("small", "", err.message || "Failed to restart Host"),
+    );
+  }
+}
+async function stopHost(p) {
+  if (
+    typeof window.confirm === "function" &&
+    !window.confirm(
+      "Stop the background Research Pi Host for " +
+        treeName(p) +
+        "? Other projects and Web Hub will keep running.",
+    )
+  ) {
+    return;
+  }
+  try {
+    const wasActive = project?.id === p.id;
+    await api("/api/projects/" + p.id + "/stop", {});
+    runtimeCache.delete(p.id);
+    await discover();
+    if (wasActive) {
+      project = null;
+      const next =
+        projects.find((x) => x.connected) ||
+        projects.find((x) => x.id === p.id) ||
+        projects[0];
+      if (next) switchProject(next);
+      else {
+        nav();
+        draw();
+      }
+    } else {
+      nav();
+    }
+  } catch (err) {
+    $("#workspace-error").replaceChildren(
+      make("small", "", err.message || "Failed to stop Host"),
+    );
+  }
+}
 const nav = createSidebar({
   getWorkspace: () => ({ projects, project, actors, state }),
   $,
@@ -860,6 +914,8 @@ const nav = createSidebar({
   expandedRepos,
   saved,
   switchProject,
+  restartHost,
+  stopHost,
   actorListState,
   treeName,
   activate,
@@ -1163,7 +1219,7 @@ function renderRemoteAuth() {
   const hintText = make(
     "p",
     "",
-    "Open the #token=... URL printed by ./run-pi.sh ui status, or paste the access token below.",
+    "Open the #token=... URL printed by pi web status (or ./run-pi.sh web status), or paste the access token below.",
   );
   const inputToken = make("input", "");
   inputToken.type = "password";

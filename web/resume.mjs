@@ -111,39 +111,24 @@ const inProgress = new Set();
 export async function resumeSession({
   directory,
   project,
+  bridge,
   target,
   owner,
-  WS,
   Terminal,
-  cookie,
   checkOtherOwners,
 }) {
   if (!idPattern.test(target) || !idPattern.test(owner) || target === owner)
     throw Error("Select another saved session");
   if (inProgress.has(project.instance)) throw Error("Session switch already in progress");
   inProgress.add(project.instance);
-  const url = project.gateway,
-    headers = {
-      Cookie: cookie,
-      Origin: url.origin,
-      "Content-Type": "application/json",
-    };
-  let socket,
+  let termSession,
     term,
     seq = -1,
     hasSnapshot = false,
     disconnected = false,
     opened = false,
     submitted = false;
-  const state = async () => {
-    const r = await fetch(url.origin + "/api/session", {
-      headers,
-      signal: AbortSignal.timeout(6000),
-    });
-    const d = await r.json();
-    if (!r.ok) throw Error(d.error || "Host not connected");
-    return d.result;
-  };
+  const state = async () => await bridge.getState();
   const lines = () => {
     if (!term) return [];
     const b = term.buffer.active;
@@ -164,7 +149,7 @@ export async function resumeSession({
     } while (Date.now() < end);
     throw Error(reason);
   };
-  const input = (data) => socket.send(JSON.stringify({ type: "input", data }));
+  const input = (data) => termSession?.sendInput(data);
   const query = "re:^" + target;
   try {
     const candidates = (await listSessions(directory, project.cwd)).filter(
@@ -180,14 +165,9 @@ export async function resumeSession({
       current.dialogs?.length
     )
       throw Error("Active session changed or is currently running");
-    socket = new WS("ws://" + url.host + "/ws", {
-      origin: url.origin,
-      headers: { Cookie: cookie },
-    });
-    socket.on("error", () => (disconnected = true));
-    socket.on("close", () => (disconnected = true));
-    socket.on("message", (raw) => {
-      const e = JSON.parse(raw);
+    termSession = bridge.openTerminalSession();
+    termSession.onClose(() => (disconnected = true));
+    termSession.onEvent((e) => {
       if (e.type === "terminal_snapshot") {
         term = new Terminal({
           cols: e.cols,
@@ -209,19 +189,12 @@ export async function resumeSession({
     await until(() => hasSnapshot, "Timed out waiting for Host terminal view", 7000);
     if (isPicker(lines()))
       throw Error("Host resume picker is already open; finish or close it first");
-    const r = await fetch(url.origin + "/api/command", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        id: randomUUID(),
-        sessionId: owner,
-        method: "terminal.command",
-        params: { command: "/resume" },
-      }),
-      signal: AbortSignal.timeout(7000),
+    await bridge.command({
+      id: randomUUID(),
+      sessionId: owner,
+      method: "terminal.command",
+      params: { command: "/resume" },
     });
-    const ack = await r.json();
-    if (!r.ok || !ack.ok) throw Error(ack.error || "Unable to open session picker");
     await until(() => isPicker(lines()), "Pi session picker not detected");
     opened = true;
     input(query);
@@ -256,7 +229,7 @@ export async function resumeSession({
   } finally {
     if (opened && !submitted && !disconnected && isPicker(lines()))
       input("\x1b");
-    socket?.close();
+    termSession?.close();
     term?.dispose();
     inProgress.delete(project.instance);
   }

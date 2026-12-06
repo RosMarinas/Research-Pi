@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createConnection } from "node:net";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { attachWebDialogs } from "../lib/web-dialogs.mjs";
 import { createSubagentWatchClient, subagentWatchTranscript } from "../lib/subagent-watch.mjs";
@@ -123,10 +124,21 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		}
 	};
 	pi.registerCommand("web", {
-		description: "Show the private browser link for this Pi process (start with --web)",
+		description: "Show the global Research Pi Web Hub link",
 		handler: async (_args, ctx) => {
-			if (socket) publish({ type: "show_link" });
-			else ctx.ui.notify("Start a new Research Pi process with --web or --web-tailscale. The current process has no Web gateway.", "info");
+			const stateRoot = process.env.RESEARCH_PI_STATE_DIR ?? join(ctx.cwd, ".pi");
+			try {
+				const state = JSON.parse(await readFile(join(stateRoot, "web-ui", "state.json"), "utf8"));
+				process.kill(state.pid, 0);
+				let message = `Research Pi Web Hub: ${state.localUrl}`;
+				if (state.tailscaleUrl) {
+					const token = await readFile(join(stateRoot, "web-ui", "token"), "utf8").then((t) => t.trim()).catch(() => "");
+					message += ` | Tailscale: ${state.tailscaleUrl}${token ? `/#token=${token}` : ""}`;
+				}
+				ctx.ui.notify(message, "info");
+			} catch {
+				ctx.ui.notify("Research Pi Web Hub is not running. Run 'pi web start' (or 'pi web start --tailscale') to start it.", "info");
+			}
 		},
 	});
 	pi.on("session_start", async (_event, ctx) => {

@@ -1,4 +1,10 @@
 import { join } from "node:path";
+import { homedir } from "node:os";
+import { existsSync } from "node:fs";
+
+export function providerExtensionPaths(config) {
+	return [...new Set((config.resources?.providerExtensions ?? []).map(path => path.startsWith("~/") ? join(homedir(), path.slice(2)) : path).filter(existsSync))];
+}
 
 // An explicit loadout: --no-extensions also disables Pi 1.0's built-ins.
 export function researchPiExtensions(root, { search = false, anchor = false, trace = false, web = false } = {}) {
@@ -12,7 +18,7 @@ export function researchPiExtensions(root, { search = false, anchor = false, tra
 	if (anchor) extensions.push("deepseek-v4-pro-anchor");
 	return [
 		...(web ? [join(root, ".pi", "extensions", "research-web.ts")] : []),
-		"builtin:codemode", "builtin:tool-search",
+		"builtin:codemode", "builtin:tool-search", "builtin:mcp",
 		...extensions.map((name) => join(root, ".pi", "extensions", `${name}.ts`)),
 		...(trace ? [join(root, ".pi", "vendor", "pi-trace-extension-0.1.14", "trace", "index.ts")] : []),
 	];

@@ -5,7 +5,9 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Container, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
-import { dirname, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	ensureResearchPiConfig,
@@ -335,9 +337,15 @@ export function registerModelSettings(pi: ExtensionAPI, {
 export default function researchConfigExtension(pi: ExtensionAPI) {
 	const configPath = process.env.RESEARCH_PI_CONFIG_FILE ?? paths.configPath;
 	const modelSettings = registerModelSettings(pi, { configPath });
-	// Discover the bundled HTML skill on /reload in an existing Host.
-	pi.on("resources_discover", () => ({
-		skillPaths: [fileURLToPath(new URL("../skills/research-html", import.meta.url))],
+	// Re-read the allowlist on /reload; the launcher's --skill arguments are fixed.
+	pi.on("resources_discover", (event) => ({
+		skillPaths: [...new Set([
+			// Also discover the new bundled skill on /reload in an existing Host.
+			fileURLToPath(new URL("../skills/research-html", import.meta.url)),
+			...readResearchPiConfig(configPath).resources.skills,
+		]
+			.map((path: string) => resolve(event.cwd, path.startsWith("~/") ? join(homedir(), path.slice(2)) : path))
+			.filter((path: string) => existsSync(join(path, "SKILL.md"))))],
 	}));
 
 	const activateTheme = async (name: string, ctx: ExtensionContext) => {

@@ -112,6 +112,7 @@
     }
   },
   "resources": {
+    "providerExtensions": [],
     "skills": [
       "~/.codex/skills/remote-workspace",
       "~/.agents/skills/cognitive-knowledge-network"

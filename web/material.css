@@ -730,6 +730,7 @@
     font-size: 12px;
   }
   .workspace-shell .worktree-line {
+    position: relative;
     margin: 1px 9px 1px 17px;
     display: flex;
     align-items: center;
@@ -753,6 +754,50 @@
   .worktree-toggle:focus-visible {
     background: var(--surface-high);
     color: var(--ink);
+  }
+  .worktree-actions-btn {
+    font-size: 14px;
+    opacity: 0.42;
+    transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+  }
+  .worktree-line:hover .worktree-actions-btn,
+  .worktree-line:focus-within .worktree-actions-btn,
+  .worktree-actions-btn[aria-expanded="true"] {
+    opacity: 1;
+  }
+  .worktree-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 40;
+    min-width: 144px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22);
+  }
+  .worktree-menu button {
+    width: 100%;
+    padding: 6px 10px;
+    border-radius: 7px;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink);
+    background: transparent;
+  }
+  .worktree-menu button:hover:not(:disabled) {
+    background: var(--surface-high);
+  }
+  .worktree-menu button.danger {
+    color: #d94c4c;
+  }
+  .worktree-menu button.danger:hover:not(:disabled) {
+    background: rgba(217, 76, 76, 0.12);
   }
   .actor-empty {
     font-size: 11px;

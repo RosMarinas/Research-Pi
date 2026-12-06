@@ -49,7 +49,7 @@ export async function workspaceIndex(install, stateRoot, hosts) {
       branchId: identity.branchId,
       workspaceKey: identity.workspaceKey,
       main: tree?.path === main && !suffix,
-      connected: !!host?.gateway,
+      connected: !!host,
       running: !!host,
       instance: host?.instance,
     });
