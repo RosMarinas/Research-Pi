@@ -12,6 +12,10 @@
   box-shadow: 0 24px 80px #1d2b2140;
 }
 .history-dialog::backdrop { background: #17211b66; }
+.history-shell[hidden], .history-choice[hidden] { display: none; }
+.history-choice { display: grid; align-content: center; justify-items: start; gap: .6rem; padding: 1rem; height: 100%; }
+.history-choice textarea { border: 1px solid var(--line); }
+.history-choice button { padding: .35rem .65rem; }
 .history-shell { display: grid; height: 100%; grid-template-rows: auto auto minmax(0, 1fr) auto; }
 .history-header, .history-controls, .history-footer { display: flex; align-items: center; gap: 10px; padding: 12px 16px; }
 .history-header { border-bottom: 1px solid #e5e9e1; }

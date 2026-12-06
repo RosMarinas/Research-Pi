@@ -1,3 +1,4 @@
+import { webTree } from "../lib/web-tree.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createConnection } from "node:net";
 import { readFile } from "node:fs/promises";
@@ -38,6 +39,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		return {
 			ready: true, sessionId: ctx.sessionManager.getSessionId(), name: pi.getSessionName() ?? "Research Pi",
 			cwd: ctx.cwd, idle: ctx.isIdle(), model: modelView(ctx.model), thinking: pi.getThinkingLevel(),
+			leafId: ctx.sessionManager.getLeafId(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
 			usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch()),
 			dialogs: dialogs?.list() ?? [], nativePrompt, statuses: Object.fromEntries(statuses),
 		};
@@ -75,6 +77,12 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				pi.sendUserMessage(images.length ? content : message, { deliverAs: params.behavior === "steer" ? "steer" : "followUp" });
 				return { accepted: true };
 			}
+			case "tree.navigate":
+			  if (nativePrompt || dialogs?.list().length) throw Error("Finish the pending dialog first");
+			  if (!webTree()) throw Error("Tree navigation unavailable");
+			  return webTree().start(request.sessionId, request.id, params, sendState);
+			case "tree.status": return webTree()?.status(request.sessionId, params.id);
+			case "tree.cancel": webTree()?.cancel(request.sessionId, params.id); return {accepted:true};
 			case "abort": ctx.abort(); return { accepted: true };
 			case "dialog.answer": return dialogs?.answer(params.id, params.value, params.cancelled === true);
 			case "model.set": {

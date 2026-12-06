@@ -1,3 +1,4 @@
+import { bindWebTree } from "./web-tree.mjs";
 import { runtimePerformance } from "./runtime-performance.mjs";
 import { chmod, unlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -67,6 +68,7 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
   mode.showExtensionEditor = (...args) => { const pending = showEditor(...args), view = mode.extensionEditor; if (view) view.handleOpenExternalEditor = () => externalEdit(view.editor, view.externalEditorCommand); return pending; };
   await chmod(terminalSocket,0o600);
   configureMode({ mode, terminal, navigate: target => desktop.broadcast({ type: "navigate", target }) });
+  const releaseWebTree = bindWebTree(runtime, mode);
   const ready = mode.init();
   await ready;
   // Original input/command loop: no replicated slash parser or substitute editor.
@@ -74,6 +76,7 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
   if (runtime.startupResume) void mode.defaultEditor.onSubmit("/resume");
   async function close() {
     if (closing) return; closing = true;
+    releaseWebTree();
     mode.shutdown = nativeShutdown; mode.stop();
     await runtime.dispose(); await disposeAllSubagentRegistries(); await disposeAllRunSupervisors(); await desktop.close(); terminal.dispose();
     await unlink(terminalSocket).catch(e=>{if(e.code!=='ENOENT')throw e});await onShutdown();

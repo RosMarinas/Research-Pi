@@ -199,6 +199,7 @@ const allowed = new Set([
   "commands",
   "model.set",
   "thinking.set",
+  "tree.navigate", "tree.status", "tree.cancel",
   "terminal.command",
   "dialog.answer",
   "runtime",

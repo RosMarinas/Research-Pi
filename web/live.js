@@ -128,6 +128,7 @@ export function mountConversation(
     ["compact", "Compact context"],
     ["new", "Start new session in this worktree"],
     ["resume", "Resume saved session in this worktree"],
+    ["tree", "Browse session branches"],
     ["copy", "Copy latest reply"],
   ].map(([name, description]) => ({ name, description, source: "builtin" }));
   function notice(message, kind = "info") {
@@ -170,15 +171,13 @@ export function mountConversation(
       ),
     loadHistory: async () => {
       if (!currentKey) throw Error("Not connected");
-      if (actor === "leader")
-        return await api(
-          "/api/projects/" +
-            project.id +
-            "/history?session=" +
-            encodeURIComponent(session.sessionId) +
-            "&leaf=" +
-            encodeURIComponent(session.entries?.at(-1)?.id ?? ""),
-        );
+      if (actor === "leader") {
+        const state = await command("state");
+        if (state.sessionId !== session?.sessionId) throw Error("Session changed");
+        const history = await api("/api/projects/" + project.id + "/history?session=" +
+          encodeURIComponent(state.sessionId) + "&leaf=" + encodeURIComponent(("leafId" in state ? state.leafId : state.entries?.at(-1)?.id) ?? ""));
+        return {...history, canNavigate: state.treeNavigation, skipPrompt: state.skipBranchSummaryPrompt};
+      }
       const view = await command("actor.read", { actorId: actor });
       return {
         entries: view.rows.map((row, i) => ({
@@ -190,6 +189,31 @@ export function mountConversation(
               : row.kind,
         })),
       };
+    },
+    onNavigate: async ({sessionId, target, leaf, summarize, customInstructions}, cancel) => {
+      const turn = epoch, key = currentKey;
+      const valid = () => turn === epoch && key === currentKey && sessionId === session?.sessionId;
+      if (!valid()) throw Error("Session changed. Reopen history.");
+      const {id} = await command("tree.navigate", {target, leaf, summarize, customInstructions});
+      let result, cancelSent = false;
+      await waitFor(async () => {
+        if (!valid()) return true;
+        if (cancel.aborted && !cancelSent) {
+          cancelSent = true;
+          await command("tree.cancel", {id});
+        }
+        result = await command("tree.status", {id});
+        return !result.pending;
+      }, {signal, events:liveEvents, interval:1000, timeout:Infinity});
+      if (!valid()) return false;
+      if (result.error) throw Error(result.error);
+      if (result.cancelled) return false;
+      if (result.editorText && !hasDraft(draft())) {
+        input.value = result.editorText;
+        input.dispatchEvent(new Event("input"));
+      }
+      await refresh(turn);
+      return true;
     },
     onQuote: (text, row) => setQuote({ key: row.id, text }),
     onReuse: (text) => {
@@ -1052,7 +1076,7 @@ export function mountConversation(
     if (
       (draft().files?.length || uploads.get(currentKey)) &&
       !op.fromToolbar &&
-      op.kind !== "actor-message"
+      op.kind !== "actor-message" && op.action !== "tree"
     ) {
       notice("Send or remove attachments before running a command");
       return;
@@ -1128,6 +1152,14 @@ export function mountConversation(
           if (!row) throw Error("No reply to copy");
           await navigator.clipboard.writeText(row.text);
           notice("Copied");
+        } else if (commandName === "tree") {
+          if (arg) throw Error("/tree takes no arguments");
+          if (input.value.trim() === "/tree") {
+            input.value = "";
+            input.dispatchEvent(new Event("input"));
+          }
+          await historyUI.open();
+          return;
         } else if (commandName === "resume") {
           const base = "/api/projects/" + project.id;
           const sessions = api(base + "/sessions");

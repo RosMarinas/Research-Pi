@@ -11,6 +11,7 @@ const builtinActions = {
   thinking: "thinking",
   session: "session",
   copy: "copy",
+  tree: "tree",
 };
 
 const actorActions = [
@@ -89,8 +90,8 @@ export function createCommands({
     return activeScope.kind === "actor" ? actorActions : availableCommands;
   }
 
-  function canRunHostCommand() {
-    return !activeScope.nativePrompt && !activeScope.busy;
+  function canRunHostCommand(query) {
+    return query.namePrefix === "tree" || (!activeScope.nativePrompt && !activeScope.busy);
   }
 
   function showNotice(message) {
@@ -133,7 +134,7 @@ export function createCommands({
       return;
     }
 
-    if (activeScope.kind !== "actor" && !canRunHostCommand()) {
+    if (activeScope.kind !== "actor" && !canRunHostCommand(query)) {
       candidates = [];
       showNotice(
         activeScope.nativePrompt
@@ -318,7 +319,7 @@ export function createCommands({
   async function submit() {
     const query = parseInput();
     if (!query) return false;
-    if (activeScope.kind !== "actor" && !canRunHostCommand()) {
+    if (activeScope.kind !== "actor" && !canRunHostCommand(query)) {
       reportUnsupported(
         activeScope.nativePrompt
           ? "Pi is waiting for terminal input. Finish the current prompt first."

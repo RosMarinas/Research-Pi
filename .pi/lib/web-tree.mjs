@@ -1,0 +1,62 @@
+// The native host owns the live AgentSession. Extensions may be loaded through
+// a separate module cache, so expose only these session-scoped operations.
+const slot = Symbol.for("research-pi.web-tree");
+export const webTree = () => globalThis[slot];
+
+export function bindWebTree(runtime, mode) {
+  const operations = new Map();
+  let running;
+  function lookup(sessionId, id) {
+    const op = operations.get(id);
+    if (!op || op.sessionId !== sessionId) throw Error("Navigation no longer available");
+    return op;
+  }
+  const tree = {
+    get skipPrompt() { return mode.settingsManager.getBranchSummarySkipPrompt(); },
+    start(sessionId, id, params, changed) {
+      const session = runtime.session, manager = session.sessionManager;
+      if (session.sessionId !== sessionId || manager.getLeafId() !== params.leaf)
+        throw Error("History changed. Reopen the tree to continue.");
+      if (running || session.isCompacting) throw Error("A summary or navigation is in progress");
+      if (!manager.getEntry(params.target)) throw Error("History entry unavailable");
+      if (operations.size >= 8) operations.delete(operations.keys().next().value);
+      const op = {id, sessionId, pending:true};
+      operations.set(id, op);
+      running = op;
+      (async () => {
+        if (params.target === params.leaf) return;
+        if (session.isStreaming) {
+          mode.restoreQueuedMessagesToEditor();
+          await session.abort();
+        }
+        if (op.cancelled) return;
+        if (runtime.session !== session || session.isCompacting) throw Error("Session changed during navigation");
+        const result = await session.navigateTree(params.target, {
+          summarize: params.summarize === true, customInstructions: params.customInstructions,
+        });
+        op.cancelled = result.cancelled;
+        if (result.cancelled) return;
+        op.editorText = result.editorText;
+        mode.chatContainer.clear();
+        mode.renderInitialMessages();
+        mode.ui.requestRender();
+        void mode.flushCompactionQueue({willRetry:false});
+      })().catch(error => { op.error = error.message; }).finally(() => {
+        op.pending = false;
+        running = undefined;
+        changed();
+      });
+      return {id};
+    },
+    status: lookup,
+    cancel(sessionId, id) {
+      const op = lookup(sessionId, id);
+      if (op === running) {
+        op.cancelled = true;
+        runtime.session.abortBranchSummary();
+      }
+    },
+  };
+  globalThis[slot] = tree;
+  return () => { if (globalThis[slot] === tree) delete globalThis[slot]; };
+}

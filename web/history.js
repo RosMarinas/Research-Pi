@@ -31,7 +31,8 @@ export function createHistory(options) {
   let rows = [];
   let visible = [];
   let selectedId = null;
-  let currentLeafId = null;
+  let currentLeafId = null, navigation = null, operation = null;
+  const choices = element("section", "history-choice");
   let filterMode = "default";
   let searchQuery = "";
   let folded = new Set();
@@ -90,7 +91,9 @@ export function createHistory(options) {
   actions.append(quote, reuse, navigate);
   footer.append(status, hints, actions);
   shell.append(header, controls, body, footer);
-  dialog.append(shell);
+  dialog.append(shell, choices);
+  choices.hidden = true;
+  choices.tabIndex = -1;
   options.surface.append(dialog);
 
   const rowById = () => new Map(rows.map((row) => [row.id, row]));
@@ -276,8 +279,8 @@ export function createHistory(options) {
     const hasText = Boolean(row && (textFor(row) || row.hasContent));
     quote.disabled = !row || !textFor(row);
     reuse.disabled = !row || !textFor(row);
-    navigate.hidden = typeof onNavigate !== "function";
-    navigate.disabled = !row || typeof onNavigate !== "function";
+    navigate.hidden = !navigation;
+    navigate.disabled = !row || !navigation;
   }
 
   function renderPreview(opened = false) {
@@ -485,10 +488,62 @@ export function createHistory(options) {
     renderPreview(true);
     preview.focus({ preventScroll: true });
     preview.scrollTop = 0;
-    if (typeof onNavigate === "function") {
-      const result = await onNavigate(row.id, row);
-      if (result === true) dismiss();
-    }
+    if (!navigation || operation || !choices.hidden) return;
+    if (row.id === currentLeafId) { dismiss(); return; }
+    const target = row.id;
+    const show = (title, buttons, field) => {
+      shell.hidden = true;
+      choices.hidden = false;
+      choices.replaceChildren(element("strong", "", title));
+      if (field) choices.append(field);
+      for (const [label, action] of buttons) {
+        const button = element("button", "", label);
+        button.onclick = action;
+        choices.append(button);
+      }
+      (field || choices.querySelector("button") || choices).focus();
+    };
+    const run = async (summarize, customInstructions) => {
+      if (operation) return;
+      const controller = operation = new AbortController();
+      const cancel = () => controller.abort();
+      show(summarize ? "Summarizing branch…" : "Switching branch…", summarize ? [["Cancel", cancel]] : []);
+      try {
+        const done = await onNavigate({...navigation, leaf:currentLeafId, target, summarize, customInstructions}, controller.signal);
+        if (controller !== operation) return;
+        restoreTree();
+        if (done) dismiss();
+      } catch (error) {
+        if (controller !== operation) return;
+        restoreTree();
+        status.textContent = error.message;
+      } finally {
+        if (controller === operation) operation = null;
+      }
+    };
+    const custom = () => {
+      const field = element("textarea");
+      field.setAttribute("aria-label", "Summary instructions");
+      show("Custom summary instructions", [["Summarize", () => run(true, field.value)], ["Back", menu]], field);
+      choices.onBack = menu;
+    };
+    const menu = () => {
+      show("Summarize the branch you are leaving?", [
+        ["No summary", () => run(false)], ["Summarize", () => run(true)],
+        ["Custom instructions…", custom], ["Back", restoreTree],
+      ]);
+      choices.onBack = restoreTree;
+    };
+    if (navigation.skipPrompt) await run(false);
+    else menu();
+  }
+
+  function restoreTree() {
+    choices.hidden = true;
+    choices.replaceChildren();
+    choices.onBack = null;
+    shell.hidden = false;
+    if (active) search.focus();
   }
 
   async function open(entryId) {
@@ -497,11 +552,12 @@ export function createHistory(options) {
     visible = [];
     selectedId = null;
     currentLeafId = null;
+    navigation = null;
     folded = new Set();
     releaseImages(preview);
     preview.replaceChildren();
     quote.disabled = reuse.disabled = true;
-    navigate.hidden = typeof onNavigate !== "function";
+    navigate.hidden = !navigation;
     active = true;
     openPaneDialog(dialog);
     dialog.setAttribute("aria-busy", "true");
@@ -509,6 +565,7 @@ export function createHistory(options) {
     try {
       const result = await loadHistory();
       if (!active) return;
+      navigation = result?.canNavigate && onNavigate ? {sessionId:result.sessionId, skipPrompt:result.skipPrompt} : null;
       rows = Array.isArray(result?.entries) ? result.entries : [];
       currentLeafId = result?.currentLeafId ?? result?.leaf ?? null;
       search.value = "";
@@ -535,6 +592,8 @@ export function createHistory(options) {
   function dismiss() {
     if (!active) return;
     active = false;
+    operation = null;
+    restoreTree();
     dialog.close();
     input.focus();
   }
@@ -579,6 +638,15 @@ export function createHistory(options) {
   dialog.addEventListener(
     "keydown",
     (event) => {
+      if (!choices.hidden) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (operation) operation.abort();
+          else choices.onBack?.();
+        }
+        return;
+      }
       const isSearch = event.target === search;
       const isFilter = event.target === filter;
       if (event.key === "Escape") {
