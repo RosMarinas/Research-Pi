@@ -13,6 +13,8 @@ export const webCoreCommands = [
   ["name", "Show or rename this session", "Web action"],
   ["compact", "Compact context", "Native editor dispatch"],
   ["new", "Start new session in this worktree", "Native editor dispatch"],
+  ["clone", "Duplicate the current session", "Web action"],
+  ["fork", "Fork before a user message", "Web action"],
   ["resume", "Resume saved session in this worktree", "Web action"],
   ["tree", "Browse session branches", "Web action"],
   ["copy", "Copy latest reply", "Web action"],

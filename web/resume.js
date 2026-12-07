@@ -1,12 +1,15 @@
 import { skeleton } from "./ui.js";
 import { openPaneDialog } from "./pane-dialog.js";
-export function selectSession(root, sessions, current) {
+export function selectSession(root, sessions, current, {fork = false} = {}) {
   const dlg = root.querySelector("#resume-dialog"),
     filter = dlg.querySelector("input"),
     list = dlg.querySelector(".resume-list");
   let records = [],
     selected = 0,
     items = [];
+  dlg.querySelector("strong").textContent = fork ? "Fork from message" : "Resume session";
+  filter.placeholder = fork ? "Search messages" : "Search sessions in this worktree";
+  filter.setAttribute("aria-label", filter.placeholder);
   filter.value = "";
   function draw() {
     const query = filter.value.trim().toLowerCase();
@@ -24,15 +27,15 @@ export function selectSession(root, sessions, current) {
         meta = document.createElement("small");
       label.textContent = item.name;
       meta.textContent =
-        new Date(item.modified).toLocaleString() + " · " + item.id.slice(-8);
+        [item.modified && new Date(item.modified).toLocaleString(), item.id.slice(-8)].filter(Boolean).join(" · ");
       b.append(label, meta);
       b.onclick = () => dlg.close(item.id);
       list.append(b);
     }
     if (!items.length)
       list.textContent = query
-        ? "No matching sessions"
-        : "No other saved sessions in this worktree";
+        ? "No matches"
+        : fork ? "No user messages to fork from" : "No other saved sessions in this worktree";
   }
   dlg.returnValue = "";
   dlg.querySelector(".close").onclick = () => dlg.close("");

@@ -58,7 +58,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		if (!ctx) throw new Error("Pi is not ready");
 		const { method, params = {} } = request;
 		const sessionHost = webTree();
-		const reads = ["state", "models", "commands", "runtime", "actors", "actor.read"];
+		const reads = ["state", "models", "commands", "runtime", "actors", "actor.read", "session.fork.status"];
 		if (!reads.includes(method) && request.sessionId !== ctx.sessionManager.getSessionId()) {
 			throw new Error("The session changed. Refresh before sending another operation.");
 		}
@@ -75,6 +75,13 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 					text.length > 2000 || /[\r\n\x00-\x1f]/.test(text)) throw Error("Unknown catalog command");
 				pi.sendUserMessage(text, {expandPromptTemplates:true});
 				return {accepted:true};
+			}
+			case "session.fork.choices": return sessionHost?.forkChoices() ?? [];
+			case "session.fork.status": return sessionHost?.forkStatus(params.id);
+			case "session.fork": {
+				if (!sessionHost || nativePrompt || dialogs?.list().length || ctx.ui.getEditorText().trim())
+					throw Error("Finish the current dialog or terminal draft first");
+				return sessionHost.fork(request.sessionId, request.id, params);
 			}
 			case "session.stats": return webTree()?.stats();
 			case "session.name": {

@@ -1112,8 +1112,10 @@ export function mountConversation(
       snapshot = JSON.stringify(draft()),
       owner = session.sessionId;
     async function finishSwitch(message) {
-      if (memory.drafts[key]?.text === old) {
-        delete memory.drafts[key];
+      const source = memory.drafts[key];
+      if (!op.fromToolbar && source?.text === old) {
+        source.text = "";
+        if (!hasDraft(source)) delete memory.drafts[key];
         save();
       }
       if (turn === epoch) {
@@ -1200,6 +1202,38 @@ export function mountConversation(
             input.dispatchEvent(new Event("input"));
           }
           await historyUI.open();
+          return;
+        } else if (commandName === "fork" || commandName === "clone") {
+          if (arg) throw Error("/" + commandName + " takes no arguments");
+          const clone = commandName === "clone";
+          let entryId;
+          if (!clone) {
+            const choices = command("session.fork.choices").then(rows => rows.map(row => ({id:row.entryId, name:row.text})));
+            entryId = await selectSession(root, choices, null, {fork:true});
+            if (!entryId) return;
+          }
+          if (turn !== epoch || owner !== session.sessionId) throw Error("Active session changed");
+          const id = crypto.randomUUID();
+          try { await command("session.fork", {entryId, clone}, id); }
+          catch (error) { if (error.message !== "Native bridge disconnected") throw error; }
+          let result;
+          const confirmed = await waitFor(async () => {
+            if (turn !== epoch) return true;
+            try { result = await command("session.fork.status", {id}); }
+            catch (error) { if (!bridgeStarting(error)) throw error; }
+            return result && !result.pending;
+          }, {signal, events:liveEvents, interval:400, timeout:30000});
+          if (turn !== epoch) return;
+          if (!confirmed) throw Error("Session change unconfirmed. Refresh before retrying.");
+          if (result.error) throw Error(result.error);
+          if (result.cancelled) { notice("Cancelled"); return; }
+          const targetKey = JSON.stringify([project.id, actor, result.destination]);
+          if (result.editorText && !hasDraft(memory.drafts[targetKey] || {})) {
+            memory.drafts[targetKey] = {text:result.editorText};
+            if (currentKey === targetKey) input.value = result.editorText;
+            save();
+          }
+          await finishSwitch(clone ? "Session cloned" : "Session forked");
           return;
         } else if (commandName === "resume") {
           const base = "/api/projects/" + project.id;

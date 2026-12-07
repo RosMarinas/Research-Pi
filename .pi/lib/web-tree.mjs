@@ -43,6 +43,39 @@ export function bindWebTree(runtime, mode) {
       if (!dialog?.component.onCancelCallback) return;
       return () => { if (mode.extensionDialogs.includes(dialog)) dialog.component.onCancelCallback(); };
     },
+    forkChoices: () => runtime.session.getUserMessagesForForking().reverse(),
+    fork(sessionId, id, {entryId, clone}) {
+      const session = runtime.session;
+      if (session.sessionId !== sessionId || !session.isIdle || running)
+        throw Error("Wait for the active session to become idle");
+      const target = clone === true ? session.sessionManager.getLeafId() : entryId;
+      if (!target) throw Error("There is no entry to branch from");
+      if (operations.size >= 8) operations.delete(operations.keys().next().value);
+      const op = {id, sessionId, pending:true, kind:"fork"};
+      operations.set(id, op);
+      running = op;
+      // Session replacement closes the requesting extension's socket. Retain
+      // the receipt in the Host so the next connection can read the result.
+      setImmediate(async () => {
+        try {
+          if (runtime.session !== session || !session.isIdle) throw Error("Active session changed");
+          const result = await runtime.fork(target, clone === true ? {position:"at"} : undefined);
+          op.cancelled = result.cancelled;
+          if (!result.cancelled) {
+            op.destination = runtime.session.sessionId;
+            op.editorText = result.selectedText;
+          }
+        } catch (error) { op.error = error.message; }
+        finally { op.pending = false; running = undefined; }
+      });
+      return {id};
+    },
+    forkStatus(id) {
+      const op = operations.get(id);
+      if (op?.kind !== "fork" || (!op.pending && ![op.sessionId, op.destination].includes(runtime.session.sessionId)))
+        throw Error("Session fork receipt is no longer available");
+      return op;
+    },
     stats: () => runtime.session.getSessionStats(),
     get skipPrompt() { return mode.settingsManager.getBranchSummarySkipPrompt(); },
     start(sessionId, id, params, changed) {

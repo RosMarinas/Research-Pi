@@ -200,6 +200,7 @@ const allowed = new Set([
   "model.set",
   "thinking.set",
   "catalog.command",
+  "session.fork", "session.fork.status", "session.fork.choices",
   "session.stats", "session.name",
   "tree.navigate", "tree.status", "tree.cancel",
   "terminal.command",
