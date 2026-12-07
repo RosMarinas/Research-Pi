@@ -14,7 +14,7 @@ import { releaseImages } from "./image-data.js";
 import { createStreamView } from "./stream-view.js";
 import { composeMessage, hasDraft } from "./drafts.js";
 import { api, bridgeStarting, createHostCommand } from "./api.js";
-import { createCommands } from "./commands.js";
+import { createCommands, webCoreCommands } from "./commands.js";
 import { createHistory } from "./history.js";
 import { selectSession } from "./resume.js";
 import { setPaneTone } from "./appearance.js";
@@ -75,6 +75,7 @@ export function mountConversation(
   );
   root.addEventListener("pointerdown", () => notifyShell("focus"), true);
   root.addEventListener("focusin", () => notifyShell("focus"), true);
+  $("#runtime-count").onclick = () => notifyShell("runtime");
   $("#split").onclick = () => notifyShell("split");
   $(".mobile").onclick = () => notifyShell("menu");
   const liveEvents = new EventTarget();
@@ -121,16 +122,6 @@ export function mountConversation(
     dirty = false;
   let commandUI,
     scopeSignature = "";
-  const builtins = [
-    ["model", "Select model"],
-    ["thinking", "Thinking level"],
-    ["session", "Session info"],
-    ["compact", "Compact context"],
-    ["new", "Start new session in this worktree"],
-    ["resume", "Resume saved session in this worktree"],
-    ["tree", "Browse session branches"],
-    ["copy", "Copy latest reply"],
-  ].map(([name, description]) => ({ name, description, source: "builtin" }));
   function notice(message, kind = "info") {
     const element = $("#notice");
     delete element.dataset.source;
@@ -272,6 +263,8 @@ export function mountConversation(
     $("#attachments").replaceChildren();
     $("#attach").disabled = true;
     $("#pending").replaceChildren();
+    $("#turn-queue").hidden = true;
+    $("#turn-queue").open = false;
     $("#context").textContent = "";
     $("#model").textContent = "";
     scopeSignature = "";
@@ -562,6 +555,28 @@ export function mountConversation(
     }
     $(".send").disabled = input.disabled || busy || !canSend();
   }
+  function showTurn(status) {
+    $("#working").hidden = !isWorking(status);
+    $("#working span").textContent = ({compacting:"Compacting…", retrying:"Retrying…", starting:"Starting…", cancelling:"Cancelling…"})[status] || "Working…";
+    $("#stop-turn").hidden = actor !== "leader" || !session.turn?.streaming;
+    const queue = actor === "leader" && session.turn?.queue;
+    const box = $("#turn-queue");
+    box.hidden = !queue?.count;
+    const signature = queue?.count ? JSON.stringify(queue) : "";
+    if (box.dataset.signature === signature) return;
+    box.dataset.signature = signature;
+    box.querySelector("summary").textContent = queue?.count ? "Queued · " + queue.count : "";
+    const list = box.querySelector("ol");
+    list.replaceChildren();
+    for (const [key, label] of [["steering", "Steer"], ["followUp", "Follow-up"]])
+      for (const text of queue?.[key] || []) list.append(el("li", "", label + " · " + text));
+    if (queue?.count > list.children.length) list.append(el("li", "", "+" + (queue.count - list.children.length)));
+  }
+  $("#stop-turn").onclick = async () => {
+    const turn = epoch;
+    try { await command("abort"); if (epoch === turn) await refresh(turn); }
+    catch (e) { if (epoch === turn) notice(e.message, "error"); }
+  };
   function showPending() {
     const items = actor === "leader" ? session.dialogs || [] : [],
       native = actor === "leader" && session.nativePrompt,
@@ -590,7 +605,15 @@ export function mountConversation(
       field = el("input");
       field.placeholder = req.placeholder || "";
     }
-    if (field) parent.append(field);
+    if (req.kind === "editor") {
+      field = el("textarea");
+      field.rows = 4;
+      field.value = req.prefill || "";
+    }
+    if (field) {
+      field.setAttribute("aria-label", req.title);
+      parent.append(field);
+    }
     for (const cancel of [false, true]) {
       const b = el("button", "", cancel ? "Cancel" : "Confirm");
       const gen = epoch;
@@ -668,9 +691,9 @@ export function mountConversation(
         const catalog = await command("commands");
         if (turn !== epoch) return;
         commandUI.updateCommands([
-          ...builtins,
+          ...webCoreCommands,
           ...(catalog || []).filter(
-            (c) => !builtins.some((b) => b.name === c.name),
+            (c) => !webCoreCommands.some((b) => b.name === c.name),
           ),
         ]);
         catalogSession = s.sessionId;
@@ -716,7 +739,7 @@ export function mountConversation(
       $("#to").textContent = "→ " + name();
       input.dataset.destination = "Message " + name();
       fitComposer();
-      const status = view?.job?.status || leaderStatus(s);
+      const status = view?.needsUser ? "user" : view?.job?.status || leaderStatus(s);
       statusLabel($("#status"), status);
       if (
         previousStatus &&
@@ -749,7 +772,7 @@ export function mountConversation(
             );
       }
       previousStatus = status;
-      $("#working").hidden = !isWorking(status);
+      showTurn(status);
       mode.hidden = actor !== "leader" || s.idle;
       showPending();
       const rows = view
@@ -800,6 +823,7 @@ export function mountConversation(
         notice(connecting ? "" : e.message, connecting ? "info" : "error");
         $("#notice").dataset.source = "connection";
         $("#working").hidden = true;
+        $("#turn-queue").hidden = true;
         statusLabel(
           $("#status"),
           connecting ? "connecting" : "connection_error",
@@ -1023,14 +1047,14 @@ export function mountConversation(
     save();
     busy = true;
     $(".send").disabled = true;
-    notice("");
+    notice("Sending…");
     try {
       if (method === "prompt" && files.some((f) => f.mime)) {
         params.images = await nativeImages(project.id, files);
         if (turn !== epoch || owner !== session.sessionId) return;
       }
       const result = await command(method, params, d.pending.id);
-      if (turn !== epoch) return;
+      if (turn !== epoch || currentKey !== key || owner !== session?.sessionId) return;
       if (
         memory.drafts[key] === d &&
         JSON.stringify([d.text, d.citations, d.files]) === snapshot
@@ -1116,7 +1140,18 @@ export function mountConversation(
           op.kind === "semantic-action"
             ? op.args.trim()
             : op.command.slice(commandName.length + 1).trim();
-        if (["model", "thinking"].includes(commandName) && !arg) {
+        if (op.source === "skill" || op.source === "prompt") {
+          await command("catalog.command", {command:op.command});
+        } else if (op.source === "extension" && commandName === "runtime" && (!arg || arg === "board")) {
+          notifyShell("runtime");
+        } else if (op.source === "extension" && commandName === "watch") {
+          const selector = arg.replace(/(?:^|\s)--here(?=\s|$)/g, " ").trim();
+          if (selector) {
+            const view = await command("actor.read", {actorId:selector});
+            if (turn !== epoch) return;
+            notifyShell("watch", view.actor.id);
+          } else notifyShell("watch");
+        } else if ((["model", "thinking"].includes(commandName) || (op.source === "extension" && commandName === "models")) && !arg) {
           await showModels();
         } else if (commandName === "model") {
           const list = await command("models");
@@ -1134,12 +1169,18 @@ export function mountConversation(
           if (!level || turn !== epoch) return;
           if (owner !== session.sessionId) throw Error("Session changed");
           await command("thinking.set", { level });
+        } else if (commandName === "name") {
+          const result = arg ? await command("session.name", {name:arg}) : null;
+          if (turn === epoch) notice(result?.name || session.name || "Usage: /name <name>");
         } else if (commandName === "session") {
+          const stats = session.turn && await command("session.stats");
+          if (turn !== epoch) return;
           notice(
             [
               session.name,
               session.model?.provider + "/" + session.model?.id,
               session.thinking,
+              stats && (stats.totalMessages + " messages · " + stats.toolCalls + " tool calls · " + stats.tokens.total.toLocaleString() + " tokens"),
               session.sessionId,
             ]
               .filter(Boolean)
@@ -1206,6 +1247,8 @@ export function mountConversation(
           if (!confirmed) throw Error("Host has not confirmed the new session; check connection");
           await finishSwitch("New session started");
           return;
+        } else if (op.source === "extension") {
+          await command("catalog.command", {command:op.command});
         } else await command("terminal.command", { command: op.command });
       }
       if (!op.fromToolbar && turn === epoch && input.value === old && JSON.stringify(draft()) === snapshot) {

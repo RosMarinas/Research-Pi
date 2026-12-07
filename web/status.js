@@ -4,6 +4,8 @@ const states = {
   disconnected: ["neutral", "Disconnected"],
   offline: ["neutral", "Gateway disabled"],
   connection_error: ["error", "Connection error"],
+  compacting: ["running", "Compacting"],
+  retrying: ["running", "Retrying"],
   starting: ["running", "Starting"],
   running: ["running", "Running"],
   cancelling: ["running", "Cancelling"],
@@ -22,9 +24,11 @@ export function statusLabel(node, status) {
   node.textContent = label;
 }
 
-/** @param {{idle?:boolean,dialogs?:unknown[],nativePrompt?:unknown,entries?:{message?:{stopReason?:string}}[]}} session */
+/** @param {{idle?:boolean,turn?:{retrying?:boolean,compacting?:boolean},dialogs?:unknown[],nativePrompt?:unknown,entries?:{message?:{stopReason?:string}}[]}} session */
 export function leaderStatus(session) {
   if (session.dialogs?.length || session.nativePrompt) return "input_required";
+  if (session.turn?.retrying) return "retrying";
+  if (session.turn?.compacting) return "compacting";
   if (session.idle === false) return "running";
   return session.entries?.at(-1)?.message?.stopReason === "error"
     ? "failed"

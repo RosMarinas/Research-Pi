@@ -31,7 +31,7 @@ export function createSubagentActivityWriter(path, { batchBytes = 512 * 1024 } =
 		clearTimeout(timer); timer = undefined;
 		if (!buffer.length) return writes;
 		partials.clear();
-		const batch = buffer.splice(0).map((record) => JSON.stringify({ ...record, ...(record.result ? { result: sanitizeDisplayValue(record.result) } : {}) })).join("\n") + "\n";
+		const batch = buffer.splice(0).map(record => JSON.stringify(record)).join("\n") + "\n";
 		bufferedBytes = 0;
 		writes = writes.then(async () => {
 			if (!directoryReady) { await mkdir(dirname(path), { recursive: true, mode: 0o700 }); directoryReady = true; }
@@ -50,7 +50,9 @@ export function createSubagentActivityWriter(path, { batchBytes = 512 * 1024 } =
 			? directedMessageText(event.text) : publicSubagentText(delta ?? event.text ?? (event.type === "done" ? job.result?.summary : null) ?? event.summary);
 		if (!text) return;
 		const previous = buffer.at(-1);
-		if (["assistant_delta", "thinking_delta"].includes(category) && previous?.category === category && previous.turn === job.turn && previous.text.length + text.length <= 16000) previous.text += text;
+		if (["assistant_delta", "thinking_delta"].includes(category) && previous?.category === category && previous.turn === job.turn && previous.text.length + text.length <= 16000) {
+			previous.text += text; bufferedBytes += Buffer.byteLength(text);
+		}
 		else {
 		const record = { timestamp: event.at ?? new Date().toISOString(), category, text,
 			summary: publicSubagentText(event.summary, 600), source: event.source, messageId: event.messageId, turn: job.turn,
@@ -59,13 +61,19 @@ export function createSubagentActivityWriter(path, { batchBytes = 512 * 1024 } =
 			...(event.result ? { result: sanitizeDisplayValue(event.result) } : {}) };
 		const key = event.toolCallId ? `${job.turn}:${event.toolCallId}` : null;
 		if (key && event.result && partials.has(key)) {
-			Object.assign(partials.get(key), record); runtimePerformance.count("toolSnapshotsCoalesced");
+			const existing = partials.get(key);
+			bufferedBytes -= existing.bytes;
+			Object.assign(existing.record, record);
+			existing.bytes = Buffer.byteLength(JSON.stringify(existing.record));
+			bufferedBytes += existing.bytes;
+			runtimePerformance.count("toolSnapshotsCoalesced");
 		} else {
 			buffer.push(record);
-			if (key && event.result) partials.set(key, record);
+			const bytes = Buffer.byteLength(JSON.stringify(record));
+			bufferedBytes += bytes;
+			if (key && event.result) partials.set(key, {record, bytes});
 		}
 		}
-		bufferedBytes += Buffer.byteLength(text) + (event.result ? Buffer.byteLength(JSON.stringify(sanitizeDisplayValue(event.result))) : 0);
 		if (bufferedBytes >= batchBytes) return flush();
 		if (!timer) { timer = setTimeout(() => { void flush().catch(() => undefined); }, 400); timer.unref(); }
 	};

@@ -6,13 +6,17 @@ const sourceNames = {
   skill: "Skill",
 };
 
-const builtinActions = {
-  model: "model",
-  thinking: "thinking",
-  session: "session",
-  copy: "copy",
-  tree: "tree",
-};
+export const webCoreCommands = [
+  ["model", "Select model", "Web action"],
+  ["thinking", "Thinking level", "Web action"],
+  ["session", "Session info", "Web summary (partial)"],
+  ["name", "Show or rename this session", "Web action"],
+  ["compact", "Compact context", "Native editor dispatch"],
+  ["new", "Start new session in this worktree", "Native editor dispatch"],
+  ["resume", "Resume saved session in this worktree", "Web action"],
+  ["tree", "Browse session branches", "Web action"],
+  ["copy", "Copy latest reply", "Web action"],
+].map(([name,description,route]) => ({name,description,route,source:"builtin"}));
 
 const actorActions = [
   { name: "ask", description: "Ask the current actor", source: "scope" },
@@ -91,7 +95,7 @@ export function createCommands({
   }
 
   function canRunHostCommand(query) {
-    return query.namePrefix === "tree" || (!activeScope.nativePrompt && !activeScope.busy);
+    return ["tree", "watch"].includes(query.namePrefix) || (!activeScope.nativePrompt && !activeScope.busy);
   }
 
   function showNotice(message) {
@@ -256,16 +260,9 @@ export function createCommands({
         });
         return;
       }
-      const action = builtinActions[command.name];
-      if (!action) {
-        reportUnsupported(
-          `/${command.name} is not wired to this web workspace yet. Run it in the Pi terminal.`,
-        );
-        return;
-      }
       await execute({
         kind: "semantic-action",
-        action,
+        action:command.name,
         args,
         scope: activeScope,
       });

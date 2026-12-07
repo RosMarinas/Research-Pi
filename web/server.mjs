@@ -160,7 +160,7 @@ async function projects() {
   return live;
 }
 // Actor panes render their own transcript. Keep only the Leader session metadata.
-function actorSession({ entries, ...state }) {
+function actorSession({ entries, turn, ...state }) {
   return state;
 }
 // A pane acknowledges a transcript only after rendering it. Compare content rather
@@ -199,6 +199,8 @@ const allowed = new Set([
   "commands",
   "model.set",
   "thinking.set",
+  "catalog.command",
+  "session.stats", "session.name",
   "tree.navigate", "tree.status", "tree.cancel",
   "terminal.command",
   "dialog.answer",
@@ -551,7 +553,7 @@ const server = http.createServer(async (req, res) => {
         );
       if (!tree) return output(404, { error: "Worktree not found" });
       const runtimeApi = await import(
-        pathToFileURL(join(root, "lib/research-runtime.mjs"))
+        pathToFileURL(join(install, ".pi/lib/research-runtime.mjs"))
       );
       const scope = await runtimeApi.resolveResearchRuntime(tree.cwd, {
         runtimeRoot: join(root, "runtime/projects"),
@@ -590,7 +592,7 @@ const server = http.createServer(async (req, res) => {
         )
           return output(404, { error: "Evidence is outside the current research branch" });
         const { readResearchMemory } = await import(
-          pathToFileURL(join(root, "lib/research-memory-service.mjs"))
+          pathToFileURL(join(install, ".pi/lib/research-memory-service.mjs"))
         );
         const { result } = await readResearchMemory(tree.cwd, {
           projectKey: m[1],
@@ -612,7 +614,7 @@ const server = http.createServer(async (req, res) => {
       const snapshot = await runtimeApi.readRuntimeSnapshot(scope);
       if (runtimeRoute[2] === "experiments") {
         const { readRecentExperiments } = await import(
-          pathToFileURL(join(root, "lib/project-view.mjs"))
+          pathToFileURL(join(install, ".pi/lib/project-view.mjs"))
         );
         const local = scope.branchId
           ? []
@@ -987,6 +989,8 @@ const server = http.createServer(async (req, res) => {
       }));
     if (input.method === "actor.read" && data.ok && data.result) {
       const view = preserveActorMarkdown(data.result);
+      view.needsUser = view.messages?.some(m => m.from === view.actor.id && m.to === "user" &&
+        m.type === "ask" && ["queued", "delivered"].includes(m.status)) ?? false;
       if (typeof known !== "string") data.result = view;
       else {
         const { id, label, role, model, thinking } = view.actor;
@@ -1001,6 +1005,7 @@ const server = http.createServer(async (req, res) => {
         data.result = conditionalTranscript(
           {
             actor: { id, label, role, model, thinking },
+            needsUser: view.needsUser,
             job: {
               status,
               error,

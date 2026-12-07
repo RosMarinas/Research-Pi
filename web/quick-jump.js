@@ -43,14 +43,14 @@ export function mountQuickJump({
     });
     reconcile(list, buttons);
   };
-  async function show() {
+  async function show({actorsOnly} = {}) {
     if (dlg.open) return;
     const turn = ++generation;
     selected = 0;
     input.value = "";
     note.textContent = "";
-    const all = trees();
-    entries = all.map((p) => ({ label: name(p), run: () => open(p) }));
+    const all = actorsOnly ? [actorsOnly] : trees();
+    entries = actorsOnly ? [] : all.map((p) => ({ label: name(p), run: () => open(p) }));
     draw();
     dlg.showModal();
     input.focus();
@@ -62,7 +62,7 @@ export function mountQuickJump({
         const p = queue.shift();
         const [actors, history] = await Promise.allSettled([
           roster(p),
-          sessions(p),
+          actorsOnly ? [] : sessions(p),
         ]);
         if (!dlg.open || generation !== turn) return;
         for (const a of actors.value || [])
@@ -75,6 +75,7 @@ export function mountQuickJump({
             label: name(p) + " · " + s.name + " · " + s.id.slice(-8),
             run: () => resume(p, s.id),
           });
+        if (actorsOnly && !entries.length) note.textContent = actors.status === "rejected" ? actors.reason.message : "No actors in this worktree";
         draw();
       }
     }

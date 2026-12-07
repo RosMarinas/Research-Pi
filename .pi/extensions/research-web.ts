@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { webTree } from "../lib/web-tree.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createConnection } from "node:net";
@@ -24,8 +25,11 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 	let dialogs: ReturnType<typeof attachWebDialogs> | undefined;
 	let watch: Awaited<ReturnType<typeof createSubagentWatchClient>> | undefined;
 	let nativePrompt: any;
+	let unsubscribeTurn: (() => void) | undefined;
 	let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
 	let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+	// A reconnect can lose the acknowledgement after Core has already accepted a turn.
+	const sends = new Map<string, { hash: string; reply: Promise<any>; settled: boolean }>();
 	const statuses = new Map<string, string>();
 	const seenEvents = new Map<string, any[]>();
 	let originalNotify: any;
@@ -40,7 +44,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			ready: true, sessionId: ctx.sessionManager.getSessionId(), name: pi.getSessionName() ?? "Research Pi",
 			cwd: ctx.cwd, idle: ctx.isIdle(), model: modelView(ctx.model), thinking: pi.getThinkingLevel(),
 			leafId: ctx.sessionManager.getLeafId(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
-			usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch()),
+			turn: webTree()?.turnState(), usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch()),
 			dialogs: dialogs?.list() ?? [], nativePrompt, statuses: Object.fromEntries(statuses),
 		};
 	};
@@ -53,6 +57,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		const ctx = context;
 		if (!ctx) throw new Error("Pi is not ready");
 		const { method, params = {} } = request;
+		const sessionHost = webTree();
 		const reads = ["state", "models", "commands", "runtime", "actors", "actor.read"];
 		if (!reads.includes(method) && request.sessionId !== ctx.sessionManager.getSessionId()) {
 			throw new Error("The session changed. Refresh before sending another operation.");
@@ -61,6 +66,23 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			case "state": return state();
 			case "models": return (await ctx.modelRegistry.getAvailable()).map(modelView);
 			case "commands": return pi.getCommands();
+			case "catalog.command": {
+				if (!ctx.isIdle() || nativePrompt || dialogs?.list().length) throw Error("Finish the current turn or dialog first");
+				const text = String(params.command ?? "");
+				const name = text.slice(1).split(" ")[0];
+				const item = pi.getCommands().find(item => item.name === name);
+				if (!text.startsWith("/") || !item || !["skill", "prompt", "extension"].includes(item.source) ||
+					text.length > 2000 || /[\r\n\x00-\x1f]/.test(text)) throw Error("Unknown catalog command");
+				pi.sendUserMessage(text, {expandPromptTemplates:true});
+				return {accepted:true};
+			}
+			case "session.stats": return webTree()?.stats();
+			case "session.name": {
+				const name = params.name?.trim();
+				if (!name || name.length > 256) throw Error("Enter a session name (1–256 characters)");
+				pi.setSessionName(name);
+				sendState(); return { name: pi.getSessionName() };
+			}
 			case "prompt": {
 				if (dialogs?.list().length || nativePrompt) throw new Error("Answer the pending request first");
 				const message = String(params.message ?? "").trim();
@@ -74,6 +96,9 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 						typeof image.data !== "string" || image.data.length > 5_000_000 || !/^[A-Za-z0-9+/=]+$/.test(image.data)) throw new Error("Invalid image");
 					content.push({ type: "image", mimeType: image.mimeType, data: image.data });
 				}
+				if (sessionHost) return sessionHost.prompt(message || "Describe these images.", {
+					images, expandPromptTemplates:false, streamingBehavior:params.behavior === "steer" ? "steer" : "followUp",
+				}, (err: Error) => publish({type:"notice", message:err.message, kind:"error"}));
 				pi.sendUserMessage(images.length ? content : message, { deliverAs: params.behavior === "steer" ? "steer" : "followUp" });
 				return { accepted: true };
 			}
@@ -131,6 +156,26 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			default: throw new Error("Unsupported Web operation");
 		}
 	};
+	const dispatch = (request: any) => {
+		if (!["prompt", "actor.send"].includes(request.method)) return handle(request);
+		if (!context || request.sessionId !== context.sessionManager.getSessionId()) return handle(request);
+		const id = request.deliveryId ?? request.id;
+		if (typeof id !== "string" || !id || id.length > 128) return Promise.reject(Error("Invalid message ID"));
+		const hash = createHash("sha256").update(JSON.stringify([request.method, request.params])).digest("hex");
+		const previous = sends.get(id);
+		if (previous) return previous.hash === hash ? previous.reply : Promise.reject(Error("Message ID reused for different content"));
+		if (sends.size >= 256) {
+			const oldest = [...sends].find(([, value]) => value.settled);
+			if (!oldest) return Promise.reject(Error("Too many pending messages"));
+			sends.delete(oldest[0]);
+		}
+		const entry = {hash, reply:handle(request), settled:false};
+		sends.set(id, entry);
+		entry.reply.then(() => { entry.settled = true; }, () => {
+			if (sends.get(id) === entry) sends.delete(id);
+		});
+		return entry.reply;
+	};
 	pi.registerCommand("web", {
 		description: "Show the global Research Pi Web Hub link",
 		handler: async (_args, ctx) => {
@@ -153,6 +198,8 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		if (!process.env.RESEARCH_PI_WEB_SOCKET) return;
 		generation++;
 		context = ctx;
+		unsubscribeTurn?.();
+		unsubscribeTurn = webTree()?.observeTurn(sendState);
 		const connect = () => {
 			if (!context) return;
 			const connection = createConnection(process.env.RESEARCH_PI_WEB_SOCKET!);
@@ -173,7 +220,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 					try { request = JSON.parse(line); } catch { continue; }
 					if (request.type !== "command") continue;
 					const replySocket = connection;
-					handle(request).then(
+					dispatch(request).then(
 						(result) => { if (!replySocket?.destroyed) replySocket?.write(JSON.stringify({ type: "response", id: request.id, result }) + "\n"); },
 						(error) => { if (!replySocket?.destroyed) replySocket?.write(JSON.stringify({ type: "response", id: request.id, error: error.message }) + "\n"); },
 					);
@@ -182,7 +229,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		};
 		connect();
 		patchedUi = ctx.ui;
-		dialogs = attachWebDialogs(patchedUi, publish);
+		dialogs = attachWebDialogs(patchedUi, publish, webTree()?.captureEditorCancel);
 		originalNotify = patchedUi.notify;
 		originalStatus = patchedUi.setStatus;
 		patchedUi.notify = (message: string, kind: string) => { publish({ type: "notice", message: text(message), kind }); originalNotify(message, kind); };
@@ -200,6 +247,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 	pi.on("ui_prompt_end", async () => { nativePrompt = undefined; if (socket) sendState(); });
 	pi.on("session_shutdown", async () => {
 		generation++;
+		unsubscribeTurn?.(); unsubscribeTurn = undefined;
 		context = undefined;
 		clearTimeout(reconnectTimer);
 		clearTimeout(snapshotTimer);
@@ -208,6 +256,6 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		patchedUi = undefined;
 		publish({ type: "state", state: { ready: false } });
 		socket?.end(); socket = undefined;
-		context = undefined; watch = undefined; nativePrompt = undefined; statuses.clear(); seenEvents.clear();
+		context = undefined; watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); seenEvents.clear();
 	});
 }

@@ -269,7 +269,10 @@ export function createHostBridgePool({ stateRoot } = {}) {
         if (method === "state") return entry.state;
         throw new Error("Native bridge is reconnecting");
       }
-      const commandId = id || randomUUID();
+      // Retries share a delivery receipt at the Host, but each caller needs
+      // its own socket response even when the two HTTP requests overlap.
+      const deliveryId = ["prompt", "actor.send"].includes(method) ? id : undefined;
+      const commandId = deliveryId ? randomUUID() : id || randomUUID();
       const socket = entry.socket;
       const result = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -281,6 +284,7 @@ export function createHostBridgePool({ stateRoot } = {}) {
           JSON.stringify({
             type: "command",
             id: commandId,
+            deliveryId,
             sessionId,
             method,
             params,

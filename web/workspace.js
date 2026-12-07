@@ -310,15 +310,20 @@ async function readRuntime(p) {
       ".runtime-entry[data-tree='" + p.id + "']",
     );
     if (badge) runtimeBadge(badge, p);
+    for (const frame of frames.values()) {
+      const summary = frame.dataset.actor === "leader" && frame.shadowRoot?.querySelector("#runtime-count");
+      if (summary) runtimeBadge(summary, p);
+    }
   }
 }
 function runtimeBadge(button, p) {
-  const count = runtimeCache
-    .get(p.id)
-    ?.rows?.filter((r) => r.group === "user").length;
-  button.textContent = count ? "◉ " + count : "◉";
-  button.title =
-    treeName(p) + " · Runtime" + (count ? " · " + count + " awaiting reply" : "");
+  const rows = runtimeCache.get(p.id)?.rows;
+  const running = rows?.filter(r => r.group === "running").length;
+  const user = rows?.filter(r => r.group === "user").length;
+  const waiting = rows?.filter(r => r.group === "waiting").length;
+  if (button.id === "runtime-count") button.hidden = !rows;
+  button.textContent = rows ? ["◉ " + running, user && "? " + user, waiting && "◷ " + waiting].filter(Boolean).join(" · ") : "◉";
+  button.title = treeName(p) + " · Runtime" + (rows ? " · " + running + " running · " + user + " awaiting you · " + waiting + " waiting" : "");
   button.setAttribute("aria-label", button.title);
 }
 function makeRuntime(id) {
@@ -550,6 +555,14 @@ function mountChat(content, node) {
       const target = actorId === "research-leader" ? "leader" : actorId;
       if (target === "leader" || actors.some(a => a.id === target)) openTile(workspace, target, node.id);
     }
+    if (action === "runtime") {
+      openTile(workspace, runtimePane, node.id);
+      canvas.querySelector(".runtime-pane .runtime-agents-tab")?.click();
+    }
+    if (action === "watch") {
+      if (actorId) openTile(workspace, actorId, node.id);
+      else quickJump({actorsOnly:workspace});
+    }
     if (action === "start") openDialog(workspace.cwd);
     if (action === "focus") activate(node.id);
     if (action === "menu") toggleSidebar();
@@ -574,6 +587,7 @@ function mountChat(content, node) {
         });
         bindDrag(content.shadowRoot.querySelector("main > header"), node.actor, workspace, node.id);
         content.client.layout(content.layout);
+        if (node.actor === "leader") runtimeBadge(content.shadowRoot.querySelector("#runtime-count"), workspace);
         if (browsingOffline && state.active === node.id) content.client.openFiles();
         if (content.pendingFile) {
           content.client.openFile(content.pendingFile);

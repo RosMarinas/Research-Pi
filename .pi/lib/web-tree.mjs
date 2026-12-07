@@ -12,6 +12,38 @@ export function bindWebTree(runtime, mode) {
     return op;
   }
   const tree = {
+    prompt(text, options, onError) {
+      const session = runtime.session;
+      return new Promise((resolve, reject) => {
+        let acknowledged = false;
+        session.prompt(text, {...options, source:"extension", preflightResult: status => {
+          acknowledged = true;
+          resolve({accepted:true, status});
+        }}).catch(error => {
+          if (!acknowledged) reject(error);
+          else if (runtime.session === session) onError(error);
+        });
+      });
+    },
+    turnState() {
+      const session = runtime.session;
+      const preview = messages => messages.slice(0, 16).map(text => text.slice(0, 200));
+      return {
+        streaming: session.isStreaming, compacting: session.isCompacting, retrying: session.isRetrying,
+        queue: { count: session.pendingMessageCount, steering: preview(session.getSteeringMessages()),
+          followUp: preview(session.getFollowUpMessages()) },
+      };
+    },
+    observeTurn(changed) {
+      const events = new Set(["queue_update", "compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end"]);
+      return runtime.session.subscribe(event => { if (events.has(event.type)) changed(); });
+    },
+    captureEditorCancel() {
+      const dialog = mode.extensionDialogs.at(-1);
+      if (!dialog?.component.onCancelCallback) return;
+      return () => { if (mode.extensionDialogs.includes(dialog)) dialog.component.onCancelCallback(); };
+    },
+    stats: () => runtime.session.getSessionStats(),
     get skipPrompt() { return mode.settingsManager.getBranchSummarySkipPrompt(); },
     start(sessionId, id, params, changed) {
       const session = runtime.session, manager = session.sessionManager;

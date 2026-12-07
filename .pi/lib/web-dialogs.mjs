@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 
 // The same Pi dialog is visible on both screens. AbortSignal dismisses the
 // original terminal dialog when a browser answers; the first answer wins.
-export function attachWebDialogs(ui, publish) {
+export function attachWebDialogs(ui, publish, captureEditorCancel) {
 	const originals = new Map();
 	const pending = new Map();
-	for (const kind of ["confirm", "select", "input"]) {
+	for (const kind of ["confirm", "select", "input", ...(captureEditorCancel ? ["editor"] : [])]) {
 		const original = ui[kind];
 		if (typeof original !== "function") continue;
 		const wrapper = (title, detail, options = {}) => new Promise((resolve, reject) => {
@@ -13,7 +13,7 @@ export function attachWebDialogs(ui, publish) {
 			const controller = new AbortController();
 			const request = {
 				id, kind, title,
-				...(kind === "confirm" ? { message: detail } : kind === "select" ? { options: detail } : { placeholder: detail }),
+				...(kind === "confirm" ? { message: detail } : kind === "select" ? { options: detail } : kind === "editor" ? {prefill:detail} : { placeholder: detail }),
 				...(options.timeout ? { expiresAt: Date.now() + options.timeout } : {}),
 			};
 			let settled = false, nativePromise;
@@ -31,7 +31,14 @@ export function attachWebDialogs(ui, publish) {
 			pending.set(id, { request, finish });
 			publish({ type: "dialog", request });
 			const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
-			nativePromise = Promise.resolve().then(() => original.call(ui, title, detail, { ...options, signal }));
+			nativePromise = Promise.resolve().then(() => {
+				if (settled) return;
+				if (kind !== "editor") return original.call(ui, title, detail, { ...options, signal });
+				const editing = original.call(ui, title, detail);
+				const cancel = captureEditorCancel();
+				if (cancel) signal.addEventListener("abort", cancel, { once:true });
+				return editing;
+			});
 			nativePromise.then((value) => finish(value), (error) => finish(undefined, error));
 		});
 		originals.set(kind, { original, wrapper });
@@ -46,7 +53,7 @@ export function attachWebDialogs(ui, publish) {
 			if (cancelled) value = request.kind === "confirm" ? false : undefined;
 			else if (request.kind === "confirm" && typeof value !== "boolean") throw new Error("A confirmation must be yes or no");
 			else if (request.kind === "select" && !request.options.includes(value)) throw new Error("Choose one of the offered options");
-			else if (request.kind === "input" && (typeof value !== "string" || value.length > 16_000)) throw new Error("Invalid input");
+			else if (["input", "editor"].includes(request.kind) && (typeof value !== "string" || value.length > 16_000)) throw new Error("Invalid input");
 			entry.finish(value);
 			return { answered: true };
 		},

@@ -79,7 +79,7 @@
             <button class="mobile" aria-label="Open project navigation">☰</button
             ><span id="projectName">Research Pi</span><span>/</span
             ><strong id="crumb"></strong><small id="status"></small
-            ><button
+            ><button id="runtime-count" hidden aria-label="Worktree agents"></button><button
               id="history"
               title="Command history · Esc Esc"
               aria-label="Command history"
@@ -93,8 +93,9 @@
             <div class="column"><div id="feed"></div></div>
           </section>
           <footer>
-            <div id="working" role="status" hidden>Working…</div>
+            <div id="working" hidden><span role="status">Working…</span> <button type="button" id="stop-turn" aria-label="Stop current response" title="Stop response" hidden>■</button></div>
             <div id="notice" role="status"></div>
+            <details id="turn-queue" hidden><summary></summary><ol></ol></details>
             <div id="pending"></div>
             <button
               type="button"

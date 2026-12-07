@@ -1032,6 +1032,10 @@
     font-size: 12px;
     line-height: 1.5;
   }
+  #runtime-count { width: auto; white-space: nowrap; font-size: 11px; }
+  #turn-queue { color: var(--muted); font-size: 12px; }
+  #turn-queue ol { max-height: 14vh; overflow: auto; overflow-wrap: anywhere; }
+  #turn-queue summary { cursor: pointer; }
   #working::before {
     content: "";
     display: inline-block;
