@@ -994,11 +994,11 @@ const server = http.createServer(async (req, res) => {
     if (res.destroyed) return;
     const data = { ok: true, result };
     if (sidebar && data.ok)
-      data.result = data.result.map(({ id, label, role, action }) => ({
+      data.result = data.result.map(({ id, label, role, action, needsUser }) => ({
         id,
         label,
         role,
-        status: action?.status,
+        status: needsUser ? "user" : action?.status,
       }));
     if (input.method === "actor.read" && data.ok && data.result) {
       const view = preserveActorMarkdown(data.result);

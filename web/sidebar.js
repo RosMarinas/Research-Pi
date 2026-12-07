@@ -309,6 +309,7 @@ export function createSidebar({
               : items.all ||
                 a.id === current ||
                 [
+                  "user",
                   "starting",
                   "running",
                   "input_required",

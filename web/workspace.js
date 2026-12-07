@@ -281,10 +281,10 @@ function openTile(p, actor, source) {
   } else place(source || state.active, "center", actor);
   document.body.classList.remove("open");
 }
-async function readRuntime(p) {
+async function readRuntime(p, force = false) {
   if (
     runtimeReads.has(p.id) ||
-    Date.now() - (runtimeCache.get(p.id)?.checked || 0) < 4500
+    (!force && Date.now() - (runtimeCache.get(p.id)?.checked || 0) < 4500)
   )
     return;
   runtimeReads.add(p.id);
@@ -1043,6 +1043,11 @@ function switchProject(p) {
     () => project,
     readRoster,
     (id) => markAttention(p, id),
+    () => {
+      actorListState(p.id).checked = 0;
+      refreshActors();
+      readRuntime(p, true);
+    },
   );
 }
 const folderDialog = $("#openProject"),

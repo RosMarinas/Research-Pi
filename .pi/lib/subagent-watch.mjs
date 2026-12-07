@@ -17,11 +17,21 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 	stateRoot = resolve(stateRoot);
 	const runtime = await resolveResearchRuntime(cwd, { runtimeRoot: join(stateRoot, "runtime", "projects") });
 	let stamp, snapshot;
+	const openQuestions = new Map();
 	const cursors = new Map(), jobs = new Map();
 	const refresh = async () => {
 		const info = await stat(runtime.ledgerPath).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
 		const nextStamp = info ? `${info.ino}:${info.size}:${info.mtimeMs}` : "missing";
-		if (!snapshot || stamp !== nextStamp) { snapshot = await readRuntimeSnapshot(runtime); stamp = nextStamp; }
+		if (!snapshot || stamp !== nextStamp) {
+			snapshot = await readRuntimeSnapshot(runtime);
+			stamp = nextStamp;
+			openQuestions.clear();
+			for (const m of snapshot.messages) {
+				if (m.type !== "ask" || m.to !== "user" || !["queued", "delivered"].includes(m.status)) continue;
+				if (!openQuestions.has(m.from)) openQuestions.set(m.from, new Set());
+				openQuestions.get(m.from).add(m.id);
+			}
+		}
 		return snapshot;
 	};
 	const list = async () => {
@@ -29,7 +39,7 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		const latest = new Map(); for (const action of state.actions) latest.set(action.actorId, action);
 		return state.actors.filter((actor) => !runtimeActorRetired(actor) && runtimeActorBackend(actor)
 			&& (!actor.metadata?.workspaceKey || actor.metadata.workspaceKey === runtime.workspaceKey))
-			.map((actor) => ({ ...actor, action: latest.get(actor.id) }))
+			.map((actor) => ({ ...actor, action: latest.get(actor.id), needsUser: openQuestions.has(actor.id) }))
 			.sort((a, b) => Number(active(b.action?.status)) - Number(active(a.action?.status)) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
 	};
 	const read = async (selector) => {
@@ -67,7 +77,8 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 				if (stored?.task) initial.text = directedMessageText(stored.task);
 			}
 		}
-		const messages = snapshot.messages.filter((message) => message.to === actor.id || (message.from === actor.id && message.type !== "result")).slice(-80)
+		const related = snapshot.messages.filter(message => message.to === actor.id || (message.from === actor.id && message.type !== "result"));
+		const messages = related.filter((message, i) => i >= related.length - 80 || openQuestions.get(actor.id)?.has(message.id))
 			.map(message => ({ ...message, body: directedMessageText(message.body, message.metadata?.secret) }));
 		return { actor, job, events, messages, actors, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
 	};

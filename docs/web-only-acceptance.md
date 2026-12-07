@@ -33,6 +33,7 @@
 
 - `node --test tests/web-core-parity.test.mjs`：真实 Native Host、Web 扩展与 Unix socket，通过可控模型稳定制造运行中状态，验证普通审批、多行编辑、同文消息排队、真实回执和清空。
 - `node tests/web-only-browser.mjs`：真实浏览器、独立 Hub 和 Native Host，检查无终端客户端时发送、排队、刷新和继续处理，重复 HTTP 投递、clone 完整副本、fork 的编辑回填与恢复原会话、工作树计数和 /watch 定向打开待答 Actor。需要可用的 Playwright，可用 `PLAYWRIGHT_MODULE` 指向本机包入口、`BROWSER_CHANNEL` 选择 Chromium 渠道。
+- `node tests/web-recovery-browser.mjs`（本地验收脚本，Playwright 环境同上）：在同一仓库的两个工作树各启动独立 Host，建立三窗格。验证同文排队与顺序、跨树审批隔离、只留子代理时返回 Leader 审批，以及浏览器离线、整页刷新、Hub 重启后的状态恢复。子代理的待答提问在后续 81 条通信后仍可见。两个窗格同时确认只结算一次；真实 Pi advisor 的权限请求获批后在原会话原轮次继续。模型响应由本地 fixture 控制，两个 Host 全程运行，无 TUI 客户端。
 - `node --test web/*.test.mjs`：当前 Web 服务、文件权限、渲染、桥接、Runtime 投影和工作树文件。
 - `node --test tests/web-security.test.mjs`：用临时状态目录和随机端口启动当前 Web Hub，验证本机登录、跨来源拒绝和静态资源；Tailnet 身份检查使用本地测试数据。
 

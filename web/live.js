@@ -580,7 +580,7 @@ export function mountConversation(
     catch (e) { if (epoch === turn) notice(e.message, "error"); }
   };
   function showPending() {
-    const items = actor === "leader" ? session.dialogs || [] : [],
+    const items = session.dialogs || [],
       native = actor === "leader" && session.nativePrompt,
       key = JSON.stringify([items, native]);
     if (key === dialogSignature) return;
@@ -588,6 +588,13 @@ export function mountConversation(
     const parent = $("#pending");
     parent.replaceChildren();
     const req = items[0];
+    if (req && actor !== "leader") {
+      const review = el("button", "", "Review in Leader");
+      review.title = req.title;
+      review.onclick = () => notifyShell("actor", "leader");
+      parent.append(review);
+      return;
+    }
     if (!req) {
       if (native)
         parent.textContent =
@@ -620,15 +627,20 @@ export function mountConversation(
       const b = el("button", "", cancel ? "Cancel" : "Confirm");
       const gen = epoch;
       b.onclick = async () => {
+        for (const control of parent.querySelectorAll("button")) control.disabled = true;
         try {
           await command("dialog.answer", {
             id: req.id,
             value: req.kind === "confirm" ? !cancel : field?.value,
             cancelled: cancel,
           });
-          if (gen === epoch) refresh(gen);
         } catch (e) {
           if (gen === epoch) notice(e.message, "error");
+        } finally {
+          if (gen === epoch) {
+            await refresh(gen);
+            if (b.isConnected) for (const control of parent.querySelectorAll("button")) control.disabled = false;
+          }
         }
       };
       parent.append(b);

@@ -1,4 +1,4 @@
-export function subscribeWorkspace(p, frames, current, roster, notify) {
+export function subscribeWorkspace(p, frames, current, roster, notify, onReconnect) {
   const stream = new EventSource("/api/projects/" + p.id + "/events");
   for (const event of ["changed", "notice", "model-error", "delta", "tool"])
     stream.addEventListener(event, (e) => {
@@ -14,13 +14,31 @@ export function subscribeWorkspace(p, frames, current, roster, notify) {
           f.client?.event(event, e.data);
         }
     });
+  // SSE carries deltas without a replay cursor. After a gap, fetch each
+  // visible pane's authoritative snapshot even if no new event is emitted.
+  let connectedBefore = false, interrupted = false;
+  const interrupt = () => { interrupted = true; };
+  const reconnect = () => {
+    if (!interrupted || current()?.id !== p.id) return;
+    interrupted = false;
+    for (const frame of frames.values()) frame.client?.event("changed", "{}");
+    onReconnect?.();
+  };
+  stream.addEventListener("error", interrupt);
+  stream.addEventListener("open", () => {
+    interrupted ||= connectedBefore;
+    connectedBefore = true;
+    reconnect();
+  });
+  window.addEventListener("offline", interrupt);
+  window.addEventListener("online", reconnect);
   // Hidden pages suspend transcript polling. Watch only the small Actor roster
   // while a known job still needs a completion or input notification.
   let previous = new Map(),
     timer,
     closed = false;
   const active = (s) =>
-    ["running", "starting", "waiting", "input_required", "cancelling"].includes(
+    ["running", "starting", "waiting", "input_required", "user", "cancelling"].includes(
       s,
     );
   async function check() {
@@ -33,7 +51,7 @@ export function subscribeWorkspace(p, frames, current, roster, notify) {
         if (
           active(previous.get(id)) &&
           status !== previous.get(id) &&
-          ["completed", "failed", "waiting", "input_required"].includes(status)
+          ["completed", "failed", "waiting", "input_required", "user"].includes(status)
         )
           notify(id);
       }
@@ -54,6 +72,8 @@ export function subscribeWorkspace(p, frames, current, roster, notify) {
       closed = true;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("offline", interrupt);
+      window.removeEventListener("online", reconnect);
       stream.close();
     },
   };
