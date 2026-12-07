@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { webTree } from "../lib/web-tree.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createConnection } from "node:net";
@@ -36,6 +36,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 	let originalStatus: any;
 	let patchedUi: any;
 	let generation = 0;
+	let webCatalogId = "";
 	const publish = (event: any) => { if (socket && !socket.destroyed) socket.write(JSON.stringify(event) + "\n"); };
 	const state = () => {
 		const ctx = context;
@@ -43,7 +44,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		return {
 			ready: true, sessionId: ctx.sessionManager.getSessionId(), name: pi.getSessionName() ?? "Research Pi",
 			cwd: ctx.cwd, idle: ctx.isIdle(), model: modelView(ctx.model), thinking: pi.getThinkingLevel(),
-			leafId: ctx.sessionManager.getLeafId(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
+			leafId: ctx.sessionManager.getLeafId(), webCatalogId, preferences:webTree()?.preferences(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
 			turn: webTree()?.turnState(), usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch()),
 			dialogs: dialogs?.list() ?? [], nativePrompt, statuses: Object.fromEntries(statuses),
 		};
@@ -78,10 +79,28 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			}
 			case "session.fork.choices": return sessionHost?.forkChoices() ?? [];
 			case "session.fork.status": return sessionHost?.forkStatus(params.id);
+			case "session.export": {
+				if (!sessionHost) throw Error("Export unavailable");
+				await sessionHost.exportFile(params.file,params.format); return {exported:true};
+			}
+			case "session.new":
+			case "session.resume":
+			case "session.import":
 			case "session.fork": {
 				if (!sessionHost || nativePrompt || dialogs?.list().length || ctx.ui.getEditorText().trim())
 					throw Error("Finish the current dialog or terminal draft first");
-				return sessionHost.fork(request.sessionId, request.id, params);
+				const change = method === "session.import" ? {importFile:params.file}
+					: method === "session.resume" ? {resumeFile:params.file}
+					: method === "session.new" ? {newSession:true} : {entryId:params.entryId,clone:params.clone};
+				return sessionHost.replaceSession(request.sessionId, request.id, change);
+			}
+			case "workflow.start":
+				if (!sessionHost || nativePrompt || dialogs?.list().length) throw Error("Finish the pending dialog first");
+				return sessionHost.workflow.start(request.sessionId,request.id,params.name,params);
+			case "workflow.action": return sessionHost?.workflow.action(request.sessionId,params);
+			case "session.controls": {
+				if (!sessionHost || (params.change && (nativePrompt || dialogs?.list().length))) throw Error("Finish the pending dialog first");
+				return sessionHost.controls(params.name,params.change);
 			}
 			case "session.stats": return webTree()?.stats();
 			case "session.name": {
@@ -204,6 +223,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		if (!process.env.RESEARCH_PI_WEB_SOCKET) return;
 		generation++;
+		webCatalogId = randomUUID();
 		context = ctx;
 		unsubscribeTurn?.();
 		unsubscribeTurn = webTree()?.observeTurn(sendState);
@@ -252,7 +272,8 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 	}
 	pi.on("ui_prompt_start", async (event) => { if (socket) { nativePrompt = { kind: event.kind, title: event.title }; sendState(); } });
 	pi.on("ui_prompt_end", async () => { nativePrompt = undefined; if (socket) sendState(); });
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event) => {
+		if (event.reason !== "reload") webTree()?.workflow.dispose();
 		generation++;
 		unsubscribeTurn?.(); unsubscribeTurn = undefined;
 		context = undefined;

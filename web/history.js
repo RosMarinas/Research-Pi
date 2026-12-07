@@ -571,7 +571,7 @@ export function createHistory(options) {
       search.value = "";
       const target =
         typeof entryId === "string" && rows.some((row) => row.id === entryId);
-      filterMode = target ? "all" : "default";
+      filterMode = target ? "all" : (result?.filterMode || "default");
       filter.value = filterMode;
       selectedId = target ? entryId : currentLeafId;
       render();
@@ -608,7 +608,9 @@ export function createHistory(options) {
       event.preventDefault();
       event.stopPropagation();
       escapeAt = 0;
-      void open();
+      const action=options.doubleEscape?.() || "tree";
+      if (action==="fork") void options.openFork?.();
+      else if (action==="tree") void open();
     } else escapeAt = now;
   });
 

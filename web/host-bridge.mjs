@@ -204,13 +204,13 @@ export function createHostBridgePool({ stateRoot } = {}) {
           }
           if (event?.type === "response") {
             const waiter = entry.pending.get(event.id);
-            if (waiter) {
+            if (waiter?.socket === socket) {
               entry.pending.delete(event.id);
               clearTimeout(waiter.timer);
               if (event.error) waiter.reject(new Error(event.error));
               else waiter.resolve(event.result);
             }
-          } else if (event?.type === "show_link") {
+          } else if (entry.socket !== socket || event?.type === "show_link") {
             // Links are rendered by the Web Hub CLI / slash command directly.
           } else {
             if (event?.type === "state" && event.state) {
@@ -222,13 +222,14 @@ export function createHostBridgePool({ stateRoot } = {}) {
       });
 
       socket.on("close", () => {
-        if (entry.socket !== socket) return;
-        entry.socket = null;
-        for (const waiter of entry.pending.values()) {
+        for (const [id, waiter] of entry.pending) {
+          if (waiter.socket !== socket) continue;
+          entry.pending.delete(id);
           clearTimeout(waiter.timer);
           waiter.reject(new Error("Native bridge disconnected"));
         }
-        entry.pending.clear();
+        if (entry.socket !== socket) return;
+        entry.socket = null;
         entry.state = { ...entry.state, ready: false };
         emit({ type: "state", state: entry.state });
         if (!entry.disposed && !isPidAlive(entry.record.pid)) {
@@ -279,7 +280,7 @@ export function createHostBridgePool({ stateRoot } = {}) {
           entry.pending.delete(commandId);
           reject(new Error("Native bridge command timed out"));
         }, 35_000);
-        entry.pending.set(commandId, { resolve, reject, timer });
+        entry.pending.set(commandId, { socket, resolve, reject, timer });
         socket.write(
           JSON.stringify({
             type: "command",

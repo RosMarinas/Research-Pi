@@ -1,3 +1,5 @@
+import {createWebWorkflow} from "./web-workflows.mjs";
+import {webControls} from "./web-controls.mjs";
 // The native host owns the live AgentSession. Extensions may be loaded through
 // a separate module cache, so expose only these session-scoped operations.
 const slot = Symbol.for("research-pi.web-tree");
@@ -11,7 +13,9 @@ export function bindWebTree(runtime, mode) {
     if (!op || op.sessionId !== sessionId) throw Error("Navigation no longer available");
     return op;
   }
+  const workflow = createWebWorkflow(runtime,mode);
   const tree = {
+    workflow,
     prompt(text, options, onError) {
       const session = runtime.session;
       return new Promise((resolve, reject) => {
@@ -44,12 +48,15 @@ export function bindWebTree(runtime, mode) {
       return () => { if (mode.extensionDialogs.includes(dialog)) dialog.component.onCancelCallback(); };
     },
     forkChoices: () => runtime.session.getUserMessagesForForking().reverse(),
-    fork(sessionId, id, {entryId, clone}) {
+    exportFile(file, format) {
+      return format === "jsonl" ? runtime.session.exportToJsonl(file) : runtime.session.exportToHtml(file);
+    },
+    replaceSession(sessionId, id, change) {
       const session = runtime.session;
       if (session.sessionId !== sessionId || !session.isIdle || running)
         throw Error("Wait for the active session to become idle");
-      const target = clone === true ? session.sessionManager.getLeafId() : entryId;
-      if (!target) throw Error("There is no entry to branch from");
+      const target = change.clone === true ? session.sessionManager.getLeafId() : change.entryId;
+      if (!change.importFile && !change.resumeFile && !change.newSession && !target) throw Error("There is no entry to branch from");
       if (operations.size >= 8) operations.delete(operations.keys().next().value);
       const op = {id, sessionId, pending:true, kind:"fork"};
       operations.set(id, op);
@@ -59,7 +66,13 @@ export function bindWebTree(runtime, mode) {
       setImmediate(async () => {
         try {
           if (runtime.session !== session || !session.isIdle) throw Error("Active session changed");
-          const result = await runtime.fork(target, clone === true ? {position:"at"} : undefined);
+          let result;
+          if (change.importFile) result = await runtime.importFromJsonl(change.importFile);
+          else if (change.resumeFile) result = await runtime.switchSession(change.resumeFile, {
+            projectTrustContextFactory: cwd => mode.createProjectTrustContext(cwd),
+          });
+          else if (change.newSession) result = await runtime.newSession();
+          else result = await runtime.fork(target, change.clone === true ? {position:"at"} : undefined);
           op.cancelled = result.cancelled;
           if (!result.cancelled) {
             op.destination = runtime.session.sessionId;
@@ -76,6 +89,8 @@ export function bindWebTree(runtime, mode) {
         throw Error("Session fork receipt is no longer available");
       return op;
     },
+    controls: (name, change) => webControls(runtime,mode,name,change),
+    preferences: () => ({doubleEscape:runtime.session.settingsManager.getDoubleEscapeAction(), historyFilter:runtime.session.settingsManager.getTreeFilterMode()}),
     stats: () => runtime.session.getSessionStats(),
     get skipPrompt() { return mode.settingsManager.getBranchSummarySkipPrompt(); },
     start(sessionId, id, params, changed) {
@@ -123,5 +138,5 @@ export function bindWebTree(runtime, mode) {
     },
   };
   globalThis[slot] = tree;
-  return () => { if (globalThis[slot] === tree) delete globalThis[slot]; };
+  return () => { workflow.dispose(); if (globalThis[slot] === tree) delete globalThis[slot]; };
 }

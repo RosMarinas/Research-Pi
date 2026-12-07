@@ -1,3 +1,4 @@
+import {changeHostSession} from "./session-transfer.mjs";
 import { open, readdir, realpath, lstat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { join } from "node:path";
@@ -82,7 +83,7 @@ async function scan(directory, cache) {
   }
   cache.at = Date.now();
 }
-export async function listSessions(directory, cwd) {
+export async function listSessions(directory, cwd, withFilename = false) {
   const cache = indexes.get(directory) || {
     files: new Map(),
     at: 0,
@@ -98,12 +99,12 @@ export async function listSessions(directory, cwd) {
   const base = await realpath(cwd),
     paths = new Map(),
     rows = [];
-  for (const { data } of cache.files.values()) {
+  for (const [file, {data}] of cache.files) {
     if (!data) continue;
     const { cwd: owner, ...item } = data;
     if (!paths.has(owner))
       paths.set(owner, await realpath(owner).catch(() => null));
-    if (paths.get(owner) === base) rows.push(item);
+    if (paths.get(owner) === base) rows.push(withFilename ? {...item,file} : item);
   }
   return rows.sort((a, b) => b.modified.localeCompare(a.modified));
 }
@@ -152,7 +153,7 @@ export async function resumeSession({
   const input = (data) => termSession?.sendInput(data);
   const query = "re:^" + target;
   try {
-    const candidates = (await listSessions(directory, project.cwd)).filter(
+    const candidates = (await listSessions(directory, project.cwd, true)).filter(
       (s) => s.id === target,
     );
     if (candidates.length !== 1) throw Error("No unique matching session in this worktree");
@@ -165,6 +166,12 @@ export async function resumeSession({
       current.dialogs?.length
     )
       throw Error("Active session changed or is currently running");
+    if (current.webCatalogId) {
+      const result = await changeHostSession(bridge,owner,"session.resume",{file:join(directory,candidates[0].file)});
+      if (result.cancelled) throw Error("Session resume cancelled");
+      if (result.sessionId !== target) throw Error("Host did not confirm the selected session");
+      return result;
+    }
     termSession = bridge.openTerminalSession();
     termSession.onClose(() => (disconnected = true));
     termSession.onEvent((e) => {

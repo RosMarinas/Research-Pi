@@ -10,7 +10,6 @@ const root = new URL("../", import.meta.url);
 const read = path => readFile(new URL(path, root), "utf8");
 const groups = {
   "Equivalent browser action (not command)": ["quit"],
-  "Missing command workflow": ["settings","scoped-models","export","import","share","bug","changelog","hotkeys","trust","login","logout","reload"],
 };
 const classification = new Map(Object.entries(groups).flatMap(([group,names]) => names.map(n => [n,group])));
 for (const command of webCoreCommands) classification.set(command.name, command.route);

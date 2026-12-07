@@ -1,3 +1,4 @@
+import {sessionTransfer} from "./session-transfer.mjs";
 import { createShikiService } from "./highlight-server.mjs";
 import { frameTimes } from "./frame-index.mjs";
 import { sessionArtifacts } from "./session-artifacts.mjs";
@@ -200,8 +201,8 @@ const allowed = new Set([
   "model.set",
   "thinking.set",
   "catalog.command",
-  "session.fork", "session.fork.status", "session.fork.choices",
-  "session.stats", "session.name",
+  "session.new", "session.fork", "session.fork.status", "session.fork.choices",
+  "workflow.start", "workflow.action", "session.controls", "session.stats", "session.name",
   "tree.navigate", "tree.status", "tree.cancel",
   "terminal.command",
   "dialog.answer",
@@ -231,6 +232,9 @@ const files = new Map([
     "entry",
     "api",
     "drafts",
+    "session-files",
+    "session-controls",
+    "session-workflow",
     "tiles",
     "file-layout",
     "experiment-history",
@@ -466,6 +470,14 @@ const server = http.createServer(async (req, res) => {
       if (req.method === "POST" && artifact[2] === "upload")
         return output(200, await upload(project.cwd, args.get("name"), req));
       return output(405, { error: "Method not allowed" });
+    }
+    const transfer = /^\/api\/projects\/([a-f0-9]{24})\/session-(export|import)$/.exec(path);
+    if (transfer && req.method === "POST") {
+      const project = await projectById(transfer[1]);
+      if (!project) throw Error("Project is not connected");
+      const result = await sessionTransfer({action:transfer[2], req, res, query:url.searchParams, project, bridge:await bridges.ensure(project)});
+      if (!res.headersSent) output(200,result);
+      return;
     }
     if (req.method === "POST") {
       input = await readJsonBody(req);

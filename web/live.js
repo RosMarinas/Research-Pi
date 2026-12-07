@@ -160,6 +160,8 @@ export function mountConversation(
         { root, projectId: project.id, cwd: project.cwd },
         row.role === "user",
       ),
+    doubleEscape: () => actor === "leader" ? session?.preferences?.doubleEscape ?? "tree" : "tree",
+    openFork: () => executeSlash({kind:"semantic-action",action:"fork",args:"",fromToolbar:true}),
     loadHistory: async () => {
       if (!currentKey) throw Error("Not connected");
       if (actor === "leader") {
@@ -167,7 +169,7 @@ export function mountConversation(
         if (state.sessionId !== session?.sessionId) throw Error("Session changed");
         const history = await api("/api/projects/" + project.id + "/history?session=" +
           encodeURIComponent(state.sessionId) + "&leaf=" + encodeURIComponent(("leafId" in state ? state.leafId : state.entries?.at(-1)?.id) ?? ""));
-        return {...history, canNavigate: state.treeNavigation, skipPrompt: state.skipBranchSummaryPrompt};
+        return {...history, filterMode:state.preferences?.historyFilter, canNavigate: state.treeNavigation, skipPrompt: state.skipBranchSummaryPrompt};
       }
       const view = await command("actor.read", { actorId: actor });
       return {
@@ -687,7 +689,8 @@ export function mountConversation(
         (view ? !view.rows : !s.entries);
       if (!view && unchanged) s.entries = session?.entries;
       if (!s.ready || !s.sessionId) throw Error("Host is connecting");
-      if (catalogSession !== s.sessionId) {
+      const catalogId = s.webCatalogId || s.sessionId;
+      if (catalogSession !== catalogId) {
         const catalog = await command("commands");
         if (turn !== epoch) return;
         commandUI.updateCommands([
@@ -696,7 +699,7 @@ export function mountConversation(
             (c) => !webCoreCommands.some((b) => b.name === c.name),
           ),
         ]);
-        catalogSession = s.sessionId;
+        catalogSession = catalogId;
       }
       const idleChanged = session?.idle !== s.idle;
       session = s;
@@ -1142,6 +1145,14 @@ export function mountConversation(
           op.kind === "semantic-action"
             ? op.args.trim()
             : op.command.slice(commandName.length + 1).trim();
+        if (!session.webCatalogId && webCoreCommands.some(cmd=>cmd.name===commandName) &&
+            ["settings","login","logout","share","bug","reload","trust","scoped-models","hotkeys","changelog","export","import"].includes(commandName)) {
+          throw Error("Restart this worktree’s Host to use /"+commandName);
+        }
+        if (!session.webCatalogId && ["new","compact"].includes(commandName)) {
+          await command("terminal.command",{command:op.command});
+          await finishSwitch("Command sent");return;
+        }
         if (op.source === "skill" || op.source === "prompt") {
           await command("catalog.command", {command:op.command});
         } else if (op.source === "extension" && commandName === "runtime" && (!arg || arg === "board")) {
@@ -1174,20 +1185,6 @@ export function mountConversation(
         } else if (commandName === "name") {
           const result = arg ? await command("session.name", {name:arg}) : null;
           if (turn === epoch) notice(result?.name || session.name || "Usage: /name <name>");
-        } else if (commandName === "session") {
-          const stats = session.turn && await command("session.stats");
-          if (turn !== epoch) return;
-          notice(
-            [
-              session.name,
-              session.model?.provider + "/" + session.model?.id,
-              session.thinking,
-              stats && (stats.totalMessages + " messages · " + stats.toolCalls + " tool calls · " + stats.tokens.total.toLocaleString() + " tokens"),
-              session.sessionId,
-            ]
-              .filter(Boolean)
-              .join(" · "),
-          );
         } else if (commandName === "copy") {
           const row = messages(session.entries).findLast(
             (m) => m.kind === "assistant",
@@ -1203,18 +1200,66 @@ export function mountConversation(
           }
           await historyUI.open();
           return;
-        } else if (commandName === "fork" || commandName === "clone") {
+        } else if (["login","logout","reload","share","bug","compact"].includes(commandName)) {
+          if (arg && !["login","bug","compact"].includes(commandName)) throw Error("/"+commandName+" takes no arguments");
+          const valid=()=>turn===epoch && owner===session?.sessionId;
+          let params={hint:arg};
+          const {controlDialog}=await import("./session-controls.js");
+          if (["login","logout","share"].includes(commandName)) {
+            let data=await command("session.controls",{name:commandName});
+            if(!valid())return;
+            if(commandName==="login" && arg)data=data.filter(p=>p.id.toLowerCase()===arg.toLowerCase());
+            params=await controlDialog(surface,commandName,data);
+            if(!params || !valid())return;
+          }
+          if(commandName==="logout")notice((await command("session.controls",{name:commandName,change:params})).message);
+          else {
+            const {runSessionWorkflow}=await import("./session-workflow.js");
+            const result=await runSessionWorkflow(surface,command,commandName,params,valid);
+            if(!valid())return;
+            if(commandName==="reload" || commandName==="login")catalogSession=null;
+            notice(result);
+          }
+        } else if (["session","settings","trust","scoped-models","hotkeys","changelog"].includes(commandName)) {
+          if (arg) throw Error("/"+commandName+" takes no arguments");
+          if(commandName==="session" && !session.webCatalogId) {
+            notice([session.name,session.sessionId,session.model?.id].filter(Boolean).join(" · "));
+            return;
+          }
+          const {controlDialog}=await import("./session-controls.js");
+          const params = {name:commandName};
+          const data = await command("session.controls",params);
+          if (turn !== epoch || owner !== session.sessionId) return;
+          const change = await controlDialog(surface,commandName,data);
+          if (change) {
+            if (turn !== epoch || owner !== session.sessionId) throw Error("Session changed");
+            notice((await command("session.controls",{...params,change})).message);
+            if (commandName==="settings") catalogSession=null;
+          }
+        } else if (["export","import"].includes(commandName) && op.source !== "extension") {
+          const {chooseSessionFile,transferSession}=await import("./session-files.js");
+          const selected = await chooseSessionFile(surface,commandName,arg);
+          if (!selected) return;
+          if (turn !== epoch || owner !== session.sessionId) throw Error("Active session changed");
+          const result = await transferSession(project,owner,commandName,selected);
+          if (turn !== epoch) return;
+          if (commandName === "import") {
+            if (result.cancelled) { notice("Import cancelled"); return; }
+            await finishSwitch("Session imported"); return;
+          }
+          notice("Session exported");
+        } else if (["fork","clone","new"].includes(commandName)) {
           if (arg) throw Error("/" + commandName + " takes no arguments");
           const clone = commandName === "clone";
           let entryId;
-          if (!clone) {
+          if (commandName === "fork") {
             const choices = command("session.fork.choices").then(rows => rows.map(row => ({id:row.entryId, name:row.text})));
             entryId = await selectSession(root, choices, null, {fork:true});
             if (!entryId) return;
           }
           if (turn !== epoch || owner !== session.sessionId) throw Error("Active session changed");
           const id = crypto.randomUUID();
-          try { await command("session.fork", {entryId, clone}, id); }
+          try { await command(commandName === "new" ? "session.new" : "session.fork", {entryId, clone}, id); }
           catch (error) { if (error.message !== "Native bridge disconnected") throw error; }
           let result;
           const confirmed = await waitFor(async () => {
@@ -1233,7 +1278,7 @@ export function mountConversation(
             if (currentKey === targetKey) input.value = result.editorText;
             save();
           }
-          await finishSwitch(clone ? "Session cloned" : "Session forked");
+          await finishSwitch(commandName === "new" ? "New session started" : clone ? "Session cloned" : "Session forked");
           return;
         } else if (commandName === "resume") {
           const base = "/api/projects/" + project.id;
@@ -1250,36 +1295,6 @@ export function mountConversation(
             target: selected,
           });
           await finishSwitch("Session resumed");
-          return;
-        } else if (commandName === "new") {
-          notice("Starting new session…");
-          try {
-            await command("terminal.command", { command: "/new" });
-          } catch (error) {
-            // A disconnect can lose the acknowledgement after /new was accepted.
-            // Check the new session identity without issuing the command twice.
-            if (error.message !== "Native bridge disconnected") throw error;
-          }
-          const confirmed = await waitFor(
-            async () => {
-              if (turn !== epoch) return true;
-              const next = await readSessionState(turn, {
-                view: "actor",
-              }).catch((e) => {
-                if (!bridgeStarting(e)) throw e;
-                return null;
-              });
-              return !!(
-                next?.ready &&
-                next.sessionId &&
-                next.sessionId !== owner
-              );
-            },
-            { signal, events: liveEvents, interval: 750, timeout: 30000 },
-          );
-          if (turn !== epoch) return;
-          if (!confirmed) throw Error("Host has not confirmed the new session; check connection");
-          await finishSwitch("New session started");
           return;
         } else if (op.source === "extension") {
           await command("catalog.command", {command:op.command});

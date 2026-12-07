@@ -11,10 +11,10 @@
 | 工作流 | 当前可走的路径 | 必须补的验收或实现 |
 |---|---|---|
 | 安装、信任与登录 | Hub 有本机打开项目、启动 Host、停止和重启入口 | 从干净配置打开需信任的项目；OAuth 跳转、返回、取消；失效凭据重登。全部使用隔离的凭据目录。 |
-| 项目、工作树、会话 | 切工作树、自由分屏、草稿、历史树、new、resume、fork、clone | 验证旧 Host 与新 Hub 的版本组合、分支切换时另一窗格的未发输入；验证 import/export 的完整工作流。 |
+| 项目、工作树、会话 | 切工作树、自由分屏、草稿、历史树、new、resume、fork、clone、import、export | 验证旧 Host 与新 Hub 的版本组合、分支切换时另一窗格的未发输入；验证 import/export 的完整工作流。 |
 | 写入与输入 | 引用、附件、图片、Markdown、模型与 thinking、按角色配置 | 多行粘贴、IME、空输入、只附文件、路径补全、模板/skill 实参；窄分屏与键盘独立操作。 |
 | 正在执行的回合 | Core started/queued/handled 回执、steer/follow-up 队列、停止当前回复、压缩与重试状态 | 对照 Ctrl+C、Esc、队列提取和自定义键位；执行中换窗格；区分同一 Host、同一会话内有界回执缓存的重试，以及 Host 已重启、执行结果未知的情况。 |
-| 模型、配置、用量 | 模型设置与角色面板；/session 可读 Core 汇总；/name | scoped-models、持久默认值、热重载和模型目录刷新；与 TUI 按模型统计和 cache 细项对照。 |
+| 模型、配置、用量 | 模型设置与角色面板、scoped-models、reload；/session 显示用量、缓存与成本；/name | scoped-models、持久默认值、热重载和模型目录刷新；与 TUI 按模型统计和 cache 细项对照。 |
 | 扩展与审批 | 运行时目录中的扩展命令、skills、模板；select、confirm、input、editor | 按交互形式测试，不仅按命令名。含倒计时、否决、取消、两窗争答、子代理权限转交、Web 断开后重新看到同一请求。自定义组件逐一找业务等价操作。 |
 | 多 Agent 与 Runtime | 工作树 Runtime、活跃/等待计数、Actor 会话和 /watch | 验证谁在等谁；Actor 复用、休眠、退休、跨工作树同名、消息回执、Leader 移交。等待 Leader 与等待用户必须使用真实收件人区分。 |
 | 研究工作 | 实验演进、证据卡片、分析交接、结果、文件树与预览 | 从问题→实验→交接→接收 result→打开证据走完；checkpoint、fork/rewind、adopt 和 archive 分别验证操作范围与拒绝条件。 |
@@ -35,3 +35,18 @@
 - `node tests/web-only-browser.mjs`：真实浏览器、独立 Hub 和 Native Host，检查无终端客户端时发送、排队、刷新和继续处理，重复 HTTP 投递、clone 完整副本、fork 的编辑回填与恢复原会话、工作树计数和 /watch 定向打开待答 Actor。需要可用的 Playwright，可用 `PLAYWRIGHT_MODULE` 指向本机包入口、`BROWSER_CHANNEL` 选择 Chromium 渠道。
 - `node --test web/*.test.mjs`：当前 Web 服务、文件权限、渲染、桥接、Runtime 投影和工作树文件。
 - `node --test tests/web-security.test.mjs`：用临时状态目录和随机端口启动当前 Web Hub，验证本机登录、跨来源拒绝和静态资源；Tailnet 身份检查使用本地测试数据。
+
+## 本轮验收边界
+
+Pi Core 1.4.0 的 24 个内置入口已有浏览器路径或离开页面的等价操作。`/settings` 覆盖模型与 thinking 默认值、队列、重试、压缩、传输、缓存、图片、历史和分享；物理终端的显示选项仍由 TUI 管理。`/session` 可查看模型用量、缓存命中、成本和会话文件。当前 Host 的 new、resume、compact 直接调用 Core；旧 Host 的 resume 仍走兼容路径。
+
+隔离验收使用真实浏览器、Web Hub 和 Host。凭据保存/删除使用测试 provider，分享发布使用本地 gh 替身，问题报告实际导出 ZIP。第三方 OAuth、Radius/Gist 对外发布、真实问题报告上传仍需有意选择测试账号和目的地另行验证。
+
+## 浏览器操作细节
+
+- `/export` 下载当前分支的 HTML 或 JSONL。`/export review.jsonl` 可指定下载名。HTML 适合阅读，JSONL 可用于再次导入。
+- `/import` 从浏览器选文件，或用 `/import "notes/session.jsonl"` 选择当前工作树内的文件。确认后，新副本使用当前工作树和新会话 ID。原会话可通过 `/resume` 打开。单次导入上限 64 MiB。
+- `/scoped-models` 的 Apply 更新本次会话的范围，Save default 同时保存默认范围。模型面板的 Hide 管理浏览器显示偏好。`/settings` 中的双 Esc 动作和历史过滤器适用于 Leader 窗格。
+- `/login [provider]` 支持密钥输入、设备码、授权链接和 provider 回调提示。`/logout` 展示可移除的已保存凭据。凭据通过短期操作直接交给 Core。
+- `/share` 先展示目的地和将要分享的内容。`/bug` 可选择附件、摘要和交付方式；ZIP 写入 Host 的当前目录。真实账号登录、实际对外发布和真实模型摘要需要单独验收。
+- `/reload` 重载当前 Host 的 Core 资源。`/changelog` 读取本机安装版本的发行说明。`/hotkeys` 分别列出浏览器快捷键和当前 Pi 终端绑定。

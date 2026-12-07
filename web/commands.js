@@ -9,10 +9,22 @@ const sourceNames = {
 export const webCoreCommands = [
   ["model", "Select model", "Web action"],
   ["thinking", "Thinking level", "Web action"],
-  ["session", "Session info", "Web summary (partial)"],
+  ["session", "Session info and usage", "Web action"],
   ["name", "Show or rename this session", "Web action"],
-  ["compact", "Compact context", "Native editor dispatch"],
-  ["new", "Start new session in this worktree", "Native editor dispatch"],
+  ["compact", "Compact context", "Web action"],
+  ["new", "Start new session in this worktree", "Web action"],
+  ["settings", "Configure session behavior", "Web settings (partial)"],
+  ["login", "Sign in to a provider", "Web action"],
+  ["logout", "Remove a saved provider credential", "Web action"],
+  ["share", "Share the current branch", "Web action"],
+  ["bug", "Report an issue or export diagnostics", "Web action"],
+  ["reload", "Reload Pi resources in this Host", "Web action"],
+  ["trust", "Review project trust", "Web action"],
+  ["scoped-models", "Select models for cycling", "Web action"],
+  ["hotkeys", "Web shortcuts and active Pi keybindings", "Web action"],
+  ["changelog", "Read installed Pi Core release notes", "Web action"],
+  ["export", "Download this branch as HTML or JSONL", "Web action"],
+  ["import", "Open a Pi JSONL file in this worktree", "Web action"],
   ["clone", "Duplicate the current session", "Web action"],
   ["fork", "Fork before a user message", "Web action"],
   ["resume", "Resume saved session in this worktree", "Web action"],
@@ -97,7 +109,7 @@ export function createCommands({
   }
 
   function canRunHostCommand(query) {
-    return ["tree", "watch"].includes(query.namePrefix) || (!activeScope.nativePrompt && !activeScope.busy);
+    return ["tree", "watch", "hotkeys", "changelog", "session", "export"].includes(query.namePrefix) || (!activeScope.nativePrompt && !activeScope.busy);
   }
 
   function showNotice(message) {

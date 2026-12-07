@@ -1033,6 +1033,17 @@
     line-height: 1.5;
   }
   #runtime-count { width: auto; white-space: nowrap; font-size: 11px; }
+  .session-controls-dialog { width:min(36rem,92%); max-height:80%; overflow:auto; }
+  .session-controls-dialog header, .session-controls-dialog footer { display:flex; align-items:center; gap:8px; padding:8px; }
+  .session-controls-dialog header strong { flex:1; }
+  .session-controls-dialog section { padding:8px; }
+  .session-controls-dialog section label { display:flex; gap:6px; align-items:center; overflow-wrap:anywhere; }
+  .session-controls-dialog section input { width:auto; }
+  .session-controls-dialog dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:5px 12px; }
+  .session-controls-dialog dd { margin:0; overflow-wrap:anywhere; }
+  .session-controls-dialog pre { white-space:pre-wrap; }
+  .session-file-dialog section { display: grid; gap: 8px; padding: 14px; }
+  .session-file-dialog small:empty { display:none; }
   #turn-queue { color: var(--muted); font-size: 12px; }
   #turn-queue ol { max-height: 14vh; overflow: auto; overflow-wrap: anywhere; }
   #turn-queue summary { cursor: pointer; }
