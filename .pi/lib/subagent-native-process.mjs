@@ -38,7 +38,7 @@ registerHostCapabilityRequestAdapter({ preferLocalUi: () => host?.observed === t
   output({ type: "extension_ui_request", id, method: "host_capability", pendingRequest: { ...pendingRequest, id } });
  });
 } });
-let host, runtime, directory, unsubscribe, closing = false, turnSource = null, preparedSleep;
+let host, runtime, directory, unsubscribe, closing = false, turnSource = null, preparedSleep, pendingPrompt;
 const controls = createInterface({ input: process.stdin });
 const queued = [];
 controls.on("line", line => { if (runtime && host) void dispatch(line); else queued.push(line); });
@@ -60,10 +60,22 @@ async function dispatch(line) {
   switch (command.type) {
    case "extension_ui_response": approvals.get(command.id)?.finish(command.decision, command.error ? new Error(command.error) : undefined); return;
    case "performance": runtimePerformance.setEnabled(command.enabled); output({ type: "performance_sample", sample: runtimePerformance.snapshot() }); return;
-   case "prompt": preparedSleep = null; turnSource = command.source ?? "research-leader"; await session.prompt(command.message, { source: "rpc" }); break;
+   case "prompt": {
+    preparedSleep = null;
+    turnSource = command.source ?? "research-leader";
+    const prompt = { stopRequested: false };
+    pendingPrompt = prompt;
+    try { await session.prompt(command.message, { source: "rpc" }); }
+    finally { if (pendingPrompt === prompt) pendingPrompt = undefined; }
+    break;
+   }
    case "steer": preparedSleep = null; if (command.source && command.source !== "user") turnSource = command.source; await session.steer(command.message, undefined, { source: "rpc" }); break;
    case "follow_up": await session.followUp(command.message, undefined, { source: "rpc" }); break;
-   case "abort": for (const request of approvals.values()) request.abort(); await session.abort(); break;
+   case "abort":
+    if (pendingPrompt) pendingPrompt.stopRequested = true;
+    for (const request of approvals.values()) request.abort();
+    await session.abort();
+    break;
    case "get_state": data = { model: session.model, thinkingLevel: session.thinkingLevel }; break;
    case "hibernate": {
     const accepted = host.canHibernate() && approvals.size === 0 && command.sessionId === session.sessionId && Boolean(session.sessionFile);
@@ -103,6 +115,9 @@ try {
    const subscribe = mode.subscribeToAgent.bind(mode);
    mode.subscribeToAgent = () => { subscribe(); unsubscribe?.(); unsubscribe = runtime.session.subscribe(event => {
     ownerEvents.append(event);
+    // An owner may stop the turn during prompt preparation, before Core has
+    // created its model-run abort controller. Apply that stop at agent_start.
+    if (event.type === "agent_start" && pendingPrompt?.stopRequested) void runtime.session.abort();
     if (event.type === "agent_settled") turnSource = null;
     if (["agent_start", "agent_settled"].includes(event.type)) output({ type: "response", command: "get_state", success: true, data: { model: runtime.session.model, thinkingLevel: runtime.session.thinkingLevel } });
    }); };

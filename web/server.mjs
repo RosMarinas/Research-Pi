@@ -208,6 +208,7 @@ const allowed = new Set([
   "terminal.command",
   "dialog.answer",
   "runtime",
+  "turn.stop",
   "abort",
 ]);
 const files = new Map([
@@ -958,6 +959,11 @@ const server = http.createServer(async (req, res) => {
       if (!data.result) return output(200, data);
       if (input.params?.view === "actor")
         return output(200, { ...data, result: actorSession(data.result) });
+      data.result = {
+        ...result,
+        stopTarget: result.idle === false || result.turn?.streaming || result.turn?.retrying || result.turn?.compacting
+          ? { actorId:"leader" } : null,
+      };
       if (typeof input.params?.knownTranscript === "string") {
         const nextResult = conditionalTranscript(
           { ...data.result },
@@ -991,6 +997,10 @@ const server = http.createServer(async (req, res) => {
       try {
         return await bridge.command(input);
       } catch (error) {
+        if (input.method === "turn.stop" && error.message === "Unsupported Web operation") {
+          if (input.params?.actorId === "leader") return bridge.command({...input, method:"abort"});
+          throw Error("Restart this worktree’s Host to enable stopping individual subagents");
+        }
         // Old Hosts reject catalog.command before dispatch. Reuse their
         // existing slash-command transport with the original session guard.
         if (input.method !== "catalog.command" || error.message !== "Unsupported Web operation" ||
@@ -1013,7 +1023,7 @@ const server = http.createServer(async (req, res) => {
         id,
         label,
         role,
-        status: needsUser ? "user" : action?.status,
+        status: needsUser && !["cancelling","cancelled"].includes(action?.status) ? "user" : action?.status,
         updatedAt: action?.updatedAt,
       }));
     if (input.method === "actor.read" && data.ok && data.result) {
@@ -1035,6 +1045,8 @@ const server = http.createServer(async (req, res) => {
           {
             actor: { id, label, role, model, thinking },
             needsUser: view.needsUser,
+            stopTarget: view.actor.action?.id && view.actor.action.externalId === view.job.id && ["starting","running","input_required"].includes(status)
+              ? {actorId:id, jobId:view.job.id, actionId:view.actor.action.id} : null,
             job: {
               status,
               error,

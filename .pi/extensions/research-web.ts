@@ -6,8 +6,9 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { attachWebDialogs } from "../lib/web-dialogs.mjs";
 import { createSubagentWatchClient, subagentWatchTranscript } from "../lib/subagent-watch.mjs";
-import { getRuntimeUiAdapter } from "../lib/research-runtime-adapters.mjs";
-import { readRuntimeSnapshot, RESEARCH_LEADER_ACTOR_ID, runtimeActorAttachment } from "../lib/research-runtime.mjs";
+import { subagentBelongsToWorkspace } from "../lib/runtime-subagents.mjs";
+import { getRuntimeUiAdapter, getSubagentRuntimeAdapter } from "../lib/research-runtime-adapters.mjs";
+import { readRuntimeSnapshot, RESEARCH_LEADER_ACTOR_ID, runtimeActorAttachment, runtimeActorBackend, assertRuntimeActorAttachment } from "../lib/research-runtime.mjs";
 
 const text = (value: any) => String(value ?? "").replace(/\x1b\[[0-9;]*m/g, "");
 const modelView = (model: any) => model ? { id: model.id, name: model.name, provider: model.provider, contextWindow: model.contextWindow } : null;
@@ -134,6 +135,26 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			  return webTree().start(request.sessionId, request.id, params, sendState);
 			case "tree.status": return webTree()?.status(request.sessionId, params.id);
 			case "tree.cancel": webTree()?.cancel(request.sessionId, params.id); return {accepted:true};
+			case "turn.stop": {
+				if (params.actorId === "leader") { ctx.abort(); return { accepted:true }; }
+				if (!watch || !params.actorId || !params.jobId || !params.actionId) throw Error("Missing execution target");
+				const actor = (await watch.list()).find(item => item.id === params.actorId);
+				if (!actor?.action || actor.action.id !== params.actionId || actor.action.externalId !== params.jobId)
+					throw Error("This execution has changed; refresh the pane");
+				const owner = { sessionId: request.sessionId };
+				const { attachment } = await assertRuntimeActorAttachment(watch.runtime, RESEARCH_LEADER_ACTOR_ID, owner);
+				const backend = runtimeActorBackend(actor);
+				const adapter = getSubagentRuntimeAdapter(backend);
+				if (!adapter?.cancel) throw Error("This Host cannot stop the selected execution");
+				const job = await adapter.status({ jobId:params.jobId, ctx });
+				if (!job || !subagentBelongsToWorkspace(job, watch.runtime) || (job.actorId && job.actorId !== actor.id))
+					throw Error("Execution is outside this Actor or workspace");
+				await assertRuntimeActorAttachment(watch.runtime, RESEARCH_LEADER_ACTOR_ID, { ...owner, attachmentEpoch: attachment.epoch });
+				const result = await adapter.cancel({ jobId:job.id, actionId:params.actionId, ctx });
+				sendState();
+				if (result.status === "input_required") throw Error("This execution has already paused for input");
+				return { status: result.status };
+			}
 			case "abort": ctx.abort(); return { accepted: true };
 			case "dialog.answer": return dialogs?.answer(params.id, params.value, params.cancelled === true);
 			case "model.set": {

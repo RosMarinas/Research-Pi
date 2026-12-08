@@ -257,7 +257,7 @@ function createSubagentRegistry(options = {}) {
 			status: async ({ jobId }) => manager.get(jobId),
 			result: async ({ jobId }) => manager.readResult(jobId),
 			wait: async ({ jobId, signal }) => await manager.wait(jobId, signal),
-			cancel: async ({ jobId }) => await manager.cancel(jobId),
+			cancel: async ({ jobId, actionId }) => await manager.cancel(jobId, actionId),
 			list: () => manager.list(backend),
 			dispatch: async ({ runtime, actor, message, jobId, ctx }) => {
 				const job = jobId ? manager.list(backend).find((item) => item.id === jobId) : manager.getByActor(actor.id);

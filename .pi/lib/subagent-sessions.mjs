@@ -704,14 +704,17 @@ export function createSubagentSessionManager(options = {}) {
 		return publicJob(job);
 	};
 
-	const cancel = async (id) => {
+	const cancel = async (id, expectedAction) => {
 		const job = jobs.get(id);
 		if (!job) throw new Error(`Unknown subagent job: ${id}`);
-		if (FINAL_STATUSES.has(job.status) && !job.nativeBlocked) return publicJob(job);
+		if (expectedAction && expectedAction !== job.actionId) throw Error("This execution has changed; refresh the pane");
+		if (job.cancelling || (FINAL_STATUSES.has(job.status) && !job.nativeBlocked)) return publicJob(job);
+		const action = job.actionId;
 		job.cancelling = true;
 		job.status = "cancelling";
 		job.progress = "cancelling";
 		await emit(job, { type: "progress", summary: "cancelling" });
+		if (job.actionId !== action || job.status !== "cancelling") return publicJob(job);
 		if (job.backend === "pi" && job.child?.stdin?.writable) writeRecord(job.child, { id: `abort-${job.turn}`, type: "abort" });
 		else job.child?.kill("SIGINT");
 		return publicJob(job);

@@ -1015,6 +1015,14 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 	};
 
 	registerSubagentRuntimeAdapter("codex", {
+		cancel: async ({ jobId, ctx }) => {
+			const owner = await leaderScope(ctx, { requireAttached:true });
+			const check = await jobManagementScope(ctx, jobId);
+			const job = publicJobView(await withCurrentLeader(owner, () => cancelCodexJob(jobId, check)));
+			await registerCodexRuntimeJob(owner.runtime, job);
+			rememberJob(job, ctx);
+			return job;
+		},
 		list: async ({ ctx }) => {
 			const owner = await leaderScope(ctx);
 			return await listCodexJobs({ cwd: ctx.cwd, projectKey: owner.projectKey, branchId: owner.branchId, leaderActorId: owner.leaderActorId });

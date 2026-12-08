@@ -313,7 +313,7 @@ export function createSidebar({
                   .includes(query)
               : items.all ||
                 a.id === current ||
-                (a.status === "completed" && Date.now() - Date.parse(a.updatedAt) < 300000) ||
+                (["completed","cancelled"].includes(a.status) && Date.now() - Date.parse(a.updatedAt) < 300000) ||
                 [
                   "user",
                   "starting",

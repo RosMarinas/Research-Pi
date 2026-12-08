@@ -565,6 +565,10 @@ function mountChat(content, node) {
   const workspace = project;
   const notifyShell = (action, actorId) => {
     if (!content.isConnected || workspace !== project) return;
+    if (action === "actor-status") {
+      actorListState(workspace.id).checked = 0;
+      void refreshActors();
+    }
     if (action === "leader-status" && workspace.leaderStatus !== actorId) {
       workspace.leaderStatus = actorId;
       nav();

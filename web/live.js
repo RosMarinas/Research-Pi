@@ -103,6 +103,7 @@ export function mountConversation(
   let project,
     actor = "leader",
     actorInfo,
+    stopTarget,
     session,
     currentKey,
     epoch = 0,
@@ -248,6 +249,7 @@ export function mountConversation(
     currentKey = null;
     liveTools.clear();
     actorInfo = null;
+    stopTarget = null;
     session = null;
     catalogSession = null;
     busy = false;
@@ -567,7 +569,7 @@ export function mountConversation(
   function showTurn(status) {
     $("#working").hidden = !isWorking(status);
     $("#working span").textContent = ({compacting:"Compacting…", retrying:"Retrying…", starting:"Starting…", cancelling:"Cancelling…"})[status] || "Working…";
-    $("#stop-turn").hidden = actor !== "leader" || !(session.idle === false || session.turn?.streaming || session.turn?.retrying || session.turn?.compacting);
+    stopButton.hidden = !stopTarget;
     const queue = actor === "leader" && session.turn?.queue;
     const box = $("#turn-queue");
     box.hidden = !queue?.count;
@@ -583,10 +585,13 @@ export function mountConversation(
   }
   const stopButton = $("#stop-turn");
   stopButton.onclick = async () => {
-    if (stopButton.disabled || stopButton.hidden || input.disabled) return;
+    if (stopButton.disabled || !stopTarget || input.disabled) return;
     stopButton.disabled = true;
     const turn = epoch;
-    try { await command("abort"); if (epoch === turn) await refresh(turn); }
+    try {
+      await command("turn.stop", stopTarget);
+      if (epoch === turn) await refresh(turn);
+    }
     catch (e) { if (epoch === turn) notice(e.message, "error"); }
     finally { stopButton.disabled = false; }
   };
@@ -738,6 +743,7 @@ export function mountConversation(
       if (["completed", "failed", "cancelled"].includes(view?.job?.status))
         delay = 15000;
       if (!reuseState) stateCheckedAt = Date.now();
+      stopTarget = (view || s).stopTarget;
       actorInfo = view?.actor;
       actorUsage = view?.job?.usage;
       const key = JSON.stringify([
@@ -774,9 +780,10 @@ export function mountConversation(
       $("#to").textContent = "→ " + name();
       input.dataset.destination = "Message " + name();
       fitComposer();
-      const status = view?.needsUser ? "user" : view?.job?.status || leaderStatus(s);
+      const status = view?.needsUser && !["cancelling","cancelled"].includes(view.job?.status) ? "user" : view?.job?.status || leaderStatus(s);
       statusLabel($("#status"), status);
       if (actor === "leader") notifyShell("leader-status", sidebarLeaderStatus(s));
+      else if (status !== previousStatus) notifyShell("actor-status", status);
       if (
         previousStatus &&
         status !== previousStatus &&
@@ -1102,7 +1109,10 @@ export function mountConversation(
       if (turn === epoch) {
         input.value = draft().text;
         showQuote();
-        if (method === "prompt" && result?.status === "started") stopButton.hidden = false;
+        if (method === "prompt" && result?.status === "started") {
+          stopTarget = {actorId:"leader"};
+          stopButton.hidden = false;
+        }
         notice(
           result?.status || "",
           result?.status === "failed" ? "error" : "info",
