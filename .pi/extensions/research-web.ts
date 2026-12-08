@@ -1,3 +1,4 @@
+import { isUploadPath } from "../lib/workspace-uploads.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { webTree } from "../lib/web-tree.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -187,7 +188,11 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				for (const event of view.events) byId.set(event.id ?? JSON.stringify(event), event);
 				view.events = [...byId.values()].slice(-400);
 				seenEvents.set(view.actor.id, view.events);
-				return { actor: view.actor, job: view.job, rows: subagentWatchTranscript(view), messages: view.messages };
+				const backend = runtimeActorBackend(view.actor);
+				return {
+					actor: view.actor, job: view.job, rows: subagentWatchTranscript(view), messages: view.messages,
+					queue: view.queue, deliveryModes: ["pi", "codex"].includes(backend), visionAttachments: ["pi", "codex"].includes(backend),
+				};
 			}
 			case "actor.send": {
 				if (!watch) throw new Error("Runtime is not ready");
@@ -197,7 +202,9 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				}
 				const actor = (await watch.list()).find((item: any) => item.id === params.actorId);
 				if (!actor) throw new Error("Select an Actor in this workspace");
-				const receipt = await watch.send(actor, String(params.body ?? ""), params.kind ?? "notify");
+				if (params.imagePaths !== undefined && (!["pi","codex"].includes(runtimeActorBackend(actor)) || !Array.isArray(params.imagePaths) || params.imagePaths.length > 4 ||
+					params.imagePaths.some(path => !isUploadPath(path)))) throw Error("Invalid image attachment references");
+				const receipt = await watch.send(actor, String(params.body ?? ""), params.kind ?? "notify", params.behavior, params.imagePaths);
 				return { id: receipt.id, status: receipt.status };
 			}
 			default: throw new Error("Unsupported Web operation");

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Research Pi 工作台对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f4;color:#182822;font:15px/1.55 system-ui,sans-serif}main{max-width:1600px;margin:auto;padding:clamp(14px,3vw,42px)}h1{margin:0;font:600 clamp(24px,3vw,38px)/1.25 Georgia,serif}p{margin:.45rem 0 1rem;color:#43524c}section,fieldset{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}section{justify-content:space-between;margin:16px 0 10px}fieldset{border:0;padding:0;margin:0}button{font:inherit;background:transparent;color:inherit;border:1px solid #b9c7c1;border-radius:5px;padding:.35rem .8rem;cursor:pointer}button[aria-pressed=true]{color:white;background:#235c4e;border-color:#235c4e}button:focus-visible,a:focus-visible{outline:3px solid #068568;outline-offset:2px}img{display:block;width:100%;height:auto;border:1px solid #aabbb2}a{color:#235c4e}
+</style>
+<main><h1>Research Pi 工作台对照</h1><p id="session">robot-sim-platform · 2026 年 12 月 7 日会话回放 · 浏览器截图 1536 × 960</p>
+<section><fieldset aria-label="查看场景"><button data-scene="split">侧栏与分屏</button><button data-scene="tool">Leader 工具组</button><button data-scene="actor-tool">Agent 命令输出</button><button data-scene="index">问题目录</button><button data-scene="mail">定向通信</button><button data-scene="mail-index">通信目录</button></fieldset><fieldset aria-label="选择版本"><button data-version="before">改版前</button><button data-version="after">改版后</button></fieldset></section>
+<a id="original" title="打开原尺寸截图"><img id="frame" width="1536" height="960" alt=""></a><p id="caption" aria-live="polite"></p></main>
+<script>
+let scene='split',version='after';
+const captions={mail:'同一条 Advisor 发给 Systems Optimizer 的消息。展开后可阅读正文、查看投递状态并打开对方会话。','mail-index':'点选通信条目，可回到当前会话并展开原文。',split:'同一条验收标准提问与同一份架构评审。可对照左侧任务名、分屏标题和焦点标记。',tool:'同一组四次 Agent 状态查询，展开第一条。', 'actor-tool':'同一条架构审查 Bash 命令。展开后的结果由完成提示变为命令的文本输出。',index:'Leader 的 7 条用户消息。目录在当前分屏内打开。'};
+function paint(){
+ const mail=scene.startsWith('mail'),index=scene.endsWith('index');
+ document.querySelector('#session').textContent=mail?'Scaling · 2026 年 11 月 Codex Agent 通信归档 · 1360 × 860':'robot-sim-platform · 2026 年 12 月 7 日会话回放 · 1536 × 960';
+ const src=mail?'mail/'+version+'-'+(index?'index':'mail')+'.png':version+'-'+scene+'.png';document.querySelector('#frame').src=src;document.querySelector('#original').href=src;
+ const active=document.querySelector('[data-scene="'+scene+'"]').textContent;document.querySelector('#frame').alt=active+' · '+(version==='after'?'改版后':'改版前');
+ document.querySelector('#caption').textContent=captions[scene];
+ document.querySelectorAll('[data-scene]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.scene===scene)));
+ document.querySelectorAll('[data-version]').forEach(b=>{b.hidden=index&&b.dataset.version==='before';b.setAttribute('aria-pressed',String(b.dataset.version===version));});
+}
+document.querySelectorAll('[data-scene]').forEach(b=>b.onclick=()=>{scene=b.dataset.scene;if(scene.endsWith('index'))version='after';paint()});
+document.querySelectorAll('[data-version]').forEach(b=>b.onclick=()=>{version=b.dataset.version;paint()});const initial=new URLSearchParams(location.search).get("scene");if(Object.hasOwn(captions,initial))scene=initial;paint();
+</script></html>

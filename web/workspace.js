@@ -321,7 +321,7 @@ async function readRuntime(p, force = false) {
     );
     if (badge) runtimeBadge(badge, p);
     for (const frame of frames.values()) {
-      const summary = frame.dataset.actor === "leader" && frame.shadowRoot?.querySelector("#runtime-count");
+      const summary = frame.shadowRoot?.querySelector("#runtime-count");
       if (summary) runtimeBadge(summary, p);
     }
   }
@@ -330,8 +330,8 @@ function runtimeBadge(button, p) {
   const { rows, dock } = runtimeCache.get(p.id) || {};
   if (button.id === "runtime-count") {
     const strip = button.getRootNode().querySelector("#leader-dock");
-    strip.hidden = !dock;
-    if (dock) {
+    strip.hidden = !dock || button.getRootNode().host.dataset.actor !== "leader";
+    if (!strip.hidden) {
       const role = dock.policy === "analysis" ? "Analysis session" : dock.policy === "clean" ? "Clean context" :
         dock.attached ? "Leader here" : dock.owner ? "Leader elsewhere" : "Leader detached";
       const counts = ["active", "waiting", "unknown", "open"].filter(key => dock[key]).map(key => dock[key] + " " + key);
@@ -618,7 +618,7 @@ function mountChat(content, node) {
         });
         bindDrag(content.shadowRoot.querySelector("main > header"), node.actor, workspace, node.id);
         content.client.layout(content.layout);
-        if (node.actor === "leader") runtimeBadge(content.shadowRoot.querySelector("#runtime-count"), workspace);
+        runtimeBadge(content.shadowRoot.querySelector("#runtime-count"), workspace);
         if (browsingOffline && state.active === node.id) content.client.openFiles();
         if (content.pendingFile) {
           content.client.openFile(content.pendingFile);

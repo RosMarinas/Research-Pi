@@ -3,7 +3,7 @@
 // against Pi's parsed usage; do not infer a cache hit from timings alone.
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { opencodeGoProvider } from "../node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-ai/dist/providers/opencode-go.js";
+import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
 import { mergeProviderAttributionHeaders } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/provider-attribution.js";
 
 if (!process.argv.includes("--live")) throw new Error("Pass --live: four billed synthetic requests. --native-output-budget tests the 131072 reservation with a streamed-output cancellation guard.");

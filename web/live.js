@@ -14,7 +14,7 @@ import { releaseImages } from "./image-data.js";
 import { createStreamView } from "./stream-view.js";
 import { composeMessage, hasDraft } from "./drafts.js";
 import { api, bridgeStarting, createHostCommand } from "./api.js";
-import { createCommands, webCoreCommands } from "./commands.js";
+import { createCommands, isPaneCommand, webCoreCommands } from "./commands.js";
 import { createHistory } from "./history.js";
 import { selectSession } from "./resume.js";
 import { setPaneTone } from "./appearance.js";
@@ -22,7 +22,7 @@ import { openModelPanel } from "./models-panel.js";
 import { researchEventRows } from "./research-events.js";
 import { mountPreview } from "./preview.js";
 import { renderMarkdown } from "./render.js";
-import { stage, imageURL, nativeImages } from "./attachments.js";
+import { stage, imageURL, visionAttachments } from "./attachments.js";
 
 export function mountConversation(
   host,
@@ -105,6 +105,9 @@ export function mountConversation(
   let project,
     actor = "leader",
     actorInfo,
+    nativeHistoryQuery,
+    acceptsImages,
+    lastReply,
     stopTarget,
     session,
     currentKey,
@@ -171,7 +174,10 @@ export function mountConversation(
         { root, projectId: project.id, cwd: project.cwd },
         row.role === "user",
       ),
-    doubleEscape: () => actor === "leader" ? session?.preferences?.doubleEscape ?? "tree" : "tree",
+    doubleEscape: () => {
+      const action = session?.preferences?.doubleEscape ?? "tree";
+      return actor !== "leader" && action === "fork" ? "tree" : action;
+    },
     openFork: () => executeSlash({kind:"semantic-action",action:"fork",args:"",fromToolbar:true}),
     loadHistory: async () => {
       if (!currentKey) throw Error("Not connected");
@@ -182,8 +188,9 @@ export function mountConversation(
           encodeURIComponent(state.sessionId) + "&leaf=" + encodeURIComponent(("leafId" in state ? state.leafId : state.entries?.at(-1)?.id) ?? ""));
         return {...history, filterMode:state.preferences?.historyFilter, canNavigate: state.treeNavigation, skipPrompt: state.skipBranchSummaryPrompt};
       }
-      const view = await command("actor.read", { actorId: actor });
+      const view = await command("actor.read", { actorId: actor, knownTranscript: "" });
       return {
+        filterMode: session?.preferences?.historyFilter,
         entries: view.rows.map((row, i) => ({
           ...row,
           id: activityKey(row, i),
@@ -230,14 +237,7 @@ export function mountConversation(
   const closePreview = mountPreview({
     layoutKey: "rpi-file-layout:" + workspace.id + ":" + paneId,
     getHistoricalArtifacts: () =>
-      actor === "leader" && session?.sessionId
-        ? api(
-            "/api/projects/" +
-              project.id +
-              "/session-artifacts?session=" +
-              encodeURIComponent(session.sessionId),
-          )
-        : Promise.resolve([]),
+      nativeHistoryQuery ? api("/api/projects/" + project.id + "/session-artifacts?" + nativeHistoryQuery) : Promise.resolve([]),
     root,
     surface,
     getProject: () => project,
@@ -258,6 +258,8 @@ export function mountConversation(
     currentKey = null;
     liveTools.clear();
     actorInfo = null;
+    nativeHistoryQuery = "";
+    lastReply = "";
     stopTarget = null;
     session = null;
     catalogSession = null;
@@ -421,6 +423,7 @@ export function mountConversation(
   };
   scroll.addEventListener("scroll", showLatest, { passive: true, signal });
   let waitingForSelection = false,
+    queueActorMessage = false,
     previousStatus,
     actorUsage;
   const starters = starterCards((prompt) => {
@@ -455,8 +458,9 @@ export function mountConversation(
     return rows;
   }
   function render(rows) {
+    lastReply = rows.findLast(r => r.kind === "assistant" && r.text)?.text || "";
     rows = researchEventRows(rows, actor === "leader" ? "Leader" : actorInfo?.label || actor);
-    starters.hidden = actor !== "leader" || rows.length > 0;
+    starters.hidden = rows.length > 0;
     if (
       !getSelection().isCollapsed &&
       feed.contains(getSelection().anchorNode)
@@ -575,11 +579,10 @@ export function mountConversation(
     }
     $(".send").disabled = input.disabled || busy || !canSend();
   }
-  function showTurn(status) {
+  function showTurn(status, queue) {
     $("#working").hidden = !isWorking(status);
     $("#working span").textContent = ({compacting:"Compacting…", retrying:"Retrying…", starting:"Starting…", cancelling:"Cancelling…"})[status] || "Working…";
     stopButton.hidden = !stopTarget;
-    const queue = actor === "leader" && session.turn?.queue;
     const box = $("#turn-queue");
     box.hidden = !queue?.count;
     const signature = queue?.count ? JSON.stringify(queue) : "";
@@ -607,7 +610,7 @@ export function mountConversation(
   function interruptOnEscape(e) {
     if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || stopButton.hidden ||
         root.querySelector("dialog[open], :popover-open") || !$("#picker").hidden ||
-        e.composedPath().some(node => node.matches?.("select, #preview, #pending"))) return;
+        e.composedPath().some(node => node.matches?.("select, #preview, #worktree-files, #pending"))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     if (!e.repeat) stopButton.click();
@@ -753,6 +756,9 @@ export function mountConversation(
         delay = 15000;
       if (!reuseState) stateCheckedAt = Date.now();
       stopTarget = (view || s).stopTarget;
+      acceptsImages = view ? view.visionAttachments : true;
+      const historySession = view ? view.job?.nativeSessionId : s.sessionId;
+      nativeHistoryQuery = historySession ? "session=" + encodeURIComponent(historySession) + (view ? "&source=pi-actor" : "") : "";
       actorInfo = view?.actor;
       actorUsage = view?.job?.usage;
       const key = JSON.stringify([
@@ -828,8 +834,9 @@ export function mountConversation(
             );
       }
       previousStatus = status;
-      showTurn(status);
-      mode.hidden = actor !== "leader" || s.idle;
+      showTurn(status, view ? view.queue : s.turn?.queue);
+      mode.hidden = view ? true : s.idle;
+      queueActorMessage = !!view?.deliveryModes && isWorking(status);
       showPending();
       const rows = view
         ? view.rows
@@ -917,8 +924,8 @@ export function mountConversation(
       kind: actor === "leader" ? "leader" : "actor",
       actorId: actor,
       label: name(),
-      busy: !session.idle,
-      nativePrompt: !!session.nativePrompt,
+      busy: view ? isWorking(view.job?.status) : !session.idle,
+      nativePrompt: !view && !!session.nativePrompt,
     };
     const next = JSON.stringify(scope);
     if (next !== scopeSignature) {
@@ -943,7 +950,9 @@ export function mountConversation(
   }
   input.oninput = () => {
     if (!currentKey) return;
-    draft().text = input.value;
+    const d = draft();
+    delete d.pending;
+    d.text = input.value;
     clearTimeout(draftTimer);
     draftTimer = setTimeout(save, 300);
     $(".send").disabled = busy || !canSend();
@@ -971,7 +980,7 @@ export function mountConversation(
     const r = s.getRangeAt(0),
       n = r.commonAncestorContainer;
     const body = (n.nodeType === 1 ? n : n.parentElement)?.closest(
-      "article:not(.mine) .rich[data-key]",
+      "article:not(.mine) .rich[data-key], .research-event .event-detail[data-key]",
     );
     if (!body || body.getRootNode() !== root) return;
     selected = { key: body.dataset.key, text: s.toString() };
@@ -1076,7 +1085,7 @@ export function mountConversation(
       ? "\n\nAttachments (project paths)\n" + files.map((f) => f.path).join("\n")
       : "";
   }
-  async function send() {
+  async function send(actorMessage) {
     if (!currentKey || input.disabled || busy || !canSend()) return;
     const key = currentKey,
       turn = epoch,
@@ -1085,35 +1094,42 @@ export function mountConversation(
     const files = [...(d.files || [])],
       owner = session.sessionId;
     let method, params;
-    if (raw.startsWith("/")) {
+    if (!actorMessage && raw.startsWith("/")) {
       await commandUI.submit();
       return;
     }
     const snapshot = JSON.stringify([d.text, d.citations, d.files]);
-    const body = composeMessage(d.citations, raw) + fileReferences(files);
+    const body = composeMessage(d.citations, actorMessage?.text ?? raw) + fileReferences(files);
     if (actor === "leader") {
       method = "prompt";
       params = { message: body, behavior: mode.value };
     } else {
       method = "actor.send";
-      params = { actorId: actor, body, kind: ["input_required", "user"].includes(previousStatus) ? "reply" : "notify" };
+      const kind = actorMessage?.action ?? (["input_required", "user"].includes(previousStatus) ? "reply" : "notify");
+      const behavior = !actorMessage && queueActorMessage && kind === "notify" ? "followUp" : undefined;
+      params = { actorId: actor, body, kind, behavior };
     }
     const payload = JSON.stringify([method, params, session.sessionId]);
     if (d.pending?.payload !== payload)
       d.pending = { payload, id: crypto.randomUUID() };
+    const delivery = d.pending;
     save();
     busy = true;
     $(".send").disabled = true;
     notice("Sending…");
     try {
-      if (method === "prompt" && files.some((f) => f.mime)) {
-        params.images = await nativeImages(project.id, files);
+      if (acceptsImages && files.some(f => f.mime)) {
+        if (method === "actor.send") {
+          delivery.imagePaths ??= await visionAttachments(project.id, files, true);
+          params.imagePaths = delivery.imagePaths;
+          save();
+        } else params.images = await visionAttachments(project.id, files);
         if (turn !== epoch || owner !== session.sessionId) return;
       }
-      const result = await command(method, params, d.pending.id);
+      const result = await command(method, params, delivery.id);
       if (turn !== epoch || currentKey !== key || owner !== session?.sessionId) return;
       if (
-        memory.drafts[key] === d &&
+        memory.drafts[key] === d && d.pending === delivery &&
         JSON.stringify([d.text, d.citations, d.files]) === snapshot
       ) {
         delete memory.drafts[key];
@@ -1141,7 +1157,7 @@ export function mountConversation(
       }
     }
   }
-  $(".send").onclick = send;
+  $(".send").onclick = () => send();
   input.onkeydown = (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (commandUI.handleKeydown(e)) return;
@@ -1167,12 +1183,16 @@ export function mountConversation(
       return;
     }
     if (uploads.get(currentKey)) return;
+    if (op.kind === "actor-message") {
+      if (op.actorId !== actor) throw Error("Actor switched");
+      return send(op);
+    }
     const turn = epoch,
       key = currentKey,
       old = input.value,
       snapshot = JSON.stringify(draft()),
       owner = session.sessionId;
-    async function finishSwitch(message) {
+    async function finishSwitch(message, destination) {
       const source = memory.drafts[key];
       if (!op.fromToolbar && source?.text === old) {
         source.text = "";
@@ -1181,6 +1201,15 @@ export function mountConversation(
       }
       if (turn === epoch) {
         await refresh(turn);
+        if (destination && session?.sessionId !== destination) {
+          const ready = await waitFor(async () => {
+            if (turn !== epoch) return true;
+            await refresh(turn);
+            return session?.sessionId === destination;
+          }, { signal, events:liveEvents, interval:400, timeout:15000 });
+          if (turn !== epoch) return;
+          if (!ready) throw Error("The Host switched sessions. Refresh to reconnect this pane.");
+        }
         notice(message);
       }
     }
@@ -1188,21 +1217,14 @@ export function mountConversation(
     notice("");
     $(".send").disabled = true;
     try {
-      if (op.kind === "actor-message") {
-        if (op.actorId !== actor) throw Error("Actor switched");
-        const body = composeMessage(draft().citations, op.text);
-        await command("actor.send", {
-          actorId: actor,
-          kind: op.action,
-          body: body + fileReferences(draft().files || []),
-        });
-      } else {
-        if (actor !== "leader") throw Error("This command only applies to Leader");
+      {
         const commandName = op.name || op.action;
         const arg =
           op.kind === "semantic-action"
             ? op.args.trim()
             : op.command.slice(commandName.length + 1).trim();
+        if (actor !== "leader" && !isPaneCommand(commandName, arg))
+          throw Error("This Actor supports pane controls without arguments; use its model panel to configure the role.");
         if (!session.webCatalogId && webCoreCommands.some(cmd=>cmd.name===commandName) &&
             ["settings","login","logout","share","bug","reload","trust","scoped-models","hotkeys","changelog","export","import"].includes(commandName)) {
           throw Error("Restart this worktree’s Host to use /"+commandName);
@@ -1243,12 +1265,12 @@ export function mountConversation(
         } else if (commandName === "name") {
           const result = arg ? await command("session.name", {name:arg}) : null;
           if (turn === epoch) notice(result?.name || session.name || "Usage: /name <name>");
+        } else if (commandName === "usage" || (commandName === "session" && actor !== "leader")) {
+          if (arg) throw Error("/" + commandName + " takes no arguments");
+          await openUsage();
         } else if (commandName === "copy") {
-          const row = messages(session.entries).findLast(
-            (m) => m.kind === "assistant",
-          );
-          if (!row) throw Error("No reply to copy");
-          await navigator.clipboard.writeText(row.text);
+          if (!lastReply) throw Error("No reply to copy");
+          await navigator.clipboard.writeText(lastReply);
           notice("Copied");
         } else if (commandName === "tree") {
           if (arg) throw Error("/tree takes no arguments");
@@ -1303,7 +1325,7 @@ export function mountConversation(
           if (turn !== epoch) return;
           if (commandName === "import") {
             if (result.cancelled) { notice("Import cancelled"); return; }
-            await finishSwitch("Session imported"); return;
+            await finishSwitch("Session imported", result.sessionId); return;
           }
           notice("Session exported");
         } else if (["fork","clone","new"].includes(commandName)) {
@@ -1336,7 +1358,7 @@ export function mountConversation(
             if (currentKey === targetKey) input.value = result.editorText;
             save();
           }
-          await finishSwitch(commandName === "new" ? "New session started" : clone ? "Session cloned" : "Session forked");
+          await finishSwitch(commandName === "new" ? "New session started" : clone ? "Session cloned" : "Session forked", result.destination);
           return;
         } else if (commandName === "resume") {
           const base = "/api/projects/" + project.id;
@@ -1352,7 +1374,7 @@ export function mountConversation(
             sessionId: owner,
             target: selected,
           });
-          await finishSwitch("Session resumed");
+          await finishSwitch("Session resumed", selected);
           return;
         } else if (op.source === "extension") {
           runtimeNoticePending = commandName === "runtime";
@@ -1399,7 +1421,7 @@ export function mountConversation(
       root,
       project,
       session,
-      role: actorInfo?.role || "leader",
+      role: actor === "leader" ? "leader" : actorInfo?.role || "general",
       hostEvents: liveEvents,
       focusWindow,
       api,
@@ -1409,7 +1431,7 @@ export function mountConversation(
     }).catch((e) => notice(e.message, "error"));
   }
   $("#model").onclick = () => showModels();
-  $("#context").onclick = () =>
+  const openUsage = () =>
     session &&
     showUsage(
       root,
@@ -1417,14 +1439,9 @@ export function mountConversation(
       actor,
       () => showModels(true),
       actorUsage,
-      () =>
-        api(
-          "/api/projects/" +
-            project.id +
-            "/usage?session=" +
-            encodeURIComponent(session.sessionId),
-        ),
+      nativeHistoryQuery ? () => api("/api/projects/" + project.id + "/usage?" + nativeHistoryQuery) : null,
     );
+  $("#context").onclick = openUsage;
   const flushDraft = () => {
     if (draftTimer) save();
   };

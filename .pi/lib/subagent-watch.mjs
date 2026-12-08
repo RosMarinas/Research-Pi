@@ -50,6 +50,7 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		const action = actor.action;
 		const jobId = action?.externalId ?? actor.metadata?.latestJobId;
 		let job = { id: jobId, status: action?.status ?? "registered", model: actor.model, thinking: actor.thinking,
+			error: action?.status === "failed" ? publicSubagentText(action.metadata?.progress) : undefined,
 			progress: action?.metadata?.progress, result: { summary: action?.metadata?.summary }, ...action?.metadata };
 		if (backend === "codex" && jobId) {
 			const info = await stat(join(stateRoot, "codex", "jobs", jobId, "job.json")).catch(() => null);
@@ -78,13 +79,17 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 			}
 		}
 		const related = snapshot.messages.filter(message => message.to === actor.id || (message.from === actor.id && message.type !== "result"));
+		const pending = related.filter(m => m.to === actor.id && m.status === "queued");
+		const preview = m => directedMessageText(m.body, m.metadata?.secret).slice(0, 200);
+		const queue = { count:pending.length, steering:pending.filter(m => m.type === "steer").slice(0,16).map(preview),
+			followUp:pending.filter(m => m.type !== "steer").slice(0,16).map(preview) };
 		const messages = related.filter((message, i) => i >= related.length - 80 || openQuestions.get(actor.id)?.has(message.id))
 			.map(message => ({ ...message, body: directedMessageText(message.body, message.metadata?.secret) }));
-		return { actor, job, events, messages, actors, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
+		return { actor, job, events, messages, actors, queue, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
 	};
-	const send = async (actor, body, type = "notify") => {
+	const send = async (actor, body, type = "notify", behavior, imagePaths) => {
 		if (!["notify", "reply", "ask", "steer"].includes(type)) throw new Error("Use a message, /ask, /reply, or /steer");
-		return await queueSubagentMessage(runtime, { actorId: actor.id, body, type });
+		return await queueSubagentMessage(runtime, { actorId: actor.id, body, type, behavior, imagePaths });
 	};
 	return { runtime, stateRoot, list, read, send };
 }

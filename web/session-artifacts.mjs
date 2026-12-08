@@ -9,7 +9,6 @@ import {
 } from "node:path";
 import { imageType, mediaType } from "./files.mjs";
 const indexes = new Map();
-const keyFor = (p, id) => JSON.stringify([p, id]);
 
 // Track byte offsets while scanning so opening an inline image only rereads
 // its own JSONL entry. The cache holds references, never decoded images.
@@ -50,7 +49,7 @@ async function* lines(file) {
       text: Buffer.concat(parts, len).toString("utf8"),
     };
 }
-async function scan(path, cwd, sessionId, projectId) {
+async function scan(path, cwd, sessionId, projectId, source) {
   const file = await open(path, "r"),
     paths = new Map(),
     images = new Map(),
@@ -116,7 +115,7 @@ async function scan(path, cwd, sessionId, projectId) {
               "/api/projects/" +
               projectId +
               "/session-image?session=" +
-              encodeURIComponent(sessionId) +
+              encodeURIComponent(sessionId) + source +
               "&image=" +
               encodeURIComponent(key),
           });
@@ -184,10 +183,10 @@ export async function sessionArtifacts(directory, project, params, res) {
   if ((await realpath(path)) !== path) throw Error("Invalid session path");
   const info = await stat(path),
     tag = [info.ino, info.size, info.mtimeMs].join(":"),
-    k = keyFor(cwd, session);
+    k = JSON.stringify([path, cwd, project.id]);
   let saved = indexes.get(k);
   if (!saved || saved.tag !== tag) {
-    const read = scan(path, cwd, session, project.id);
+    const read = scan(path, cwd, session, project.id, params.get("source") === "pi-actor" ? "&source=pi-actor" : "");
     saved = { tag, read };
     indexes.set(k, saved);
     if (indexes.size > 8) indexes.delete(indexes.keys().next().value);

@@ -5,7 +5,8 @@ export function subscribeWorkspace(p, frames, current, roster, notify, onReconne
       if (current()?.id === p.id)
         for (const f of frames.values()) {
           if (
-            (event === "delta" ||
+            (event === "notice" ||
+              event === "delta" ||
               event === "model-error" ||
               event === "tool") &&
             f.dataset.actor !== "leader"

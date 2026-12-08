@@ -55,6 +55,7 @@ function publicJob(job) {
 		task: job.task,
 		model: job.model,
 		thinking: job.thinking,
+		contextUsage: job.contextUsage,
 		reasoningEffort: job.thinking,
 		status: job.status,
 		reusable: !job.retired && (job.residency === "cold" || job.closed !== true),
@@ -298,7 +299,7 @@ export function createSubagentSessionManager(options = {}) {
 		return job.records;
 	};
 
-	const beginTurn = async (job, body, source = "research-leader", messageId = null, reportToLeader = source !== "user") => {
+	const beginTurn = async (job, body, source = "research-leader", messageId = null, reportToLeader = source !== "user", images) => {
 		job.idleSince = null;
 		job.reportToLeader = reportToLeader;
 		job.turn += 1;
@@ -315,7 +316,7 @@ export function createSubagentSessionManager(options = {}) {
 		await persistJob(job);
 		await emit(job, { type: "message", text: body, summary: compact(body, 300), source, messageId });
 		if (job.backend === "pi") {
-			writeRecord(job.child, { id: `prompt-${job.turn}`, type: "prompt", message: body, source });
+			writeRecord(job.child, { id: `prompt-${job.turn}`, type: "prompt", message: body, source, images });
 		} else {
 			writeRecord(job.child, { event: "user", message: { content: body } });
 		}
@@ -374,7 +375,7 @@ export function createSubagentSessionManager(options = {}) {
 				await emit(job, { type: "residency", summary: "Backend process closed" });
 			});
 		});
-		await beginTurn(job, task, turnOptions.source ?? "research-leader", turnOptions.messageId ?? null, turnOptions.reportToLeader ?? true);
+		await beginTurn(job, task, turnOptions.source ?? "research-leader", turnOptions.messageId ?? null, turnOptions.reportToLeader ?? true, turnOptions.images);
 		writeRecord(child, { id: "initial-state", type: "get_state" });
 	};
 
@@ -439,6 +440,7 @@ export function createSubagentSessionManager(options = {}) {
 			const nextModel = model?.id ? (model.provider ? `${model.provider}/${model.id}` : model.id) : job.model;
 			const nextThinking = record.data?.thinkingLevel ?? job.thinking;
 			const resolvedChanged = nextModel !== job.model || nextThinking !== job.thinking;
+			job.contextUsage = record.data?.contextUsage;
 			job.model = nextModel;
 			job.thinking = nextThinking;
 			if (resolvedChanged) await persistJob(job);
@@ -660,7 +662,7 @@ export function createSubagentSessionManager(options = {}) {
 				job.systemPrompt = saved.systemPrompt;
 				job.task = saved.task;
 				await startPi(job, body, { source: message.from ?? "user", messageId: message.id,
-					reportToLeader: message.from !== "user" && !["notify", "reply"].includes(message.type) });
+					images:message.images, reportToLeader: message.from !== "user" && !["notify", "reply"].includes(message.type) });
 			})();
 			try { await job.waking; } finally { job.waking = null; }
 			return { status: "delivered", detail: `restored saved Pi Session ${job.sessionId}` };
@@ -678,17 +680,17 @@ export function createSubagentSessionManager(options = {}) {
 				// matching Runtime's direct-message semantics without creating a
 				// second queued turn whose lifecycle would be ambiguous here.
 				if (message.from && reportToLeader) job.reportToLeader = true;
-				writeRecord(job.child, { type: "steer", message: body, source: message.from ?? "user" });
+				writeRecord(job.child, { type: "steer", message: body, images: message.images, source: message.from ?? "user" });
 				await emit(job, { type: "message", source: message.from ?? "user", messageId: message.id, text: body, summary: compact(body, 300) });
 				return { status: "delivered", detail: `delivered to active Pi Actor ${actorId}` };
 			}
-			await beginTurn(job, body, message.from ?? "user", message.id, reportToLeader);
+			await beginTurn(job, body, message.from ?? "user", message.id, reportToLeader, message.images);
 			return { status: "delivered", detail: `resumed Pi Actor ${actorId}` };
 		}
 		if (job.status === "running" || job.status === "starting") {
 			return { status: "queued", detail: `waiting in Runtime for Antigravity Actor ${actorId}; the next turn starts after the current result` };
 		}
-		await beginTurn(job, body, message.from ?? "user", message.id, reportToLeader);
+		await beginTurn(job, body, message.from ?? "user", message.id, reportToLeader, message.images);
 		return { status: "delivered", detail: `resumed Antigravity Actor ${actorId}` };
 	};
 

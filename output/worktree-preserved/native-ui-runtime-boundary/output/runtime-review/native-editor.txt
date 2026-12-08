@@ -1,0 +1,38 @@
+[Skills]                                                                                                      
+  cognitive-knowledge-network, remote-workspace, research-briefing                                            
+
+[Extensions]                                                                                                  
+  amend-project-state.ts, cache-audit.ts, codex-delegate.ts, project-boundary.ts, record-experiment.ts,       
+research-checkpoint.ts, research-compaction.ts, research-config.ts, research-memory.ts, research-mode.ts,     
+research-runtime.ts, research-side.ts, research-transition.ts, research-web.ts, subagent-runners.ts,          
+subagent-watch.ts, tool-activity.ts, web-demo.ts                                                              
+
+                                                                                                              
+ Native shared session test                                                                                   
+                                                                                                              
+
+ 手机与电脑正在使用同一个 Research Pi 会话。                                                                  
+                                                                                                              
+ 这是一条 离线测试回复，没有调用模型服务。                                                                    
+                                                                                                              
+ - 会话保持一致                                                                                               
+ - 工具与权限保留在电脑                                                                                       
+ - 关闭网页后 Pi 继续运行                                                                                     
+
+                                                                                                              
+ [web-test]                                                                                                   
+                                                                                                              
+ {"approved":true,"scope":"仅本次","input":"gateway restart preserved approval"}                              
+                                                                                                              
+
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ◈ RESEARCH  project · project context                                                                      │
+│ Leader here · memory missing · 1 waiting · 1 open                                                          │
+│ /runtime board · /runtime health                                                                           │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+External editor returned through native client                                                                
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/var/folders/ln/w1wsz08n01jc8k268blx34p40000gn/T/rpi-native-review-IUEh42/project
+↑13k ↓24 W13k CH0.0% 21.0%/128k (auto)                                                           demo • medium
+🔒 project Runtime 1036815e · 1 waiting · 1 open

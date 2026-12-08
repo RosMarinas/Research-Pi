@@ -665,8 +665,8 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		};
 	});
 	pi.on("before_provider_request", (event, ctx) => {
-		// Custom-message wakes bypass before_agent_start. Keep this explanatory
-		// suffix stable too, using the current policy rather than a saved grant.
+		// Enforce the current policy at the provider boundary too, including
+		// restored history and explicit role changes; never replay a saved grant.
 		return leaderHasFullAccess(ctx)
 			? mapProviderSystemPrompt(event.payload, appendFullAccessPrompt, { lastTextOnly: true })
 			: mapProviderSystemPrompt(event.payload, (prompt: string) => prompt.replace(FULL_ACCESS_PROMPT_SUFFIX, ""));

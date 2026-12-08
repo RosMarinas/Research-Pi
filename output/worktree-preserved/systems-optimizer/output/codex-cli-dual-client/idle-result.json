@@ -1,0 +1,24 @@
+{
+  "thread_id": "01a1817a-0844-7132-9d04-042887b28eb9",
+  "turns": [
+    {
+      "id": "01a1817a-0879-7212-9ae6-b03e709fceb9",
+      "status": "completed",
+      "error": null
+    },
+    {
+      "id": "01a1817a-68c6-76c0-a452-6ff2eda1cbcc",
+      "status": "completed",
+      "error": null
+    }
+  ],
+  "control_dynamic_calls": [
+    {
+      "marker": "IDLE_TUI_TOOL_OK"
+    }
+  ],
+  "control_saw_tui_message": true,
+  "tui_shows_tool": true,
+  "tui_shows_final": true,
+  "screen": "  >_ OpenAI Codex (v0.159.0)\n     /tmp/rp-tui-sw1k21qe/workspace\n                                            \n  To get started, describe a task or try one of these commands:\n                                                               \n  /init - create an AGENTS.md file with instructions for Codex\n  /status - show current session configuration                \n  /permissions - choose what Codex is allowed to do\n  /model - choose what model and reasoning effort to use\n  /review - review any changes and find issues          \n                                              \n\n\u203a Say exactly FIRST_TURN_DONE. Do not use tools.\n                                                \n\n\u2022 FIRST_TURN_DONE\n                 \n  Worked for 22s \u2022 16:47                                                                                                \n                                                                                                                        \n\n\u203a IDLE_TUI_MARKER: call research_pi_probe with marker IDLE_TUI_TOOL_OK, then reply exactly IDLE_TUI_DONE.\n                                                                                                         \n\n\u2022 Called research_pi_probe \u00b7 1ms\n  \u2514 IDLE_TUI_TOOL_OK                                                                                                    \n    + Show details                                                                                                      \n                                                                                                                        \n\u2022 IDLE_TUI_DONE\n               \n  Worked for 9s \u2022 16:47                                                                                                 \n\n\n\u203a Ask Codex to do anything                                                                               \n\n  GPT-6.1-Sol default \u00b7 /tmp/rp-tui-sw1k21qe/workspace \u00b7 Call research_pi_probe\n  ? for shortcuts\n"
+}

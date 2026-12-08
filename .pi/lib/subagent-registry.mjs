@@ -1,3 +1,4 @@
+import { uploadedImages } from "./workspace-uploads.mjs";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { createSubagentSessionManager } from "./subagent-sessions.mjs";
@@ -179,7 +180,7 @@ function createSubagentRegistry(options = {}) {
 				writers.set(job.id, writer);
 			}
 			await writer?.append(job, event);
-			const fingerprint = JSON.stringify([job.status, job.turn, job.residency, job.model, job.thinking, job.backendSessionId, job.nativeTerminal, job.pendingRequest?.id]);
+			const fingerprint = JSON.stringify([job.status, job.turn, job.residency, job.model, job.thinking, job.backendSessionId, job.nativeTerminal, job.contextUsage?.tokens, job.contextUsage?.contextWindow, job.pendingRequest?.id]);
 			const changed = fingerprint !== fingerprints.get(job.id);
 			if (changed) {
 				fingerprints.set(job.id, fingerprint);
@@ -264,7 +265,12 @@ function createSubagentRegistry(options = {}) {
 				if (!job) return { status: "queued", detail: "The owning Pi process is not connected" };
 				if (!subagentBelongsToWorkspace(job, runtime)) throw new Error("This subagent belongs to another workspace");
 				const body = runtimeMessageText(message, (await readRuntimeSnapshot(runtime)).actors);
-				return await manager.send(actor.id, { ...message, body }, {
+				let images;
+				if (backend === "pi" && message.metadata?.imagePaths?.length) {
+					try { images = await uploadedImages(runtime.cwd, message.metadata.imagePaths); }
+					catch { return {status:"superseded", detail:"Staged image is unavailable or has changed"}; }
+				}
+				return await manager.send(actor.id, { ...message, body, images }, {
 					jobId: job.id,
 					onReady: () => {
 						owners.remember(job.id, ctx);

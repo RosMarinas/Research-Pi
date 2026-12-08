@@ -8,7 +8,7 @@ import { openPaneDialog } from "./pane-dialog.js";
  * totalTokens?:number,cost?:{total?:number}}} TokenUsage */
 /** @param {ShadowRoot} root @param {{entries?:{usage?:TokenUsage,message?:{usage?:TokenUsage}}[]}} session
  * @param {string} actor @param {()=>void} settings @param {TokenUsage|undefined} actorUsage
- * @param {()=>Promise<TokenUsage[]>} loadUsage */
+ * @param {null|(()=>Promise<TokenUsage[]>)} loadUsage */
 export async function showUsage(
   root,
   session,
@@ -37,7 +37,7 @@ export async function showUsage(
   dlg.addEventListener("close", () => dlg.remove(), { once: true });
   openPaneDialog(dlg);
   let scope = actor === "leader" ? "Visible messages" : "Current actor";
-  if (actor === "leader") {
+  if (loadUsage) {
     skeleton(content, 3);
     try {
       const saved = await loadUsage();

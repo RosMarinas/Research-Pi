@@ -409,6 +409,15 @@ export async function openModelPanel({
             thinking: session.thinking,
           }
         : config[r];
+    if (!meta) {
+      loading = false;
+      save.disabled = true;
+      list.replaceChildren();
+      efforts.replaceChildren();
+      windowBox.hidden = true;
+      setNote("No model defaults configured for role " + r);
+      return;
+    }
     original = meta;
     model = meta.model;
     thinking = meta.thinking;
@@ -640,7 +649,7 @@ export async function openModelPanel({
     const owner = project.id + ":" + project.instance;
     if (configs.has(owner)) {
       config = configs.get(owner);
-      void select(config[role] ? role : "leader");
+      void select(role);
     }
     const initialVersion = version;
     const fresh = (await defaults()).roles;
@@ -652,7 +661,7 @@ export async function openModelPanel({
     if (configs.size > 32) configs.delete(configs.keys().next().value);
     if (initialVersion && same && !focusWindow) return;
     if (!active()) return;
-    await select(config[role] ? role : "leader");
+    await select(role);
     if (focusWindow && !windowBox.hidden) limit.focus();
   } catch (e) {
     if (active()) setNote(e.message);

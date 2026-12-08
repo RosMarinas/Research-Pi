@@ -1,5 +1,15 @@
 # Intermittent prompt-cache misses
 
+## Pi 1.2.0 repair (2026-10-14)
+
+Research Pi now pins Core, AI, and TUI to 1.2.0. An offline reproduction using a real Session, Research Pi's identity and full-access hooks, and the Go Chat Completions adapter confirmed a Pi 1.0 failure: an idle Runtime wake retained the previous prompt on its first request, but the first tool continuation removed extension-added system sections. The next user turn restored them. The final HTTP bodies changed at `message[0]` in both normal and full-access modes. After upgrading, the same reproduction passed: all three transitions (user to Runtime wake, wake to tool continuation, and continuation to next user turn) preserved an append-only HTTP prefix. These checks used synthetic responses without sending provider requests. See the [upstream fix](https://pi.dev/changelog/releases/1.2.0).
+
+After updating dependencies, restart the process and resume the Session. `/reload` does not upgrade Core. Do not delete Session history or Runtime records. Use `/cache-audit on` before a continued run to compare final HTTP prefixes and raw usage; the preference survives extension reloads. A first request after restart has no in-process comparison baseline.
+
+Recent local Sessions also contain isolated zero-cache usage during ordinary tool continuations, without transport auditing enabled. The reproduced client bug does not establish that every such miss has the same cause. Stable outgoing prefixes cannot guarantee provider cache residency. The diagnostic below explains how to distinguish missing usage, explicit zero usage, and client prefix changes.
+
+## Historical investigation
+
 Pi 1.0 migration note (2026-10-02): the synthetic flat `cached_tokens` replay now reports `cacheRead=90`, matching the wire value. No parser patch is needed. The investigation below documents Pi 0.84.2 and its observed sessions; it does not establish current GPT cache behavior. Research identity now uses the native structured-transcript hook rather than provider-specific payload rewriting.
 
 ## 2026-09-06 systematic investigation after the identity fix

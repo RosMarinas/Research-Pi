@@ -58,7 +58,7 @@ export async function queueSubagentMessage(runtime, input) {
 	return await createRuntimeMessage(runtime, {
 		from: input.from ?? USER_ACTOR_ID, to: actor.id, type: input.type ?? "notify", body: input.body,
 		...(workstreamId ? { workstreamId } : {}),
-		metadata: { workspaceKey: runtime.workspaceKey, jobId: input.jobId ?? null, requestId: input.requestId ?? null,
+		metadata: { ...(input.imagePaths?.length ? {imagePaths:input.imagePaths} : {}), ...(input.behavior === "followUp" ? {afterTurn:true} : {}), workspaceKey: runtime.workspaceKey, jobId: input.jobId ?? null, requestId: input.requestId ?? null,
 			...(workstreamId ? { workstreamId } : {}),
 			...(input.answers ? { answers: input.answers } : {}), preempt: input.preempt === true },
 	});
@@ -89,7 +89,10 @@ export async function deliverSubagentMessage(runtime, message, ctx) {
 		const actorLock = `${Buffer.from(actor.id).toString("hex")}.actor-delivery.lock`;
 		const receipt = await withOwnerFileLock(join(runtime.scopeDir ?? runtime.projectDir, actorLock), async () => {
 			await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: ctx.sessionManager.getSessionId() });
-			if (runtimeActorRetired((await readRuntimeSnapshot(runtime)).actors.find((item) => item.id === actor.id))) return { status: "superseded", detail: "Actor retired" };
+			const latest = await readRuntimeSnapshot(runtime);
+			if (runtimeActorRetired(latest.actors.find((item) => item.id === actor.id))) return { status: "superseded", detail: "Actor retired" };
+			if (current.metadata?.afterTurn && LIVE.has(latest.actions.findLast(a => a.actorId === actor.id)?.status))
+				return { status:"queued", detail:"Waiting for the current Actor turn" };
 			return await adapter.dispatch({ runtime, actor, message: current, ctx,
 				jobId: current.metadata?.jobId ?? undefined, preempt: current.metadata?.preempt === true });
 		});

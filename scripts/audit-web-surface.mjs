@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { BUILTIN_SLASH_COMMANDS } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js";
 import { KEYBINDINGS } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js";
 
-import { webCoreCommands } from "../web/commands.js";
+import { isPaneCommand, webCoreCommands } from "../web/commands.js";
 
 const root = new URL("../", import.meta.url);
 const read = path => readFile(new URL(path, root), "utf8");
@@ -36,11 +36,13 @@ for (const dir of [".pi/extensions",".pi/lib",".pi/vendor"]) {
 }
 const keybindings = Object.entries(KEYBINDINGS).map(([action,{defaultKeys,description}])=>({action,defaultKeys,description}));
 const version=JSON.parse(await read("node_modules/@earendil-works/pi-coding-agent/package.json")).version;
-const report={version,commands,keybindings,extensions,tools,uiMethods,nativeUI};
+const sharedPaneCommands = [...new Set([...webCoreCommands, ...extensions].map(c => c.name))].filter(name => isPaneCommand(name)).sort();
+const report={version,sharedPaneCommands,commands,keybindings,extensions,tools,uiMethods,nativeUI};
 if(process.argv.includes("--json")) console.log(JSON.stringify(report,null,2));
 else {
   console.log("Pi Core",version,"·",commands.length,"built-ins ·",keybindings.length,"keybindings ·",extensions.length,"literal command registrations ·",nativeUI.length,"UI call sites");
   for (const group of new Set(commands.map(c=>c.route))) console.log(group, commands.filter(c=>c.route===group).map(c=>"/"+c.name).join(" "));
+  console.log("Shared pane entries (extensions depend on Host)", sharedPaneCommands.map(name => "/"+name).join(" "));
   console.log("Use --json for individual keys and extension source locations.");
 }
 if(commands.some(c=>!classification.has(c.name))) process.exitCode=1;

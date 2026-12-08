@@ -1,3 +1,4 @@
+import { uploadedImages } from "./workspace-uploads.mjs";
 import { spawn } from "node:child_process";
 import { codexModelConfigArgs, codexServiceTierParams } from "./model-settings.mjs";
 import { createHash } from "node:crypto";
@@ -28,6 +29,15 @@ import { resolveSystemRuntimePolicy } from "./security-policy.mjs";
 import { CODEX_COLLABORATION_TOOL, collaborateWithCodexPeers, formatPeerMessage } from "./codex-collaboration.mjs";
 import { CODEX_RUN_TOOL, listCodexExternalRuns, registerCodexExternalRun, releaseCodexResources, settleCodexExternalRun } from "./codex-resources.mjs";
 import { createRuntimeMessage, registerCodexRuntimeJob, runtimeScopeOptions, RESEARCH_LEADER_ACTOR_ID, resolveResearchRuntime, settleRuntimeMessage } from "./research-runtime.mjs";
+
+async function turnInput(cwd, text, paths) {
+	const input = [{ type:"text", text }];
+	if (paths?.length) {
+		for (const image of await uploadedImages(cwd, paths))
+			input.push({ type:"image", url:"data:" + image.mimeType + ";base64," + image.data });
+	}
+	return input;
+}
 
 function now() {
 	return new Date().toISOString();
@@ -682,6 +692,14 @@ async function main() {
 			else if (phase === "commentary") lastCommentaryText = diagnosticReceipt(params.item.text, 2000, "events.jsonl");
 		}
 		if (method === "error") lastError = diagnosticReceipt(params.error?.message ?? params.message ?? JSON.stringify(params), 4000, "events.jsonl");
+		if (method === "thread/tokenUsage/updated" && identity.thread === threadId && identity.turn === activeTurnId) {
+			const usage = params.tokenUsage;
+			const tokens = usage?.last?.totalTokens, contextWindow = usage?.modelContextWindow;
+			if (Number.isFinite(usage?.total?.totalTokens)) queueNotificationUpdate({
+				usage: usage.total,
+				contextUsage: Number.isFinite(tokens) && contextWindow > 0 ? {tokens, contextWindow} : null,
+			});
+		}
 		const activityUpdate = projectCodexActivityUpdate(message);
 		if (activityUpdate?.phase === "started") {
 			const key = activityUpdate.activity.id ?? `${activityUpdate.activity.category}:${activityUpdate.activity.summary}`;
@@ -738,7 +756,7 @@ async function main() {
 					await rpcRequest("turn/steer", {
 						threadId,
 						expectedTurnId: activeTurnId,
-						input: [{ type: "text", text: command.type === "peer_message" ? formatPeerMessage(command) : command.message }],
+						input: await turnInput(request.cwd, command.type === "peer_message" ? formatPeerMessage(command) : command.message, command.imagePaths),
 					});
 				} else if (command.type === "cancel") {
 					requestCancellation();
@@ -1030,7 +1048,7 @@ async function main() {
 			"turn/start",
 			{
 				threadId,
-				input: [{ type: "text", text: request.prompt }],
+				input: await turnInput(request.cwd, request.prompt, request.imagePaths),
 				cwd: request.cwd,
 				model: request.model,
 				effort: request.reasoningEffort,

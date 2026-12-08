@@ -1,3 +1,5 @@
+import { imageType, openUpload } from "../.pi/lib/workspace-uploads.mjs";
+export { imageType };
 import { readImageDimensions } from "./image-dimensions.js";
 import { open, mkdir, realpath, rm } from "node:fs/promises";
 import { resolve, join, relative, isAbsolute, basename, sep, extname } from "node:path";
@@ -17,20 +19,6 @@ const mediaTypes = new Map([
 export function mediaType(path) {
   return mediaTypes.get(extname(path).toLowerCase()) || null;
 }
-export function imageType(bytes) {
-  if (bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")))
-    return "image/png";
-  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255)
-    return "image/jpeg";
-  if (/^GIF8[79]a/.test(bytes.toString("ascii", 0, 6))) return "image/gif";
-  if (
-    bytes.toString("ascii", 0, 4) === "RIFF" &&
-    bytes.toString("ascii", 8, 12) === "WEBP"
-  )
-    return "image/webp";
-  return null;
-}
-
 export function imageDimensions(bytes, mime = imageType(bytes)) {
   return readImageDimensions(bytes, mime);
 }
@@ -59,12 +47,7 @@ export async function projectImage(cwd, path, res) {
   }
 }
 export async function download(cwd, path, res) {
-  if (!/^tmp\/research-pi-uploads\/[0-9a-f-]{36}\/[^/\\\x00-\x1f]+$/.test(path))
-    throw Error("Invalid attachment path");
-  const base = await realpath(cwd),
-    target = join(base, path);
-  if (target !== (await realpath(target))) throw Error("Attachment path changed");
-  const file = await open(target, "r");
+  const file = await openUpload(cwd, path);
   try {
     const info = await file.stat();
     if (!info.isFile()) throw Error("Attachment is not a file");

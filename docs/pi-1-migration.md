@@ -1,6 +1,14 @@
-# Research Pi → Pi 1.0.0
+# Research Pi → Pi 1.x
 
-Updated 2026-10-02. Core and TUI are pinned to 1.0.0. This migration keeps the research runtime while adopting Pi's native authentication, model selection, structured transcript, and codemode.
+Updated 2026-10-14. Core, AI, and TUI are pinned to 1.2.0. This migration keeps the research runtime while adopting Pi's native authentication, model selection, structured transcript, and codemode.
+
+## Pi 1.2.0 cache repair
+
+Pi 1.0 skipped `before_agent_start` on idle custom-message runs. After the first tool result it rebuilt the prompt from base options, discarding extension sections; the next user run restored them. This changed the provider prefix twice. Pi 1.2.0 runs the same setup for user and custom-message starts and preserves the run's prompt options through tool continuations. See the [upstream release notes](https://pi.dev/changelog/releases/1.2.0).
+
+Research Pi's start handlers use prompt options and Session context, so they handle both `messageType: "user"` and `"custom"`. Genuine user input remains tracked through the `input` event. Native Host now imports theme validation from `theme-schema.js` and installs it before resource loading. Its headless terminal implements the new `setProgramStatus` interface. Bundled themes use the published schema URL.
+
+Restart Research Pi after updating dependencies. `/reload` only reloads extensions; it cannot replace the Core already loaded in the process. Keep existing Sessions and Runtime records. The older acceptance evidence below remains scoped to the original 1.0 migration.
 
 ## GPT and subscription login
 

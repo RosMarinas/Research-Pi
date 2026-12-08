@@ -1850,6 +1850,8 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			role,
 			threadId: job.threadId ?? null,
 			backendSessionId: job.backendSessionId ?? job.threadId ?? job.conversationId ?? job.sessionId ?? null,
+			...(job.contextUsage ? {contextUsage:job.contextUsage} : {}),
+			...(job.result?.usage ? {usage:job.result.usage} : {}),
 			mode: job.mode ?? role,
 			model: job.model,
 			thinking,

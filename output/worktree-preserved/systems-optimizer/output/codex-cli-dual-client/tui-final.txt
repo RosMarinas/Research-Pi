@@ -1,0 +1,36 @@
+  /permissions - choose what Codex is allowed to do           
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues                 
+                                                        
+                                                               
+› This is an isolated integration test. Call research_pi_probe with marker CONTROLLER_TOOL_OK, then say exactly
+  CONTROLLER_TURN_OK. Do not use any other tools.             
+                                                                                                               
+                                                   
+• Called research_pi_probe · 4594ms                     
+  └ CONTROLLER_TOOL_OK                                                                                                  
+    + Show details                                                                                                      
+                                                                                                                        
+                                                                                                                        
+› TUI_STEER_MARKER: call research_pi_probe with marker TUI_TOOL_OK, then say TUI_STEER_OK.
+                                   
+                                                                                                                        
+• Called research_pi_probe · 234ms                                                                                      
+  └ TUI_TOOL_OK                                                                                                         
+    + Show details                                                                                                      
+                                                                                                                        
+• TUI_STEER_OK                                                                                                          
+                                                                                          
+  Worked for 15s • 16:46                                                                                                
+                                                                                                                        
+                                                                                                                        
+› IDLE_TUI_MARKER: call research_pi_probe with marker IDLE_TUI_TOOL_OK, then reply IDLE_TUI_DONE.                       
+                                                                                                                        
+                                                                                                 
+◦ Working (1s • esc to interrupt)                                                                                       
+
+
+› Ask Codex to do anything                                                                       
+
+  GPT-6.1-Sol default · /tmp/rp-tui-sw1k21qe/workspace · Call research PI probe
+  ? for shortcuts                                                                              ⚠ 1 warning · f2 to view

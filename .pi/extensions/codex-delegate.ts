@@ -1075,7 +1075,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				nextJob = queued.job;
 				await consumeCodexRequestMessages(owner.runtime, requestId, ctx, owner.attachmentEpoch);
 			} else if (live && !preempt) {
-				const queued = await withCurrentLeader(owner, () => steerCodexJob(latest.id, { message: instruction, ...ownerCheck }));
+				const queued = await withCurrentLeader(owner, () => steerCodexJob(latest.id, { message: instruction, imagePaths:message.metadata?.imagePaths, ...ownerCheck }));
 				nextJob = queued.job;
 			} else {
 				try {
@@ -1084,6 +1084,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						if (!latest.threadId) return null;
 						return await resumeCodexJob(latest.id, {
 							followUp: instruction,
+							imagePaths:message.metadata?.imagePaths,
 							leaderSessionId: owner.leaderSessionId,
 							leaderBranchAnchorId: owner.leaderBranchAnchorId,
 							leaderActorId: owner.leaderActorId,

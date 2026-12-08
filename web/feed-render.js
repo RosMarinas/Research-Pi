@@ -91,6 +91,14 @@ export function createFeedRenderer({
       file.download = path.split("/").at(-1);
       addFileChip(file, { path });
       fragment.append(file, " ");
+      if (!opts.embeddedImages && /\.(png|jpe?g|gif|webp)$/i.test(path)) {
+        const image = el("img");
+        image.loading = "lazy";
+        image.alt = file.download;
+        image.dataset.projectFile = path;
+        image.src = "/api/projects/" + opts.projectId + "/image?path=" + encodeURIComponent(path);
+        fragment.append(image);
+      }
     }
     return fragment;
   }

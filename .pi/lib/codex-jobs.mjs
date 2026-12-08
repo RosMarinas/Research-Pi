@@ -775,6 +775,7 @@ export async function startCodexJob(options) {
 			experiment: options.experiment,
 		});
 		const request = {
+			...(options.imagePaths?.length ? {imagePaths:options.imagePaths} : {}),
 			version: 5,
 			dynamicToolProtocolVersion: CODEX_DYNAMIC_TOOL_PROTOCOL_VERSION,
 			jobId,
@@ -1143,7 +1144,7 @@ export async function supersedePendingCodexRequests(jobId, options = {}) {
 export async function steerCodexJob(jobId, options = {}) {
 	const message = String(options.message ?? "").trim();
 	if (!message) throw new Error("A steering message is required");
-	return await queueCodexCommand(jobId, { type: "steer", message }, options);
+	return await queueCodexCommand(jobId, { type: "steer", message, ...(options.imagePaths?.length ? {imagePaths:options.imagePaths} : {}) }, options);
 }
 
 export async function readCodexJob(jobId, options = {}) {
@@ -1483,6 +1484,8 @@ export function publicJobView(job) {
 		gitBefore: summarizeGit(job.gitBefore),
 		gitAfter: summarizeGit(job.gitAfter),
 		result: job.result ?? null,
+		usage: job.usage,
+		contextUsage: job.contextUsage,
 		resultPath: job.resultPath ?? null,
 		resultSource: job.resultSource ?? null,
 		error: job.error,

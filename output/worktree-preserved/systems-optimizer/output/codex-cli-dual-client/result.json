@@ -1,0 +1,48 @@
+{
+  "thread_id": "01a18178-ecdc-7392-b2e4-f7c957148f77",
+  "controller_turn": "01a18178-ed7e-7242-8748-c71ef51c6ddb",
+  "tui_initial_alive": true,
+  "dynamic_call_received": true,
+  "dynamic_marker": "CONTROLLER_TOOL_OK",
+  "tui_while_tool_pending_screen": " \n  >_ OpenAI Codex (v0.159.0)\n     /tmp/rp-tui-sw1k21qe/workspace         \n                   \n  To get started, describe a task or try one of these commands:\n\n  /init - create an AGENTS.md file with instructions for Codex\n  /status - show current session configuration\n  /permissions - choose what Codex is allowed to do\n  /model - choose what model and reasoning effort to use\n  /review - review any changes and find issues\n\n\n\u203a This is an isolated integration test. Call research_pi_probe with marker CONTROLLER_TOOL_OK, then say exactly\n  CONTROLLER_TURN_OK. Do not use any other tools.\n\n\n\n\n\n\n\n\n\n\n\n\u25e6 Working (4s \u2022 esc to interrupt)\n\n\u2022 Messages to be submitted after next tool call (press esc to interrupt and send immediately)\n  \u21b3 TUI_STEER_MARKER: call research_pi_probe with marker TUI_TOOL_OK, then say TUI_STEER_OK.\n\n\n\u203a Ask Codex to do anything                                                                \n\n  GPT-6.1-Sol default \u00b7 /tmp/rp-tui-sw1k21qe/workspace\n  ? for shortcuts     \n",
+  "tool_requests": [
+    {
+      "tool": "research_pi_probe",
+      "arguments": {
+        "marker": "CONTROLLER_TOOL_OK"
+      }
+    },
+    {
+      "tool": "research_pi_probe",
+      "arguments": {
+        "marker": "TUI_TOOL_OK"
+      }
+    }
+  ],
+  "turns": [
+    {
+      "id": "01a18178-ed7e-7242-8748-c71ef51c6ddb",
+      "status": "completed",
+      "error": null
+    }
+  ],
+  "event_methods": {
+    "turn/started": 2,
+    "turn/completed": 1,
+    "item/tool/call": 2,
+    "item/agentMessage/delta": 6,
+    "item/started": 6,
+    "item/completed": 6,
+    "error": 0
+  },
+  "controller_message_texts": [
+    "",
+    "",
+    "TUI_STEER_OK",
+    ""
+  ],
+  "tui_shows_controller_answer": true,
+  "tui_shows_steer_marker": true,
+  "controller_saw_steer": true,
+  "tui_alive": true
+}

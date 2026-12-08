@@ -1,0 +1,44 @@
+{
+  "temporary": "/var/folders/ln/w1wsz08n01jc8k268blx34p40000gn/T/rpi-native-review-IUEh42",
+  "workspace": "/var/folders/ln/w1wsz08n01jc8k268blx34p40000gn/T/rpi-native-review-IUEh42/project",
+  "stateRoot": "/var/folders/ln/w1wsz08n01jc8k268blx34p40000gn/T/rpi-native-review-IUEh42/state",
+  "env": {
+    "PATH": "[redacted]",
+    "HOME": "[redacted]",
+    "USER": "[redacted]",
+    "LOGNAME": "[redacted]",
+    "SHELL": "[redacted]",
+    "TMPDIR": "[redacted]",
+    "LANG": "[redacted]",
+    "LC_ALL": "[redacted]",
+    "TERM": "[redacted]",
+    "COLORTERM": "[redacted]",
+    "RESEARCH_PI_DEV_MODE": "[redacted]",
+    "RESEARCH_PI_CONFIG_DIR": "[redacted]",
+    "RESEARCH_PI_STATE_DIR": "[redacted]",
+    "PI_OFFLINE": "[redacted]",
+    "EDITOR": "[redacted]"
+  },
+  "record": {
+    "kind": "native-runtime",
+    "pid": 37981,
+    "cwd": "/var/folders/ln/w1wsz08n01jc8k268blx34p40000gn/T/rpi-native-review-IUEh42/project",
+    "instance": "11f4e1b9-24e0-4498-b01c-b31178dd175c",
+    "terminalSocket": "/tmp/rpi-web-501/b22be530d2054a669b0ca401/native.sock",
+    "bridgeSocket": "/tmp/rpi-web-501/b22be530d2054a669b0ca401/web.sock",
+    "directory": "/var/folders/ln/w1wsz08n01jc8k268blx34p40000gn/T/rpi-native-review-IUEh42/state/native-hosts/9b93850d2e95b0fd1036815e",
+    "state": {
+      "ready": true,
+      "cwd": "/var/folders/ln/w1wsz08n01jc8k268blx34p40000gn/T/rpi-native-review-IUEh42/project",
+      "sessionId": "01a11148-70fe-710f-9118-5a9019785bc8",
+      "idle": true,
+      "model": {
+        "id": "demo",
+        "provider": "web-demo"
+      }
+    },
+    "gatewayPid": 38164,
+    "url": "[redacted]",
+    "localUrl": "[redacted]"
+  }
+}

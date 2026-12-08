@@ -51,6 +51,9 @@ async function close() {
  await new Promise(resolve => process.stdout.write("", () => resolve()));
  process.exit(0);
 }
+function sessionState(session) {
+ return { model: session.model, thinkingLevel: session.thinkingLevel, contextUsage: session.getContextUsage() };
+}
 async function dispatch(line) {
  let command;
  try {
@@ -65,18 +68,18 @@ async function dispatch(line) {
     turnSource = command.source ?? "research-leader";
     const prompt = { stopRequested: false };
     pendingPrompt = prompt;
-    try { await session.prompt(command.message, { source: "rpc" }); }
+    try { await session.prompt(command.message, { source: "rpc", images: command.images }); }
     finally { if (pendingPrompt === prompt) pendingPrompt = undefined; }
     break;
    }
-   case "steer": preparedSleep = null; if (command.source && command.source !== "user") turnSource = command.source; await session.steer(command.message, undefined, { source: "rpc" }); break;
+   case "steer": preparedSleep = null; if (command.source && command.source !== "user") turnSource = command.source; await session.steer(command.message, command.images, { source: "rpc" }); break;
    case "follow_up": await session.followUp(command.message, undefined, { source: "rpc" }); break;
    case "abort":
     if (pendingPrompt) pendingPrompt.stopRequested = true;
     for (const request of approvals.values()) request.abort();
     await session.abort();
     break;
-   case "get_state": data = { model: session.model, thinkingLevel: session.thinkingLevel }; break;
+   case "get_state": data = sessionState(session); break;
    case "hibernate": {
     const accepted = host.canHibernate() && approvals.size === 0 && command.sessionId === session.sessionId && Boolean(session.sessionFile);
     preparedSleep = accepted ? command.id : null;
@@ -114,12 +117,12 @@ try {
    navigate = route;
    const subscribe = mode.subscribeToAgent.bind(mode);
    mode.subscribeToAgent = () => { subscribe(); unsubscribe?.(); unsubscribe = runtime.session.subscribe(event => {
+    if (["agent_start", "agent_settled"].includes(event.type)) output({ type: "response", command: "get_state", success: true, data: sessionState(runtime.session) });
     ownerEvents.append(event);
     // An owner may stop the turn during prompt preparation, before Core has
     // created its model-run abort controller. Apply that stop at agent_start.
     if (event.type === "agent_start" && pendingPrompt?.stopRequested) void runtime.session.abort();
     if (event.type === "agent_settled") turnSource = null;
-    if (["agent_start", "agent_settled"].includes(event.type)) output({ type: "response", command: "get_state", success: true, data: { model: runtime.session.model, thinkingLevel: runtime.session.thinkingLevel } });
    }); };
   }, onShutdown: async () => { if (!closing) await close(); } });
  output({ type: "subagent_ready", nativeTerminal: { terminalSocket, instance } });

@@ -722,6 +722,7 @@ const server = http.createServer(async (req, res) => {
         );
       }
     }
+    const transcriptDir = url.searchParams.get("source") === "pi-actor" ? join(root,"subagents","pi-sessions") : join(root,"sessions");
     const artifactRoute =
       /^\/api\/projects\/([a-f0-9]{24})\/(session-artifacts|session-image)$/.exec(
         path,
@@ -731,10 +732,10 @@ const server = http.createServer(async (req, res) => {
       if (!p) throw Error("Project is not connected");
       const params = url.searchParams;
       if (artifactRoute[2] === "session-image")
-        return await sessionArtifacts(join(root, "sessions"), p, params, res);
+        return await sessionArtifacts(transcriptDir, p, params, res);
       return output(
         200,
-        await sessionArtifacts(join(root, "sessions"), p, params),
+        await sessionArtifacts(transcriptDir, p, params),
       );
     }
     const historyRoute =
@@ -746,7 +747,7 @@ const server = http.createServer(async (req, res) => {
       return output(
         200,
         await loadSessionHistory({
-          sessionDir: join(root, "sessions"),
+          sessionDir: historyRoute[2] === "usage" ? transcriptDir : join(root,"sessions"),
           sessionId: id,
           usageOnly: historyRoute[2] === "usage",
           leaf: url.searchParams.get("leaf"),
@@ -1045,13 +1046,17 @@ const server = http.createServer(async (req, res) => {
           {
             actor: { id, label, role, model, thinking, backend: backend || provider },
             needsUser: view.needsUser,
+            deliveryModes: view.deliveryModes,
+            visionAttachments: view.visionAttachments,
+            queue: view.queue,
             stopTarget: view.actor.action?.id && view.actor.action.externalId === view.job.id && ["starting","running","input_required"].includes(status)
               ? {actorId:id, jobId:view.job.id, actionId:view.actor.action.id} : null,
             job: {
               status,
               error,
               contextUsage,
-              usage: view.job.usage,
+              usage: view.job.usage || view.job.result?.usage,
+              nativeSessionId: view.actor.action?.metadata?.backend === "pi" ? view.job.backendSessionId : null,
               model: jobModel,
               thinking: jobThinking,
             },

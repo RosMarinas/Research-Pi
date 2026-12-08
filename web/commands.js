@@ -9,6 +9,7 @@ const sourceNames = {
 export const webCoreCommands = [
   ["model", "Select model", "Web action"],
   ["thinking", "Thinking level", "Web action"],
+  ["usage", "Usage for this conversation", "Web action"],
   ["session", "Session info and usage", "Web action"],
   ["name", "Show or rename this session", "Web action"],
   ["compact", "Compact context", "Web action"],
@@ -31,6 +32,11 @@ export const webCoreCommands = [
   ["tree", "Browse session branches", "Web action"],
   ["copy", "Copy latest reply", "Web action"],
 ].map(([name,description,route]) => ({name,description,route,source:"builtin"}));
+
+// These open existing pane controls; they never dispatch a slash command to a sibling.
+const paneCommands = new Set(["tree","copy","usage","session","model","thinking","models","watch","runtime","hotkeys","changelog"]);
+export const isPaneCommand = (name, args = "") =>
+  paneCommands.has(name) && (!args || name === "watch" || (name === "runtime" && args === "board"));
 
 const actorActions = [
   { name: "ask", description: "Ask the current actor", source: "scope" },
@@ -105,11 +111,19 @@ export function createCommands({
   }
 
   function commandList() {
-    return activeScope.kind === "actor" ? actorActions : availableCommands;
+    return activeScope.kind === "actor"
+      ? [...availableCommands.filter(c => paneCommands.has(c.name) && ["builtin","extension"].includes(c.source)), ...actorActions]
+      : availableCommands;
   }
 
   function canRunHostCommand(query) {
-    return ["tree", "watch", "hotkeys", "changelog", "session", "export"].includes(query.namePrefix) || (!activeScope.nativePrompt && !activeScope.busy);
+    return isPaneCommand(query.namePrefix, query.args.trim()) || ["session", "export"].includes(query.namePrefix) || (!activeScope.nativePrompt && !activeScope.busy);
+  }
+
+  function unavailable(name) {
+    return activeScope.kind === "actor"
+      ? name + " is unavailable for this Actor. Open the worktree Leader for session commands."
+      : name + " is not available in this scope.";
   }
 
   function showNotice(message) {
@@ -170,7 +184,7 @@ export function createCommands({
     if (!candidates.length) {
       const empty = document.createElement("p");
       empty.className = "command-picker-empty";
-      empty.textContent = `/${query.namePrefix} is not available in this scope. Use the UI controls or run it in the Pi terminal.`;
+      empty.textContent = unavailable("/" + query.namePrefix);
       picker.replaceChildren(empty);
       return;
     }
@@ -202,7 +216,7 @@ export function createCommands({
       description.textContent =
         command.description || sourceNames[command.source] || "Research agent action";
       source.textContent =
-        activeScope.kind === "actor" ? "Agent" : sourceNames[command.source];
+        command.source === "scope" ? "Agent" : isPaneCommand(command.name) ? "Pane" : sourceNames[command.source];
       option.onpointerenter = () => {
         selectedIndex = index;
         picker
@@ -231,7 +245,7 @@ export function createCommands({
     if (!parsed) return;
 
     const args = parsed.args;
-    if (activeScope.kind === "actor") {
+    if (command.source === "scope") {
       if (!args.trim()) {
         input.value = `/${command.name} `;
         input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -342,7 +356,7 @@ export function createCommands({
     const matches = matchingCommands(query);
     if (!matches.length) {
       reportUnsupported(
-        `${input.value.trim()} is not available in this scope. Use the UI controls or run it in the Pi terminal.`,
+        unavailable(input.value.trim()),
       );
       return true;
     }
@@ -485,7 +499,7 @@ export function createCommands({
       " / " +
       number.format(usage.contextWindow) +
       " tokens";
-    const text = label + "\n" + info;
+    const text = label + "\n" + info + (usage.estimated ? " (estimated)" : "");
     if (tooltip.textContent !== text) tooltip.textContent = text;
     contextMeter.removeAttribute("title");
     contextMeter.style.setProperty("--used", (percent ?? 0) + "%");
