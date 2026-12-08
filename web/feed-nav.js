@@ -1,8 +1,82 @@
+import { openPaneDialog } from "./pane-dialog.js";
+import { element } from "./ui.js";
+
 export function mountFeedNav(scroll, feed, signal) {
   const nav = document.createElement("nav");
   nav.className = "feed-nav";
   nav.ariaLabel = "Conversation navigation";
   scroll.after(nav);
+  const turnsButton = element("button", "", "turn-index-button");
+  turnsButton.hidden = true;
+  turnsButton.setAttribute("aria-haspopup", "dialog");
+  const mailButton = element("button", "", "turn-index-button");
+  mailButton.hidden = true;
+  mailButton.setAttribute("aria-haspopup", "dialog");
+  const indexes = element("div", "", "feed-indexes");
+  indexes.append(turnsButton, mailButton);
+  scroll.before(indexes);
+  const dialog = element("dialog", "", "turn-index-dialog");
+  dialog.setAttribute("aria-label", "Conversation turns");
+  const header = element("header");
+  const close = element("button", "×", "close");
+  close.setAttribute("aria-label", "Close conversation turns");
+  close.onclick = () => dialog.close();
+  header.append(element("strong", "Conversation turns"), close);
+  const turnList = element("div", "", "turn-index-list");
+  const search = element("input");
+  search.type = "search";
+  const empty = element("p", "No matches", "index-empty");
+  empty.hidden = true;
+  dialog.append(header, search, turnList, empty);
+  let records = [];
+  function filter() {
+    const query = search.value.trim().toLocaleLowerCase();
+    let visible = 0;
+    for (const {button, text} of records) {
+      button.hidden = !text.includes(query);
+      if (!button.hidden) visible++;
+    }
+    empty.hidden = visible > 0;
+  }
+  search.oninput = filter;
+  dialog.addEventListener("close", () => { records = []; turnList.replaceChildren(); });
+  scroll.closest(".tile-client").append(dialog);
+  function openIndex(mail) {
+    const heading = mail ? "Communications" : "Conversation turns";
+    header.querySelector("strong").textContent = heading;
+    dialog.setAttribute("aria-label", heading);
+    const turns = [...feed.querySelectorAll(mail ? ":scope > [data-communication]" : ":scope > article.mine")];
+    search.value = "";
+    search.placeholder = mail ? "Search communications" : "Search turns";
+    search.setAttribute("aria-label", search.placeholder);
+    records = [];
+    turnList.replaceChildren(...turns.map((turn, i) => {
+      const text = (mail && turn.querySelector(".event-excerpt")?.textContent) ||
+        turn.querySelector(".body")?.textContent.trim() || "User message";
+      const button = element("button");
+      button.dataset.turn = turn.id;
+      const preview = element("span", text.slice(0, 220));
+      if (mail) {
+        const label = turn.querySelector(".event-title, .who")?.innerText;
+        if (label) preview.prepend(element("b", label, "mail-index-route"));
+      }
+      button.append(element("small", String(i + 1)), preview);
+      const fullRoute = turn.querySelector(".mail-route")?.title || "";
+      records.push({button, text: [preview.textContent, fullRoute, turn.communicationText || text].join(" ").toLocaleLowerCase()});
+      button.onclick = () => {
+        dialog.close();
+        const target = feed.getRootNode().getElementById(turn.id);
+        if (mail && target?.tagName === "DETAILS") target.open = true;
+        target?.scrollIntoView({block: "start"});
+      };
+      return button;
+    }));
+    filter();
+    openPaneDialog(dialog);
+    search.focus();
+  }
+  turnsButton.onclick = () => openIndex(false);
+  mailButton.onclick = () => openIndex(true);
   let frame = 0,
     timer = 0,
     signature = "";
@@ -45,6 +119,14 @@ export function mountFeedNav(scroll, feed, signal) {
       hostTop = host.top;
     }
     nav.style.height = clientHeight + "px";
+    const mailCount = feed.querySelectorAll(":scope > [data-communication]").length;
+    mailButton.hidden = !mailCount;
+    const mailLabel = "Communications (" + mailCount + ")";
+    if (mailButton.textContent !== mailLabel) mailButton.textContent = mailLabel;
+    const count = feed.querySelectorAll(":scope > article.mine").length;
+    turnsButton.hidden = count < 2;
+    const label = "Conversation turns (" + count + ")";
+    if (turnsButton.textContent !== label) turnsButton.textContent = label;
     if (height <= clientHeight + 32) {
       nav.hidden = true;
       return;
@@ -119,6 +201,8 @@ export function mountFeedNav(scroll, feed, signal) {
       clearTimeout(timer);
       cancelAnimationFrame(frame);
       nav.remove();
+      indexes.remove();
+      dialog.remove();
     },
     { once: true },
   );

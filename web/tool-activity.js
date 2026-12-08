@@ -62,6 +62,12 @@ export function memoryHits(details, text = "", name = "") {
       text: String(x.text || x.snippet || x.title || "").slice(0, 360),
     }));
 }
+// Activity journals already contain the display-safe projection of tool results.
+export function actorToolOutput(result) {
+  if (!Array.isArray(result?.content)) return undefined;
+  return result.content.filter(block => block?.type === "text" && typeof block.text === "string")
+    .map(block => block.text).join("\n") || undefined;
+}
 export function activityInfo(row) {
   const tool = row.tool || row.label || "",
     args = row.args || {};
@@ -88,9 +94,11 @@ export function activityInfo(row) {
     unit = "time";
     object = args.query;
   } else if (/subagent|actor[._]|discussion/.test(tool)) {
-    verb = "Called subagent";
+    const action = args.action;
+    verb = {start: "Start agent", status: "Status check", result: "Result lookup"}[action] || "Called subagent";
     unit = "time";
-    object = args.agent || args.actorId || args.jobId || args.role || args.task;
+    const mission = args.mission || (action === "status" && row.text?.match(/^Mission: (.+)$/m)?.[1]?.replace(/\.$/, ""));
+    object = mission || args.agent || args.actorId || args.jobId || args.role || args.task;
   } else if (tool === "record_experiment") {
     verb = "Recorded experiment";
     unit = "time";
@@ -156,7 +164,7 @@ export function activitySummary(rows) {
     groups.set(verb, g);
   }
   return [...groups]
-    .map(([verb, { count, unit }]) => verb + " " + count + " " + unit + (count === 1 ? "" : "s"))
+    .map(([verb, { count, unit }]) => unit === "time" && ["Start agent", "Status check", "Result lookup"].includes(verb) ? verb + " × " + count : verb + " " + count + " " + unit + (count === 1 ? "" : "s"))
     .join(", ");
 }
 

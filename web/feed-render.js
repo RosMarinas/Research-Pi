@@ -11,6 +11,9 @@ export function createFeedRenderer({
   input,
   getProject,
   name,
+  actorLabel,
+  currentActor,
+  reply,
   openHistory,
   openActor,
   notice,
@@ -155,15 +158,17 @@ export function createFeedRenderer({
         detail.append(summary);
         list.append(detail);
         fillOnOpen(detail, expanded.has(detail.id), () => {
-          if (row.command)
-            detail.append(el("code", "tool-command", "$ " + row.command));
+          const command = row.command || row.args?.command;
+          if (command)
+            detail.append(el("code", "tool-command", "$ " + command));
           const stats = [
             row.exitCode != null ? "Exit code " + row.exitCode : "",
             row.durationMs != null ? row.durationMs + " ms" : "",
           ].filter(Boolean);
           if (stats.length)
             detail.append(el("small", "tool-meta", stats.join(" · ")));
-          const output = el("pre", "body tool-output", row.diff || row.text);
+          const outputText = row.diff || row.output || row.text || "";
+          const output = el("pre", "body tool-output", outputText);
           if (row.diff) {
             output.replaceChildren();
             for (const line of row.diff.split("\n"))
@@ -191,10 +196,9 @@ export function createFeedRenderer({
             const raw = el("details", "activity-raw");
             raw.append(el("summary", "", "Raw output"), output);
             detail.append(raw);
-          } else if (row.text || row.diff) detail.append(output);
+          } else if (outputText) detail.append(output);
           if (
-            (row.diff || row.text || "").split("\n").length > 12 ||
-            row.text?.length > 1200
+            outputText.split("\n").length > 12 || outputText.length > 1200
           ) {
             const more = actionIcon(
               el("button", "tool-expand"),
@@ -270,6 +274,28 @@ export function createFeedRenderer({
       if (block.type === "image") container.append(nativeImage(block));
     groupImages(container);
   }
+  const intentName = {ask: "Question", reply: "Reply", steer: "Steer", notify: "Message", result: "Result"};
+  function routeLabel(id) {
+    if (id === "research-leader") return "Leader";
+    if (id === "user") return "You";
+    return (actorLabel?.(id) || id || "").replace(/^(pi|codex|antigravity) · /i, "");
+  }
+  function paintRoute(node) {
+    const actors = [node.dataset.from, node.dataset.to].filter(Boolean);
+    node.textContent = actors.map(id => id === currentActor?.() && id !== "leader" ? "This agent" : routeLabel(id)).join(" → ");
+    node.title = actors.map(routeLabel).join(" → ");
+  }
+  function routeNode(from, to) {
+    const node = el("span", "mail-route");
+    node.dataset.from = from || "";
+    node.dataset.to = to || "";
+    paintRoute(node);
+    return node;
+  }
+  function refreshRoutes() {
+    root.querySelectorAll(".mail-route").forEach(paintRoute);
+  }
+  const clock = new Intl.DateTimeFormat(undefined, {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
   function messageArticle(m, key, expanded) {
     if (m.event) {
       const card = m.event, box = el("details", "research-event");
@@ -277,9 +303,24 @@ export function createFeedRenderer({
       const head = el("summary");
       const symbol = {experiment:"◇", analysis:"⇢", dispatch:"↗", message:"↔", result:"↩"}[card.kind];
       const title = el("span", "event-title", [card.label, card.title].filter(Boolean).join(" · "));
+      if (card.from || card.to) {
+        title.replaceChildren(el("strong", "mail-purpose", intentName[card.messageType] || card.label), routeNode(card.from, card.to));
+        box.dataset.communication = "";
+      } else if (["dispatch", "message", "result", "analysis"].includes(card.kind)) box.dataset.communication = "";
       title.title = title.textContent;
       const excerpt = el("span", "event-excerpt", card.summary);
-      head.append(el("span", "event-icon", symbol), title, excerpt);
+      const stamp = m.timestamp ? new Date(m.timestamp) : null;
+      if (box.hasAttribute("data-communication")) {
+        box.communicationText = card.body;
+        if (stamp && Number.isFinite(stamp.getTime())) {
+          const time = el("time", "event-time", clock.format(stamp));
+          time.dateTime = stamp.toISOString();
+          time.title = stamp.toLocaleString();
+          head.append(time);
+        }
+      } else head.append(el("span", "event-icon", symbol));
+      head.append(title, excerpt);
+      if (card.status) head.append(el("small", "mail-status", card.status));
       if (m.phase === "running" || m.isError)
         head.append(el("small", "event-state", m.isError ? "Failed" : "Running"));
       box.append(head);
@@ -294,11 +335,18 @@ export function createFeedRenderer({
         const cite = actionIcon(el("button"), "cite", "Cite");
         cite.onclick = () => setQuote({key, text:card.body || card.summary});
         actions.append(cite);
-        const peer = m.eventActor || (m.mail?.from === "research-leader" || m.mail?.from === "user" ? m.mail?.to : m.mail?.from);
-        if (peer && peer !== "user" && openActor) {
-          const open = actionIcon(el("button"), "open", "Open conversation");
+        const current = currentActor?.() === "leader" ? "research-leader" : currentActor?.();
+        const peer = m.eventActor || (card.from === current ? card.to : card.from);
+        if (peer && peer !== "user" && peer !== current && (peer === "research-leader" || actorLabel?.(peer))) {
+          const open = el("button", "mail-action", "Open " + routeLabel(peer));
           open.onclick = () => openActor(peer);
           actions.append(open);
+        }
+        if (card.messageType === "ask" && card.from === current && card.to === "user" &&
+            ["queued", "delivered"].includes(card.status)) {
+          const answer = el("button", "mail-action", "Reply to agent");
+          answer.onclick = reply;
+          actions.append(answer);
         }
         box.append(body, actions);
       });
@@ -322,8 +370,14 @@ export function createFeedRenderer({
     {
       const original = m.text || "";
       const project = getProject();
-      const opts = { root, projectId: project.id, cwd: project.cwd };
-      if (m.kind !== "user" || m.label)
+      const opts = { root, projectId: project.id, cwd: project.cwd, embeddedImages:m.blocks?.some(b => b.type === "image") };
+      if (m.mail?.from === "user") {
+        article.dataset.communication = "";
+        const receipt = el("div", "who");
+        receipt.append(el("strong", "mail-purpose", intentName[m.mail.type] || "Message"),
+          routeNode(m.mail.from, m.mail.to), el("small", "mail-status", m.mail.status || m.label));
+        article.append(receipt);
+      } else if (m.kind !== "user" || m.label)
         article.append(el("div", "who", m.label || name()));
       const body = el("div", "body rich");
       body.dataset.key = key;
@@ -384,5 +438,5 @@ export function createFeedRenderer({
     }
     return article;
   }
-  return { messageText, activityKey, isActivity, activityList, messageArticle };
+  return { messageText, activityKey, isActivity, activityList, messageArticle, refreshRoutes };
 }

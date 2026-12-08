@@ -74,6 +74,10 @@ const quickJump = mountQuickJump({
     openTile(p, "leader");
   },
 });
+const jumpButton = $("#jump-open");
+icon(jumpButton.firstElementChild, "search");
+jumpButton.querySelector("kbd").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
+jumpButton.onclick = () => quickJump();
 const poller = createPanePoller();
 const frames = new Map(),
   handles = new Map();
@@ -607,6 +611,7 @@ function mountChat(content, node) {
           workspace,
           actorId: node.actor,
           paneId: node.id,
+          actorLabel: id => actors.find(a => a.id === id)?.label,
           notifyShell,
           poller,
           canReveal: sessionInfo?.localCapabilities?.revealInFinder !== false,
@@ -652,16 +657,20 @@ function draw() {
     const start = make(
       "button",
       "",
-      (p.running ? "Connect " : "Start ") + treeName(p) + " Leader",
+      (p.running ? "Connect to" : "Start") + " Leader",
     );
     start.onclick = () => openDialog(p.cwd);
-    const browse = make("button", "", "Files");
+    const browse = make("button", "offline-files", "Browse files");
     browse.onclick = () => {
       browsingOffline = true;
       $("#workspace-error").replaceChildren();
       draw();
     };
-    $("#workspace-error").replaceChildren(start, browse);
+    start.className = "open-project-action";
+    const page = workspaceTitle(treeName(p));
+    const path = make("p", "workspace-path", p.cwd);
+    page.append(path, start, browse);
+    $("#workspace-error").replaceChildren(page);
     return;
   }
   if (assignTones(leaves(state.tree))) write();
@@ -873,7 +882,7 @@ const expandedRepos = new Set(),
 function actorListState(id) {
   if (!disclosures.has(id))
     disclosures.set(id, {
-      open: false,
+      open: id === project?.id,
       all: false,
       query: "",
       rows: [],
@@ -1016,6 +1025,7 @@ async function refreshActors() {
     ) {
       actorListState(p.id).error = "";
       actors = roster;
+      for (const frame of frames.values()) frame.client?.refreshRoutes?.();
       nav();
       draw();
     }
@@ -1273,6 +1283,22 @@ async function ensureSession() {
     return false;
   }
 }
+function workspaceTitle(title) {
+  const page = make("section", "workspace-welcome");
+  const heading = make("div", "welcome-heading");
+  const figure = make("div", "orbit-study");
+  figure.ariaHidden = "true";
+  // Oblique views of successive circular sections of a torus.
+  for (let i = 0; i < 56; i++) {
+    const angle = i * 2 * Math.PI / 56;
+    const ring = make("i", "");
+    ring.style.transform = `matrix(${Math.cos(angle)},${0.48 * Math.sin(angle)},0,0.88,${86 * Math.cos(angle)},${41 * Math.sin(angle)})`;
+    figure.append(ring);
+  }
+  heading.append(make("h1", "", title), figure);
+  page.append(heading);
+  return page;
+}
 async function bootWorkspace() {
   await discover();
   const p =
@@ -1282,16 +1308,13 @@ async function bootWorkspace() {
   if (p) switchProject(p);
   else {
     nav();
-    document.body.classList.add("open");
-    const start = make("button", "", "Open project"),
-      jump = make("button", "", "Find session · ⌘K");
+    const page = workspaceTitle("Research workspace");
+    const start = make("button", "open-project-action", "Open project");
+    start.append(make("span", "", "next"));
     start.onclick = () => openDialog();
-    jump.onclick = quickJump;
-    error.replaceChildren(
-      start,
-      jump,
-      starterCards((text) => openDialog("", text)),
-    );
+    page.append(make("p", "", "Open a project folder to work with your research agents."), start,
+      starterCards((text) => openDialog("", text), "Start with a question"));
+    error.replaceChildren(page);
   }
 }
 function renderRemoteAuth() {

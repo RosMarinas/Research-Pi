@@ -17,7 +17,7 @@ function mailbox(meta, text) {
       (purpose === "progress" || /^RUNTIME (STATUS|PROGRESS)/.test(text))) return;
   const summary = field(text, "Result") || field(text, "Question") || field(text, "Content") || field(text, "Summary");
   const body = meta.secret ? "Protected request" : text;
-  return {...event(kind, route(meta.from, meta.to), body, meta.secret ? body : summary, meta.messageId && "mail:" + meta.messageId), jobId:meta.jobId || field(text,"Job")?.replace(/\.$/,"")};
+  return {...event(kind, route(meta.from, meta.to), body, meta.secret ? body : summary, meta.messageId && "mail:" + meta.messageId), from:meta.from, to:meta.to, messageType:type, status:meta.status, jobId:meta.jobId || field(text,"Job")?.replace(/\.$/,"")};
 }
 
 function toolEvent(row, actor) {
@@ -73,8 +73,11 @@ export function researchEventRows(rows, actor) {
       if (index !== undefined) {
         for (const key of keys) seen.set(key,index);
         // Prefer a full delivery/tool body over a compact digest, keeping its original position.
-        if (card.body.length > output[index].event.body.length)
-          output[index] = {...output[index], event:card, rowVersion:undefined};
+        const previous = output[index].event;
+        const full = card.body.length > previous.body.length ? card : previous;
+        const receipt = card.from ? card : previous.from ? previous : null;
+        output[index] = {...output[index], event:receipt ? {...full, from:receipt.from, to:receipt.to,
+          messageType:receipt.messageType, status:receipt.status} : full, rowVersion:undefined};
         continue;
       }
       for (const key of keys) seen.set(key, output.length);
@@ -105,7 +108,7 @@ export function actorEventMetadata(view) {
     const label = who + " → " + to + (m.type === "notify" ? "" : " " + m.type) + " · " + m.status;
     const key = m.queuedAt + "|" + label;
     if (!deliveries.has(key)) deliveries.set(key, []);
-    deliveries.get(key).push({type:m.type,kind:m.metadata?.kind,from:m.from,to:m.to,messageId:m.id,jobId:m.metadata?.jobId,secret:m.metadata?.secret});
+    deliveries.get(key).push({type:m.type,status:m.status,kind:m.metadata?.kind,from:m.from,to:m.to,messageId:m.id,jobId:m.metadata?.jobId,secret:m.metadata?.secret});
   }
   const summary = view.job.result?.summary || view.job.result?.working_synthesis;
   const normalize = s => String(s || "").replace(/\s+/g," ").trim();

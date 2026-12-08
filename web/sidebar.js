@@ -141,6 +141,7 @@ export function createSidebar({
           button.append(badge);
         } else if (p.treeLabel && p.treeLabel !== treeName(p))
           button.append(make("small", "tree-branch", p.treeLabel));
+        button.setAttribute("aria-label", treeName(p) + " · Leader");
         button.onclick = () => {
           if (p !== project || !p.connected) {
             switchProject(p);
@@ -269,13 +270,12 @@ export function createSidebar({
           );
           b.append(
             make("span", "ico", role?.[0]?.toUpperCase() || "π"),
-            make("span", "", label),
+            make("span", "actor-name", label.replace(/^(pi|codex|antigravity) · /i, "")),
           );
           b.title = [label, role].filter(Boolean).join(" · ");
           if (p === project) bindDrag(b, id);
           b.onclick = () => {
-            if (p !== project) switchProject(p);
-            place(getWorkspace().state.active, "center", id);
+            openTile(p, id);
             document.body.classList.remove("open");
           };
           const plus = make("button", "split-row", "◫");
@@ -335,12 +335,14 @@ export function createSidebar({
               a.id === current,
             );
             const b = cached.node.firstElementChild;
+            b.setAttribute("aria-current", a.id === current ? "true" : "false");
             let status = b.querySelector(".actor-status");
             if (!status) {
               status = make("small", "actor-status");
               b.append(status);
             }
             statusLabel(status, a.status);
+            if (a.role) status.append(document.createTextNode(" · " + a.role));
             next.push(cached.node);
           }
           if (!rows.length)
@@ -405,7 +407,9 @@ export function createSidebar({
           fill(lastRoster, lastCurrent, true);
           if (items.search) filter.focus();
         };
-        list.append(find, filter);
+        const rosterHead = make("div", "roster-head");
+        rosterHead.append(make("span", "", "Agents"), find);
+        list.append(rosterHead, filter);
         view.fill = fill;
         fill(roster, currentActor);
         list.append(results);

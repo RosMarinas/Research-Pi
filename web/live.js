@@ -26,7 +26,7 @@ import { stage, imageURL, nativeImages } from "./attachments.js";
 
 export function mountConversation(
   host,
-  { workspace, actorId, paneId, notifyShell, poller, canReveal = true },
+  { workspace, actorId, paneId, notifyShell, poller, actorLabel, canReveal = true },
 ) {
   const root = host.attachShadow({ mode: "open" });
   adoptPaneStyles(root);
@@ -76,12 +76,14 @@ export function mountConversation(
   root.addEventListener("pointerdown", () => notifyShell("focus"), true);
   root.addEventListener("focusin", () => notifyShell("focus"), true);
   $("#runtime-count").onclick = () => notifyShell("runtime");
+  $("#crumb").onclick = () => notifyShell("watch");
   $("#split").onclick = () => notifyShell("split");
   $(".mobile").onclick = () => notifyShell("menu");
   const liveEvents = new EventTarget();
   function layout(data) {
     surface.toggleAttribute("data-split", data.multiple);
-    $("#projectName").textContent = $("#projectName").title = data.contextName;
+    $("#projectName").title = data.contextName;
+    $("#projectName").textContent = [data.contextName, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · ");
     setPaneTone(data.tone, host);
     $(".mobile").hidden = !data.drawer;
   }
@@ -141,13 +143,20 @@ export function mountConversation(
     () => ({ project, actor, session }),
     poller,
   );
-  const { messageText, activityKey, isActivity, activityList, messageArticle } =
+  const { messageText, activityKey, isActivity, activityList, messageArticle, refreshRoutes } =
     createFeedRenderer({
       root,
       el,
       input,
       getProject: () => project,
       name,
+      actorLabel,
+      currentActor: () => actor,
+      reply: () => {
+        input.value = "/reply " + input.value.replace(/^\/(?:ask|reply|steer)(?:\s+|$)/, "");
+        input.dispatchEvent(new Event("input"));
+        input.focus();
+      },
       openActor: id => notifyShell("actor", id),
       openHistory: (key) => historyUI.open(key),
       notice,
@@ -776,7 +785,11 @@ export function mountConversation(
 
       $("#attach").disabled = false;
       $(".send").disabled = busy || !canSend();
-      $("#crumb").textContent = name();
+      const fullName = name();
+      $("#crumb").textContent = actor === "leader" ? fullName : fullName.replace(/^(pi|codex|antigravity) · /i, "");
+      $("#crumb").title = fullName + " · Switch agent";
+      $("#crumb").setAttribute("aria-label", "Switch agent · " + fullName);
+      $("#projectName").textContent = [host.layout?.contextName || workspace.name, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · ");
       $("#to").textContent = "→ " + name();
       input.dataset.destination = "Message " + name();
       fitComposer();
@@ -1083,7 +1096,7 @@ export function mountConversation(
       params = { message: body, behavior: mode.value };
     } else {
       method = "actor.send";
-      params = { actorId: actor, body, kind: "notify" };
+      params = { actorId: actor, body, kind: ["input_required", "user"].includes(previousStatus) ? "reply" : "notify" };
     }
     const payload = JSON.stringify([method, params, session.sessionId]);
     if (d.pending?.payload !== payload)
@@ -1114,7 +1127,7 @@ export function mountConversation(
           stopButton.hidden = false;
         }
         notice(
-          result?.status || "",
+          method === "actor.send" && result?.id ? [result.status, result.id].filter(Boolean).join(" · ") : result?.status || "",
           result?.status === "failed" ? "error" : "info",
         );
         await refresh(turn);
@@ -1429,6 +1442,7 @@ export function mountConversation(
   return {
     layout,
     interruptOnEscape,
+    refreshRoutes,
     openFiles: closePreview.openFiles,
     openFile(ref) {
       const [, path, line, end] = ref.match(/^(.*?)(?:#L(\d+)(?:-L?(\d+))?)?$/);

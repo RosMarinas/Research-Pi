@@ -6,7 +6,7 @@ import { projectMedia } from "./media-server.mjs";
 import { sidebarLeaderStatus } from "./status.js";
 import { cloudSeries, slurmJob } from "./research-data.mjs";
 import { actorEventMetadata } from "./research-events.js";
-import { toolArgs, memoryHits, researchReceipt } from "./tool-activity.js";
+import { actorToolOutput, toolArgs, memoryHits, researchReceipt } from "./tool-activity.js";
 import { listSessions, resumeSession } from "./resume.mjs";
 import { createHostBridgePool } from "./host-bridge.mjs";
 import { residentRequest } from "../.pi/lib/web-terminal.mjs";
@@ -1032,7 +1032,7 @@ const server = http.createServer(async (req, res) => {
         m.type === "ask" && ["queued", "delivered"].includes(m.status)) ?? false;
       if (typeof known !== "string") data.result = view;
       else {
-        const { id, label, role, model, thinking } = view.actor;
+        const { id, label, role, model, thinking, backend, provider } = view.actor;
         const {
           status,
           error,
@@ -1043,7 +1043,7 @@ const server = http.createServer(async (req, res) => {
         const eventMetadata = actorEventMetadata(view);
         data.result = conditionalTranscript(
           {
-            actor: { id, label, role, model, thinking },
+            actor: { id, label, role, model, thinking, backend: backend || provider },
             needsUser: view.needsUser,
             stopTarget: view.actor.action?.id && view.actor.action.externalId === view.job.id && ["starting","running","input_required"].includes(status)
               ? {actorId:id, jobId:view.job.id, actionId:view.actor.action.id} : null,
@@ -1074,6 +1074,7 @@ const server = http.createServer(async (req, res) => {
                 exitCode: result?.exitCode,
                 durationMs: result?.durationMs,
                 diff: result?.details?.diff,
+                output: actorToolOutput(result),
               };
             }),
           },

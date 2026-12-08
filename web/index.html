@@ -30,12 +30,13 @@
             ◧
           </button>
         </div>
+        <button id="jump-open" aria-haspopup="dialog"><span aria-hidden="true"></span>Quick jump<kbd></kbd></button>
         <div class="navhead">
           Projects<button id="add" title="Open project" aria-label="Open project">
             ＋
           </button>
         </div>
-        <nav></nav>
+        <nav aria-label="Projects"></nav>
         <button id="theme-open" aria-haspopup="dialog">◐　Appearance</button>
       </aside>
       <button id="shade" aria-label="Close navigation"></button>
@@ -77,8 +78,7 @@
         <main>
           <header>
             <button class="mobile" aria-label="Open project navigation">☰</button
-            ><span id="projectName">Research Pi</span><span>/</span
-            ><strong id="crumb"></strong><small id="status"></small
+            ><div class="pane-identity"><span id="projectName">Research Pi</span><strong><button id="crumb" type="button" aria-haspopup="dialog" title="Switch agent in this worktree"></button></strong></div><small id="status"></small
             ><button id="runtime-count" hidden aria-label="Worktree agents"></button><button
               id="history"
               title="Command history · Esc Esc"
@@ -108,7 +108,7 @@
               <div id="quote"></div>
               <div id="attachments"></div>
               <div id="picker"></div>
-              <textarea rows="2" disabled aria-label="Message draft"></textarea>
+              <textarea rows="2" disabled placeholder="Message…" aria-label="Message draft"></textarea>
               <div class="bar">
                 <button
                   id="attach"

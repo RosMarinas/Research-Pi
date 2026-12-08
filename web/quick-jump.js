@@ -14,11 +14,18 @@ export function mountQuickJump({
     list = element("div"),
     note = element("small");
   input.type = "search";
-  input.placeholder = "Jump to project, worktree, actor, or session";
-  input.setAttribute("aria-label", input.placeholder);
-  dlg.append(input, list, note);
+
+  const header = element("header");
+  const close = element("button", "×", "close");
+  close.setAttribute("aria-label", "Close quick jump");
+  close.onclick = () => dlg.close();
+  header.append(element("strong", "Quick jump"), close);
+  dlg.setAttribute("aria-label", "Quick jump");
+  note.setAttribute("role", "status");
+  dlg.append(header, input, list, note);
   document.body.append(dlg);
   let entries = [],
+    emptyLabel = "",
     generation = 0,
     selected = 0,
     buttons = [];
@@ -42,15 +49,23 @@ export function mountQuickJump({
       return b;
     });
     reconcile(list, buttons);
+    note.textContent = hits.length ? "" : q ? "No matches for “" + input.value.trim() + "”." : emptyLabel;
   };
   async function show({actorsOnly} = {}) {
     if (dlg.open) return;
     const turn = ++generation;
     selected = 0;
+    const title = actorsOnly ? "Switch agent" : "Quick jump";
+    header.querySelector("strong").textContent = title;
+    dlg.setAttribute("aria-label", title);
+    close.setAttribute("aria-label", "Close " + title.toLowerCase());
+    input.placeholder = actorsOnly ? "Find an agent in this worktree" : "Jump to project, worktree, actor, or session";
+    input.setAttribute("aria-label", input.placeholder);
     input.value = "";
     note.textContent = "";
+    emptyLabel = actorsOnly ? (actorsOnly.connected ? "Loading actors…" : "No actors in this worktree") : "No projects to search.";
     const all = actorsOnly ? [actorsOnly] : trees();
-    entries = actorsOnly ? [] : all.map((p) => ({ label: name(p), run: () => open(p) }));
+    entries = actorsOnly ? (actorsOnly.connected ? [{label: "Leader", run: () => open(actorsOnly, "leader")}] : []) : all.map((p) => ({ label: name(p), run: () => open(p) }));
     draw();
     dlg.showModal();
     input.focus();
@@ -67,7 +82,7 @@ export function mountQuickJump({
         if (!dlg.open || generation !== turn) return;
         for (const a of actors.value || [])
           entries.push({
-            label: name(p) + " · " + (a.label || a.id),
+            label: actorsOnly ? [a.label || a.id, a.role, a.status].filter(Boolean).join(" · ") : name(p) + " · " + (a.label || a.id),
             run: () => open(p, a.id),
           });
         for (const s of history.value || [])
@@ -75,8 +90,9 @@ export function mountQuickJump({
             label: name(p) + " · " + s.name + " · " + s.id.slice(-8),
             run: () => resume(p, s.id),
           });
-        if (actorsOnly && !entries.length) note.textContent = actors.status === "rejected" ? actors.reason.message : "No actors in this worktree";
+        if (actorsOnly && !entries.length) emptyLabel = actors.status === "rejected" ? actors.reason.message : "No actors in this worktree";
         draw();
+        if (actorsOnly && actors.status === "rejected") note.textContent = actors.reason.message;
       }
     }
     await Promise.all([load(), load()]);
@@ -93,6 +109,12 @@ export function mountQuickJump({
   };
   input.onkeydown = (e) => {
     if (e.isComposing) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      dlg.close();
+      return;
+    }
     if (["ArrowDown", "ArrowUp"].includes(e.key)) {
       e.preventDefault();
       selected += e.key === "ArrowDown" ? 1 : -1;
