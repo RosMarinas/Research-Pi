@@ -45,3 +45,14 @@ Install only the backends you plan to use:
 | **Pi** | Reuses configured API keys or `/login` inside Pi | Shared with the Leader |
 | **Codex** | Install Codex CLI and run `codex login` | Independent Codex CLI login & catalog |
 | **Antigravity** | Install `agy` CLI and run `agy` interactively once | Local Antigravity session & catalog |
+
+## Metric curves
+
+The Web Hub reads W&B and SwanLab run links on demand. From the Research Pi checkout, install the SDK for each provider you use:
+
+```sh
+uv venv --python 3.12 web/.local/metrics-python
+uv pip install --python web/.local/metrics-python/bin/python wandb swanlab
+```
+
+The Hub discovers this environment on the next **Load curve** click. If you already have the SDKs installed elsewhere, set `RESEARCH_PI_METRICS_PYTHON` to that Python executable in the Hub's environment and restart the Hub. Private runs require the corresponding provider credentials on the Hub machine. Enter the exact logged metric key, for example `train/loss`.

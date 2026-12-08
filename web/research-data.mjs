@@ -42,8 +42,13 @@ export async function cloudSeries({ url, key }, here) {
     return JSON.parse(stdout);
   } catch (e) {
     if (e.killed) throw Error("Metric lookup timed out");
-    if (e.code === "ENOENT" || e.stderr?.includes("ModuleNotFoundError"))
-      throw Error("Python or metric SDK is missing in this environment");
+    if (e.code === "ENOENT")
+      throw Error("Metrics Python was not found. Set RESEARCH_PI_METRICS_PYTHON to the interpreter used by the Web Hub.");
+    const missing = /ModuleNotFoundError: No module named '([\w.]+)'/.exec(e.stderr || "");
+    if (missing) {
+      const sdk = parsed.host === "wandb.ai" ? "wandb" : "swanlab";
+      throw Error(`Missing Python module ${missing[1]}. Install ${sdk} in the Web Hub metrics environment (see Installation → Metric curves).`);
+    }
     throw Error("Unable to load metric curve; check run access, SDK auth, and metric name");
   }
 }
