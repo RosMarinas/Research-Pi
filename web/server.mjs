@@ -983,16 +983,27 @@ const server = http.createServer(async (req, res) => {
           input.params,
         ])
       : null;
-    const result = await readWhilePending(key, () =>
-      bridge.command({
-        id: input.id,
-        sessionId: input.sessionId,
-        method: input.method,
-        params: input.params,
-      }),
-    );
+    const result = await readWhilePending(key, async () => {
+      try {
+        return await bridge.command(input);
+      } catch (error) {
+        // Old Hosts reject catalog.command before dispatch. Reuse their
+        // existing slash-command transport with the original session guard.
+        if (input.method !== "catalog.command" || error.message !== "Unsupported Web operation" ||
+            !/^\/runtime(?: [^\r\n\x00-\x1f]*)?$/.test(input.params?.command || "")) throw error;
+        return await bridge.command({ ...input, method: "terminal.command" });
+      }
+    });
     if (res.destroyed) return;
     const data = { ok: true, result };
+    if (input.method === "runtime" && input.params?.view === "dock" && result) {
+      const { leader, project, counts } = result;
+      return output(200, { ok: true, result: {
+        policy: leader.inheritancePolicy, attached: leader.isCurrentSessionAttached,
+        owner: leader.sessionSuffix, freshness: project.freshness,
+        active: counts.active, waiting: counts.waiting, unknown: counts.unknown, open: counts.openMessages,
+      } });
+    }
     if (sidebar && data.ok)
       data.result = data.result.map(({ id, label, role, action, needsUser }) => ({
         id,

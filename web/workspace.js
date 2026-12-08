@@ -290,7 +290,13 @@ async function readRuntime(p, force = false) {
   runtimeReads.add(p.id);
   let data;
   try {
-    data = { rows: await api("/api/worktrees/" + p.id + "/runtime") };
+    const [rows, dock] = await Promise.all([
+      api("/api/worktrees/" + p.id + "/runtime"),
+      p.connected ? api("/api/projects/" + p.id + "/command", {
+        instance: p.instance, method: "runtime", params: { view: "dock" },
+      }).then(reply => reply.result).catch(() => null) : null,
+    ]);
+    data = { rows, dock };
   } catch (err) {
     data = { error: err.message };
   } finally {
@@ -317,7 +323,18 @@ async function readRuntime(p, force = false) {
   }
 }
 function runtimeBadge(button, p) {
-  const rows = runtimeCache.get(p.id)?.rows;
+  const { rows, dock } = runtimeCache.get(p.id) || {};
+  if (button.id === "runtime-count") {
+    const strip = button.getRootNode().querySelector("#leader-dock");
+    strip.hidden = !dock;
+    if (dock) {
+      const role = dock.policy === "analysis" ? "Analysis session" : dock.policy === "clean" ? "Clean context" :
+        dock.attached ? "Leader here" : dock.owner ? "Leader elsewhere" : "Leader detached";
+      const counts = ["active", "waiting", "unknown", "open"].filter(key => dock[key]).map(key => dock[key] + " " + key);
+      strip.textContent = [role, "memory " + dock.freshness, ...(counts.length ? counts : ["idle"])].join(" · ");
+      strip.title = strip.textContent + (dock.owner ? " · Owner " + dock.owner : "");
+    }
+  }
   const running = rows?.filter(r => r.group === "running").length;
   const user = rows?.filter(r => r.group === "user").length;
   const waiting = rows?.filter(r => r.group === "waiting").length;
@@ -555,6 +572,7 @@ function mountChat(content, node) {
       const target = actorId === "research-leader" ? "leader" : actorId;
       if (target === "leader" || actors.some(a => a.id === target)) openTile(workspace, target, node.id);
     }
+    if (action === "refresh-runtime") void readRuntime(workspace, true);
     if (action === "runtime") {
       openTile(workspace, runtimePane, node.id);
       canvas.querySelector(".runtime-pane .runtime-agents-tab")?.click();

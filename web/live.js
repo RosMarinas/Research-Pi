@@ -118,6 +118,7 @@ export function mountConversation(
     stateCheckedAt = 0,
     dialogSignature = "",
     busy = false,
+    runtimeNoticePending = false,
     refreshing = false,
     dirty = false;
   let commandUI,
@@ -250,6 +251,7 @@ export function mountConversation(
     session = null;
     catalogSession = null;
     busy = false;
+    runtimeNoticePending = false;
     refreshing = false;
     dirty = false;
     rendered = new Map();
@@ -331,6 +333,10 @@ export function mountConversation(
       events.addEventListener("notice", (e) => {
         if (turn !== epoch) return;
         const payload = JSON.parse(e.data);
+        if (runtimeNoticePending) {
+          runtimeNoticePending = false;
+          notifyShell("refresh-runtime");
+        }
         if (typeof payload === "string") notice(payload);
         else notice(payload.message, payload.kind);
       });
@@ -1309,7 +1315,13 @@ export function mountConversation(
           await finishSwitch("Session resumed");
           return;
         } else if (op.source === "extension") {
-          await command("catalog.command", {command:op.command});
+          runtimeNoticePending = commandName === "runtime";
+          try {
+            await command("catalog.command", {command:op.command});
+          } catch (error) {
+            runtimeNoticePending = false;
+            throw error;
+          }
         } else await command("terminal.command", { command: op.command });
       }
       if (!op.fromToolbar && turn === epoch && input.value === old && JSON.stringify(draft()) === snapshot) {

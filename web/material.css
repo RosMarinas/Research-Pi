@@ -1032,6 +1032,8 @@
     font-size: 12px;
     line-height: 1.5;
   }
+  #leader-dock { display: block; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #leader-dock[hidden] { display: none; }
   #runtime-count { width: auto; white-space: nowrap; font-size: 11px; }
   .session-controls-dialog { width:min(36rem,92%); max-height:80%; overflow:auto; }
   .session-controls-dialog header, .session-controls-dialog footer { display:flex; align-items:center; gap:8px; padding:8px; }
