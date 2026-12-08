@@ -30,6 +30,9 @@ function toolEvent(row, actor) {
     return event("experiment", a.question || row.recordId, body, a.conclusion || a.observation || a.question, row.recordId && "exp:" + row.recordId);
   }
   if (["analysis_send_to_leader","research_analysis_send","message_leader","research_discussion","consult_research_pi"].includes(name)) {
+    // Codex reports consult calls at start and completion even without a
+    // delivered message. The Runtime mailbox supplies the actual conversation.
+    if (name === "consult_research_pi" && (!id || !(a.question || a.body || a.message))) return;
     const analysis = name.includes("analysis");
     return event(analysis ? "analysis" : "message", route(analysis ? "Analysis" : actor, a.to || a.audience || "Leader"), a.message || a.body || a.question || text, null, key);
   }
@@ -58,6 +61,11 @@ export function researchEventRows(rows, actor) {
   const output = [], seen = new Map();
   for (const original of rows) {
     for (const row of original.mail?.type === "digest" ? digestRows(original) : [original]) {
+      if (row.kind === "user" && row.mail?.from === "user") {
+        // Keep the receipt identity and delivery state on the ordinary outgoing bubble.
+        output.push({...row, label:row.label?.split(" · ").at(-1), text:row.mail.secret ? "Protected request" : row.text});
+        continue;
+      }
       const card = row.event || (row.mail ? mailbox(row.mail, row.text || "") : row.kind === "tool" ? toolEvent(row, actor) : null);
       if (!card) { output.push(row); continue; }
       const keys = [card.key, row.toolCallId && "call:" + row.toolCallId].filter(Boolean);
