@@ -626,6 +626,13 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 				const mayReconcileUnknown = current.status === "outcome_unknown" && FINAL_ACTION_STATES.has(data.status);
 				if (!FINAL_ACTION_STATES.has(current.status) && (current.status !== "outcome_unknown" || mayReconcileUnknown)) {
 					actions.set(data.id, { ...current, ...data, createdAt: current.createdAt ?? data.createdAt ?? event.at, updatedAt: event.at });
+				} else if (current.status === data.status && current.metadata?.externalRuns?.length && data.metadata?.externalRuns?.length) {
+					// A worker can finish before its scheduler jobs. Accept terminal receipts
+					// for known runs without reopening the action or replacing its result.
+					const settled = new Map(data.metadata.externalRuns.filter(run => FINAL_ACTION_STATES.has(run.status)).map(run => [run.id, run]));
+					const externalRuns = current.metadata.externalRuns.map(run =>
+						FINAL_ACTION_STATES.has(run.status) ? run : settled.get(run.id) ?? run);
+					actions.set(data.id, { ...current, metadata: { ...current.metadata, externalRuns } });
 				}
 				break;
 			}

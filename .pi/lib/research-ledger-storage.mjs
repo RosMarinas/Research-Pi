@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 const compress = promisify(gzip), expand = promisify(gunzip);
 const hash = value => createHash("sha256").update(value).digest("hex");
 
-export const SNAPSHOT_STORAGE_VERSION = 1;
+export const SNAPSHOT_STORAGE_VERSION = 2;
 
 export function researchSnapshotPath(runtime) {
 	return join(dirname(runtime.ledgerPath), "snapshot.json");
