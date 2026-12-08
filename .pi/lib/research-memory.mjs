@@ -300,6 +300,7 @@ export function openMemoryIndex(dbPath) {
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS memory_session_scopes (path TEXT PRIMARY KEY, scope TEXT NOT NULL);
 		CREATE TABLE IF NOT EXISTS memory_sources (
 			path TEXT PRIMARY KEY,
 			source_kind TEXT NOT NULL,
@@ -433,13 +434,18 @@ function replaceSource(db, source, stat, extracted) {
 }
 
 export function syncMemoryIndex(db, { sessionDir, experimentLedgerPaths = [], recordSources = [], sessionScopes = {} }) {
+	const storeScope = db.prepare("INSERT INTO memory_session_scopes(path, scope) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET scope=excluded.scope WHERE scope != excluded.scope");
+	for (const [path, scope] of Object.entries(sessionScopes)) storeScope.run(path, JSON.stringify(scope));
+	const inheritedScopes = new Map(db.prepare("SELECT path, scope FROM memory_session_scopes").all().map(row => [row.path, JSON.parse(row.scope)]));
 	const files = [...sourceFiles(sessionDir, experimentLedgerPaths), ...recordSources.filter((source) => source.text !== undefined || existsSync(source.path))];
 	let rebuiltSources = 0;
 	let indexedUnits = 0;
 	let invalidLines = 0;
 	for (const source of files) {
 		const stat = source.text !== undefined ? { size: source.text.length, mtimeMs: Number.parseInt(sha256(JSON.stringify([source.text, source.projectKey, source.branchId, source.generation])).slice(0, 12), 16) } : statSync(source.path);
-		const inheritedScope = source.kind === "session" ? sessionScopes[source.path] : null;
+		// Session files are scanned globally. A sibling workspace must retain the
+		// migration provenance learned from the workspace that owns the history.
+		const inheritedScope = source.kind === "session" ? inheritedScopes.get(source.path) : null;
 		if (inheritedScope) stat.mtimeMs += Number.parseInt(sha256(JSON.stringify(inheritedScope)).slice(0, 8), 16);
 		const prior = db.prepare("SELECT size, mtime_ms, extractor_version FROM memory_sources WHERE path = ?").get(source.path);
 		if (
