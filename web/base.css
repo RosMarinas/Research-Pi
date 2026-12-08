@@ -493,10 +493,6 @@
   .rich pre code {
     white-space: pre;
   }
-  .rich table {
-    display: block;
-    overflow: auto;
-  }
   .rich a {
     color: var(--muted);
   }

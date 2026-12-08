@@ -1979,17 +1979,6 @@
     font-size: 1.35em;
     line-height: 1.3;
   }
-  .rich table {
-    display: block;
-    overflow-x: auto;
-    max-width: 100%;
-    table-layout: auto;
-  }
-  .rich table code {
-    white-space: nowrap;
-    overflow-wrap: normal;
-    word-break: keep-all;
-  }
   .activity-line {
     min-width: 0;
     align-items: center;
@@ -2287,21 +2276,6 @@
   }
 }
 @layer utilities {
-  .table-scroll {
-    max-width: 100%;
-    overflow-x: auto;
-    overscroll-behavior-inline: contain;
-    scrollbar-width: thin;
-  }
-  .rich .table-scroll table {
-    display: table;
-    min-width: 100%;
-    width: auto;
-    overflow: visible;
-  }
-  .rich .table-scroll td code {
-    white-space: nowrap;
-  }
   .evidence-list {
     display: grid;
     gap: 0.25rem;
