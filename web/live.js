@@ -1,7 +1,7 @@
 import { mountResearchCards } from "./research-cards.js";
 import { mountFeedNav } from "./feed-nav.js";
 import { starterCards, takeStarter } from "./starter-cards.js";
-import { statusLabel, leaderStatus, isWorking } from "./status.js";
+import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./status.js";
 import { mountIcons, actionIcon } from "./icons.js";
 import { showUsage } from "./usage.js";
 import { mountComposerSize } from "./composer-size.js";
@@ -259,6 +259,7 @@ export function mountConversation(
     streamView.reset();
     input.disabled = true;
     input.value = "";
+    $("#stop-turn").hidden = true;
     mode.hidden = true;
     mode.value = "followUp";
     $(".send").disabled = true;
@@ -566,7 +567,7 @@ export function mountConversation(
   function showTurn(status) {
     $("#working").hidden = !isWorking(status);
     $("#working span").textContent = ({compacting:"Compacting…", retrying:"Retrying…", starting:"Starting…", cancelling:"Cancelling…"})[status] || "Working…";
-    $("#stop-turn").hidden = actor !== "leader" || !session.turn?.streaming;
+    $("#stop-turn").hidden = actor !== "leader" || !(session.idle === false || session.turn?.streaming || session.turn?.retrying || session.turn?.compacting);
     const queue = actor === "leader" && session.turn?.queue;
     const box = $("#turn-queue");
     box.hidden = !queue?.count;
@@ -580,11 +581,24 @@ export function mountConversation(
       for (const text of queue?.[key] || []) list.append(el("li", "", label + " · " + text));
     if (queue?.count > list.children.length) list.append(el("li", "", "+" + (queue.count - list.children.length)));
   }
-  $("#stop-turn").onclick = async () => {
+  const stopButton = $("#stop-turn");
+  stopButton.onclick = async () => {
+    if (stopButton.disabled || stopButton.hidden || input.disabled) return;
+    stopButton.disabled = true;
     const turn = epoch;
     try { await command("abort"); if (epoch === turn) await refresh(turn); }
     catch (e) { if (epoch === turn) notice(e.message, "error"); }
+    finally { stopButton.disabled = false; }
   };
+  function interruptOnEscape(e) {
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || stopButton.hidden ||
+        root.querySelector("dialog[open], :popover-open") || !$("#picker").hidden ||
+        e.composedPath().some(node => node.matches?.("select, #preview, #pending"))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!e.repeat) stopButton.click();
+  }
+  host.addEventListener("keydown", interruptOnEscape, { capture: true, signal });
   function showPending() {
     const items = session.dialogs || [],
       native = actor === "leader" && session.nativePrompt,
@@ -762,6 +776,7 @@ export function mountConversation(
       fitComposer();
       const status = view?.needsUser ? "user" : view?.job?.status || leaderStatus(s);
       statusLabel($("#status"), status);
+      if (actor === "leader") notifyShell("leader-status", sidebarLeaderStatus(s));
       if (
         previousStatus &&
         status !== previousStatus &&
@@ -850,6 +865,7 @@ export function mountConversation(
           connecting ? "connecting" : "connection_error",
         );
         input.disabled = true;
+        stopButton.hidden = true;
         $(".send").disabled = true;
       }
     } finally {
@@ -1086,6 +1102,7 @@ export function mountConversation(
       if (turn === epoch) {
         input.value = draft().text;
         showQuote();
+        if (method === "prompt" && result?.status === "started") stopButton.hidden = false;
         notice(
           result?.status || "",
           result?.status === "failed" ? "error" : "info",
@@ -1401,6 +1418,7 @@ export function mountConversation(
   );
   return {
     layout,
+    interruptOnEscape,
     openFiles: closePreview.openFiles,
     openFile(ref) {
       const [, path, line, end] = ref.match(/^(.*?)(?:#L(\d+)(?:-L?(\d+))?)?$/);

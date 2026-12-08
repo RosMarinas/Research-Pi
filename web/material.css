@@ -307,7 +307,7 @@
   }
   #attach,
   .selection,
-  .send,
+  .composer-action,
   #model,
   #models-panel .apply {
     border-radius: 20px;
@@ -323,14 +323,14 @@
     background: var(--secondary-container);
     font-weight: 550;
   }
-  .bar .send,
+  .bar .composer-action,
   #models-panel .apply,
   .selection {
     background: var(--primary);
     color: var(--on-primary);
     font-weight: 600;
   }
-  .bar .send:disabled,
+  .bar .composer-action:disabled,
   #models-panel .apply:disabled {
     opacity: 1;
     background: var(--surface-high);
@@ -409,7 +409,7 @@
     .split-row,
     .tile-client main > header button,
     #attach,
-    .bar .send {
+    .bar .composer-action {
       min-height: 44px;
     }
     .split-row {
@@ -856,7 +856,7 @@
   .box {
     background: var(--theme-compose);
   }
-  .bar .send:not(:disabled),
+  .bar .composer-action:not(:disabled),
   #models-panel .apply:not(:disabled) {
     background: var(--action-fill);
     color: var(--on-action-fill);
@@ -949,10 +949,10 @@
     flex-wrap: nowrap;
     gap: 6px;
   }
-  #composer.compact :is(#attach, #to, .controls, .send span) {
+  #composer.compact :is(#attach, #to, .controls, .composer-action span) {
     display: none;
   }
-  #composer.compact .send {
+  #composer.compact .composer-action {
     min-height: 28px;
     width: 30px;
     padding: 2px;
@@ -1969,7 +1969,7 @@
       content: "◇";
       font-size: 1rem;
     }
-    #composer .send {
+    #composer .composer-action {
       white-space: nowrap;
       flex: none;
     }
@@ -2325,7 +2325,8 @@
     background: var(--surface-container);
     color: var(--primary);
   }
-  #composer .send.icon-action {
+  #composer .bar:has(#stop-turn:not([hidden])) .send:disabled { display: none; }
+  #composer .composer-action.icon-action {
     width: 2.2rem;
     height: 2rem;
     padding: 0;

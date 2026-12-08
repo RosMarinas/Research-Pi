@@ -565,6 +565,10 @@ function mountChat(content, node) {
   const workspace = project;
   const notifyShell = (action, actorId) => {
     if (!content.isConnected || workspace !== project) return;
+    if (action === "leader-status" && workspace.leaderStatus !== actorId) {
+      workspace.leaderStatus = actorId;
+      nav();
+    }
     if (action === "attention" && document.hidden) {
       markAttention(workspace, node.actor);
     }
@@ -855,7 +859,10 @@ window.addEventListener("pointercancel", () => {
   finish();
 });
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && gesture) finish();
+  if (e.key !== "Escape") return;
+  if (gesture) finish();
+  else if (e.target === document.body && !document.querySelector("dialog[open], :popover-open"))
+    frames.get(state?.active)?.client?.interruptOnEscape(e);
 });
 const expandedRepos = new Set(),
   disclosures = new Map();
@@ -1193,6 +1200,21 @@ function pollWorkspace(id, delay, run) {
   };
   poller.schedule(id, id, tick, delay);
 }
+async function refreshLeaderStatuses() {
+  const current = project;
+  const states = await api("/api/worktree-status");
+  if (current !== project) return;
+  let changed = false;
+  for (const p of projects) {
+    const status = states[p.id] || "";
+    if (status !== p.leaderStatus) {
+      p.leaderStatus = status;
+      changed = true;
+    }
+  }
+  if (changed) nav();
+}
+pollWorkspace("workspace-leader-status", 4000, () => refreshLeaderStatuses().catch(() => {}));
 pollWorkspace("workspace-roster", 20000, () => {
   refreshActors();
   if (

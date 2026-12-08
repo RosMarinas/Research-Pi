@@ -3,6 +3,7 @@ import { createShikiService } from "./highlight-server.mjs";
 import { frameTimes } from "./frame-index.mjs";
 import { sessionArtifacts } from "./session-artifacts.mjs";
 import { projectMedia } from "./media-server.mjs";
+import { sidebarLeaderStatus } from "./status.js";
 import { cloudSeries, slurmJob } from "./research-data.mjs";
 import { actorEventMetadata } from "./research-events.js";
 import { toolArgs, memoryHits, researchReceipt } from "./tool-activity.js";
@@ -654,6 +655,9 @@ const server = http.createServer(async (req, res) => {
         );
       return output(200, runtimeRows(snapshot, scope.workspaceKey, runtimeApi));
     }
+    if (req.method === "GET" && path === "/api/worktree-status") {
+      return output(200, Object.fromEntries(bridges.statuses(sidebarLeaderStatus)));
+    }
     if (req.method === "GET" && path === "/api/worktrees")
       return output(200, await workspaceIndex(install, root, await projects()));
     if (req.method === "GET" && path === "/api/projects")
@@ -1010,6 +1014,7 @@ const server = http.createServer(async (req, res) => {
         label,
         role,
         status: needsUser ? "user" : action?.status,
+        updatedAt: action?.updatedAt,
       }));
     if (input.method === "actor.read" && data.ok && data.result) {
       const view = preserveActorMarkdown(data.result);

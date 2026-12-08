@@ -99,6 +99,7 @@ export function createSidebar({
         const viewKey = JSON.stringify([
           p === project,
           p.connected,
+          p.leaderStatus,
           activeMenuId === p.id,
           busyHostId === p.id,
           items.open,
@@ -134,7 +135,11 @@ export function createSidebar({
           make("i", p.connected ? "live" : ""),
           make("span", "", treeName(p)),
         );
-        if (p.treeLabel && p.treeLabel !== treeName(p))
+        if (p.connected && p.leaderStatus) {
+          const badge = make("small", "actor-status");
+          statusLabel(badge, p.leaderStatus);
+          button.append(badge);
+        } else if (p.treeLabel && p.treeLabel !== treeName(p))
           button.append(make("small", "tree-branch", p.treeLabel));
         button.onclick = () => {
           if (p !== project || !p.connected) {
@@ -308,6 +313,7 @@ export function createSidebar({
                   .includes(query)
               : items.all ||
                 a.id === current ||
+                (a.status === "completed" && Date.now() - Date.parse(a.updatedAt) < 300000) ||
                 [
                   "user",
                   "starting",

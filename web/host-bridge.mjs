@@ -450,6 +450,7 @@ export function createHostBridgePool({ stateRoot } = {}) {
 
   return {
     stateRoot,
+    statuses(projectStatus) { return Array.from(bridges, ([id, entry]) => [id, projectStatus(entry.state)]); },
     ensure,
     get(id) {
       return bridges.get(id) || null;

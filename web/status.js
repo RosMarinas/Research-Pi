@@ -37,3 +37,13 @@ export function leaderStatus(session) {
 export function isWorking(status) {
   return states[status]?.[0] === "running";
 }
+
+// Classify the last conversational turn, ignoring tool and extension entries.
+export function sidebarLeaderStatus(session) {
+  if (!session?.ready) return "";
+  const status = leaderStatus(session);
+  if (status !== "ready") return status;
+  const last = session.entries?.findLast(e => ["user","assistant"].includes(e.message?.role))?.message;
+  if (last?.role !== "assistant") return "";
+  return last.stopReason === "aborted" ? "cancelled" : last.stopReason === "error" ? "failed" : "completed";
+}

@@ -94,7 +94,7 @@
           </section>
           <footer>
             <small id="leader-dock" hidden></small>
-            <div id="working" hidden><span role="status">Working…</span> <button type="button" id="stop-turn" aria-label="Stop current response" title="Stop response" hidden>■</button></div>
+            <div id="working" hidden><span role="status">Working…</span></div>
             <div id="notice" role="status"></div>
             <details id="turn-queue" hidden><summary></summary><ol></ol></details>
             <div id="pending"></div>
@@ -131,8 +131,8 @@
                   hidden
                   aria-haspopup="dialog"
                 ></button
-                ><button class="send" data-icon="send" aria-label="Send" title="Send" disabled>
-                </button>
+                ><button class="send composer-action" data-icon="send" aria-label="Send" title="Send" disabled>
+                </button><button type="button" id="stop-turn" class="composer-action" data-icon="stop" title="Stop response (Esc)" hidden></button>
               </div>
             </div>
           </footer>

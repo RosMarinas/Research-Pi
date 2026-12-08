@@ -289,13 +289,13 @@
     font-size: 12px;
     color: var(--muted);
   }
-  .send {
+  .composer-action {
     background: var(--surface-container);
     color: white;
     border-radius: 8px;
     padding: 5px 14px;
   }
-  .send:disabled {
+  .composer-action:disabled {
     opacity: 0.45;
   }
   .hint {
@@ -406,7 +406,7 @@
     gap: 8px;
     flex-wrap: wrap;
   }
-  .bar .send {
+  .bar .composer-action {
     margin-left: auto;
   }
   .controls {
@@ -681,7 +681,7 @@
   .controls {
     margin-right: auto;
   }
-  .bar .send {
+  .bar .composer-action {
     margin-left: 0;
   }
   #context:not([hidden]) {
