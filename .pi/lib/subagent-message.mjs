@@ -2,6 +2,47 @@ import { redactSensitiveText } from "./sensitive-text.mjs";
 
 export const SUBAGENT_WORKSPACE_POLICY = "Follow the current User-authorized scope; Leader assignments provide the initial branch, workspace, directory layout and write scope. Direct User instructions in this conversation can authorize work or revise that scope without a second Leader approval. Do not create, switch, merge or delete branches or worktrees unless explicitly authorized by the User. This does not bypass host capability checks. Ordinary files within scope need no approval. Preserve others' work and active runs. Commit only assigned changes. Remove only paths this task clearly supersedes or disposable files it created; preserve meaningful evidence. Report a concise final result once; do not also send the same result as a progress message. Routine progress uses notify, and ask is reserved for a blocking question or decision. Do not acknowledge acknowledgements or send a message merely to confirm receipt.";
 
+export const SUBAGENT_OUTPUT_POLICY = "Explain the result and decision-changing limitations in the summary. Only secondary, non-blocking caveats belong in optional details; do not enumerate hypothetical risks to fill fields. Existing logs hold execution detail. Do not create unrequested reports, audits, SHA tables, lockfiles, or compliance wrappers. Suggestions are not new requirements.";
+
+export const SUBAGENT_EXECUTION_DISCIPLINE = "Execute authorized tasks directly on the happy path rather than halting over speculative secondary risks. Distinguish real blockers (missing external credentials or host grants, destructive conflict with external jobs or shared data, or a root-cause bug invalidating the experiment) from handleable friction (non-conflicting shared-host usage, stale local guard checks, non-blocking warnings). If a check blocks progress, determine whether it protects present validity or safety, or encodes an obsolete assumption; apply and log the minimal workaround for minor non-validity friction within scope without silently expanding budgets or masking validity failures. Do not add unrequested defensive guards or wrappers that obscure real errors, and do not chase out-of-scope side issues (note the exact path and fact once for the Leader). Never kill unrelated processes or delete shared datasets or weights.";
+
+export const SUBAGENT_TEXT_CLOSING_FORMAT = "Keep your final answer concise (aim for under 1,000 characters when possible; rely on existing logs/files for raw detail). When stopping with partial progress or a blocker, or offering a next step, include compact lines at the end: `Outcome: completed|partial|blocked` and optionally `Next: <one-line non-binding suggestion>`.";
+
+export function formatSubagentScopeConstraints({ role = "executor", writeScope, experiment, resourceClaims } = {}) {
+	const parts = [];
+	const normalizedRole = String(role ?? "executor").toLowerCase();
+	if (normalizedRole !== "advisor" && Array.isArray(writeScope) && writeScope.length > 0) {
+		const ownsWorkspace = writeScope.includes(".");
+		parts.push(
+			`<write_ownership>\nWrite only: ${JSON.stringify(writeScope)}. Preserve others' edits. Ask Pi before expanding scope. ${ownsWorkspace ? "This job owns the workspace." : "Outside this scope, do not stage, commit, reset, switch branches, install shared dependencies, or change shared run state. Pi integrates."} This is coordination, not OS permission.\n</write_ownership>`,
+		);
+	}
+	if (Array.isArray(resourceClaims) && resourceClaims.length > 0) {
+		parts.push(`Reserved resource keys: ${JSON.stringify(resourceClaims)}. Register external runs when applicable; worker completion cannot release a live run.`);
+	}
+	if (experiment && typeof experiment === "object") {
+		parts.push(`Experiment brief: ${JSON.stringify(experiment)}. Perform only the minimum validity checks needed to interpret the intervention. Stop expanding work at the agreed budget/stop condition; cancelling an external run requires task authority.`);
+	}
+	return parts.join("\n");
+}
+
+const EXPLICIT_OUTCOME_RE = /^\s*(?:\*\*|__)?(?:outcome|status)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(completed|partial|blocked|failed)\b/im;
+const EXPLICIT_NEXT_RE = /^\s*(?:\*\*|__)?(?:next|recommended next step|suggested next step|suggested next decision)(?:\*\*|__)?\s*[:：]\s*(.+)$/im;
+
+export function parseTextSubagentResult(rawText, extra = {}) {
+	const summary = String(rawText ?? "").trim();
+	const parsed = { summary, ...extra };
+	if (!parsed.outcome && summary) {
+		const match = summary.match(EXPLICIT_OUTCOME_RE);
+		if (match) parsed.outcome = match[1].toLowerCase();
+	}
+	if (!parsed.recommended_next_step && summary) {
+		const match = summary.match(EXPLICIT_NEXT_RE);
+		if (match?.[1]) parsed.recommended_next_step = match[1].replace(/^\*\*|\*\*$/g, "").trim();
+	}
+	return parsed;
+}
+
 export const SUBAGENT_RESULT_SECTIONS = [
 	"summary",
 	"request",
@@ -69,23 +110,36 @@ function detailSections(result, job) {
 	return sections;
 }
 
+function previewSummary(text, limit = 900) {
+	if (text.length <= limit) return text;
+	const slice = text.slice(0, limit);
+	const boundary = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
+	const cut = boundary > Math.floor(limit * 0.6) ? slice.slice(0, boundary) : slice;
+	return `${cut.trimEnd()}... [truncated; ${text.length} chars total — read resultSection=summary for full text]`;
+}
+
 function resultCard(job, messageId) {
 	const result = job?.result && typeof job.result === "object" ? job.result : {};
 	const fullSummary = block(result.summary ?? result.working_synthesis ?? result.shared_understanding);
-	const summary = fullSummary.length <= 1_200 ? fullSummary : "";
+	const summaryFits = fullSummary.length <= 1_200;
+	const summary = summaryFits ? fullSummary : (fullSummary ? previewSummary(fullSummary, 900) : "");
 	const next = block(result.recommended_next_step ?? result.suggested_next_exchange);
+	const outcome = line(result.outcome);
+	const normalizedOutcome = outcome.toLowerCase();
 	const lines = [
 		"RUNTIME RESULT",
 		...traceLines(job, messageId),
 		`State: ${line(job?.status) || "terminal"}.`,
-		result.outcome ? `Outcome: ${line(result.outcome)}.` : undefined,
+		outcome ? `Outcome: ${outcome}.` : undefined,
 		typeof result.goal_satisfied === "boolean" ? `Goal satisfied: ${result.goal_satisfied ? "yes" : "no"}.` : undefined,
 		summary ? `Result: ${summary}` : undefined,
-		fullSummary && !summary ? "Result: The full summary is in Runtime. It was not copied because it does not satisfy the concise-message contract." : undefined,
 	].filter(Boolean);
 	addSelected(lines, "Decision evidence", result.evidence, 3, "Read resultSection=evidence for the remaining items.");
 	addSelected(lines, "Remaining work", result.remaining_work ?? result.questions_to_resolve, 2, "Read resultSection=remaining for the remaining items.");
-	if (next) lines.push(`Suggested next decision: ${next}`);
+	if (next) lines.push(`Worker suggestion (non-binding): ${next}`);
+	if (normalizedOutcome === "blocked" || normalizedOutcome === "partial") {
+		lines.push("Leader check: Verify whether this block or gap hits a real safety/validity redline or minor friction before accepting, steering a bypass, or stopping.");
+	}
 	const error = block(job?.error);
 	if (error && !summary) {
 		lines.push(error.length <= 1_200
@@ -96,7 +150,7 @@ function resultCard(job, messageId) {
 		lines.push(`External runs: ${job.externalRuns.length}. External runs are independent of worker completion and scientific validity.`);
 	}
 	const sections = detailSections(result, job);
-	if (fullSummary && !summary) sections.unshift("summary");
+	if (fullSummary && !summaryFits) sections.unshift("summary");
 	if (sections.length) {
 		lines.push(`Available detail: ${sections.join(", ")}.`);
 		lines.push(`To read one detail section, call subagent with action=result, jobId=${line(job.id)}, and resultSection=<section>.`);
@@ -170,8 +224,13 @@ function statusCard(job, messageId) {
 		...traceLines(job, messageId),
 		`State: ${line(job?.status) || "unknown"}.`,
 		job?.progress ? `Progress: ${line(job.progress)}.` : undefined,
-		"Runtime will deliver the next blocking or terminal event.",
-		"Continue other useful work. Do not poll the job.",
+		job?.stalled
+			? `Warning: ${line(job.stallReason || "Subagent appears stalled with no model or tool activity; consider inspecting, cancelling, or retrying.")}`
+			: undefined,
+		job?.stalled
+			? "Inspect logs or cancel/retry if the runner remains unresponsive."
+			: "Runtime will deliver the next blocking or terminal event.",
+		job?.stalled ? undefined : "Continue other useful work. Do not poll the job.",
 	].filter(Boolean).join("\n");
 }
 
@@ -204,7 +263,7 @@ export function subagentResultSection(job, section = "summary") {
 		const summary = block(result.summary ?? result.working_synthesis ?? result.shared_understanding);
 		lines.push(summary ? `Result: ${summary}` : "No result summary was recorded.");
 		const next = block(result.recommended_next_step ?? result.suggested_next_exchange);
-		if (next) lines.push(`Suggested next decision: ${next}`);
+		if (next) lines.push(`Worker suggestion (non-binding): ${next}`);
 	}
 	if (section === "request") {
 		const pending = job?.pendingRequest && typeof job.pendingRequest === "object" ? job.pendingRequest : null;

@@ -1822,6 +1822,7 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			mode: job.mode ?? role,
 			model: job.model,
 			thinking,
+			writeScope: Array.isArray(job.writeScope) ? job.writeScope : null,
 			backendSessionId: job.backendSessionId ?? job.threadId ?? job.conversationId ?? job.sessionId ?? null,
 			threadId: job.threadId ?? null,
 			latestJobId: job.id,
@@ -1848,6 +1849,9 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			nativeTerminal: job.nativeTerminal ?? null,
 			turn: job.turn ?? null,
 			role,
+			writeScope: Array.isArray(job.writeScope) ? job.writeScope : null,
+			stalled: Boolean(job.stalled),
+			stallReason: job.stallReason ? conciseRuntimeField(job.stallReason, 400) : null,
 			threadId: job.threadId ?? null,
 			backendSessionId: job.backendSessionId ?? job.threadId ?? job.conversationId ?? job.sessionId ?? null,
 			...(job.contextUsage ? {contextUsage:job.contextUsage} : {}),
@@ -1887,11 +1891,14 @@ export async function recordSubagentRuntimeEvent(runtime, job) {
 	// enqueue a Leader result or input request merely because the turn settled.
 	if (job.reportToLeader === false) return null;
 	const turnSuffix = Number.isInteger(job.turn) ? `:turn-${job.turn}` : "";
+	const isStall = job.status === "running" && job.stalled === true;
 	const eventKey = job.status === "input_required"
 		? `request:${job.pendingRequest?.id ?? `turn-${job.turn ?? "current"}`}`
 		: ["completed", "failed", "cancelled", "outcome_unknown"].includes(job.status)
 			? `terminal:${job.status}${turnSuffix}`
-			: null;
+			: isStall
+				? `stall${turnSuffix}`
+				: null;
 	if (!eventKey) return null;
 	const backend = String(job.backend ?? "codex").toLowerCase();
 	const messageId = `msg-${backend}-${shortHash(`${job.id}:${eventKey}`, 24)}`;
@@ -1900,7 +1907,7 @@ export async function recordSubagentRuntimeEvent(runtime, job) {
 	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
 	return await createRuntimeMessage(runtime, {
 		id: messageId,
-		type: job.status === "input_required" ? "ask" : "result",
+		type: job.status === "input_required" ? "ask" : isStall ? "notify" : "result",
 		from: actorId,
 		to: RESEARCH_LEADER_ACTOR_ID,
 		body: modelCard,
@@ -1909,6 +1916,7 @@ export async function recordSubagentRuntimeEvent(runtime, job) {
 			backend,
 			jobId: job.id,
 			status: job.status,
+			stalled: isStall,
 			requestId: job.pendingRequest?.id ?? null,
 			requestKind: job.pendingRequest?.kind ?? null,
 			secret: job.pendingRequest?.secret === true,

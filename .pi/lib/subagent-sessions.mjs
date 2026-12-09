@@ -1,5 +1,5 @@
 import { runtimePerformance } from "./runtime-performance.mjs";
-import { RESEARCH_PRINCIPLES, researchRolePrompt } from "./research-prompts.mjs";
+import { buildSubagentSystemPrompt } from "./research-prompts.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
@@ -7,7 +7,7 @@ import { join, resolve, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sanitizeBoundaryEnvironment } from "./project-boundary.mjs";
 import { redactSensitiveText } from "./sensitive-text.mjs";
-import { subagentModelCard, SUBAGENT_WORKSPACE_POLICY } from "./subagent-message.mjs";
+import { parseTextSubagentResult, subagentModelCard } from "./subagent-message.mjs";
 import { runtimeMemoryPolicy, retainEvent } from "./runtime-memory-policy.mjs";
 import { idleSubagentCandidates } from "./subagent-idle.mjs";
 import { readSessionIdentity } from "./lazy-session-history.mjs";
@@ -16,6 +16,12 @@ import { normalizeWorkstreamId } from "./research-workstreams.mjs";
 const FINAL_STATUSES = new Set(["completed", "failed", "cancelled", "input_required"]);
 const BACKENDS = new Set(["pi", "antigravity"]);
 const MAX_EVENTS = 240;
+const DEFAULT_STARTUP_STALL_MS = (() => {
+	const raw = process.env.RESEARCH_PI_SUBAGENT_STARTUP_STALL_MS;
+	if (raw === undefined || raw === "") return 90_000;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : 90_000;
+})();
 
 function normalizeWs(value) {
 	if (value === null || value === undefined) return null;
@@ -57,7 +63,14 @@ function publicJob(job) {
 		thinking: job.thinking,
 		contextUsage: job.contextUsage,
 		reasoningEffort: job.thinking,
+		writeScope: job.writeScope ?? (job.role === "advisor" ? [] : ["."]),
+		resourceClaims: job.resourceClaims ?? [],
+		experiment: job.experiment ?? null,
+		timeoutMinutes: job.timeoutMinutes ?? null,
 		status: job.status,
+		stalled: Boolean(job.stalled),
+		stallReason: job.stallReason ?? null,
+		lastActivityAt: job.lastActivityAt ?? null,
 		reusable: !job.retired && (job.residency === "cold" || job.closed !== true),
 		residency: job.residency ?? (job.closed ? "closed" : "warm"),
 		resultPath: job.resultPath ?? null,
@@ -100,6 +113,10 @@ function durableJob(job) {
 		mission: job.mission ?? null,
 		model: job.model ?? "inherit",
 		thinking: job.thinking ?? "inherit",
+		writeScope: job.writeScope ?? (job.role === "advisor" ? [] : ["."]),
+		resourceClaims: job.resourceClaims ?? [],
+		experiment: job.experiment ?? null,
+		timeoutMinutes: job.timeoutMinutes ?? null,
 		cwd: job.cwd,
 		workspaceKey: job.workspaceKey ?? null,
 		projectKey: job.projectKey ?? null,
@@ -108,6 +125,9 @@ function durableJob(job) {
 		researchTrackRef: job.researchTrackRef ?? "project:initial",
 		activityPath: job.activityPath ?? null,
 		status: job.status,
+		stalled: Boolean(job.stalled),
+		stallReason: job.stallReason ?? null,
+		lastActivityAt: job.lastActivityAt ?? null,
 		progress: job.progress ?? null,
 		createdAt: job.createdAt,
 		startedAt: job.startedAt ?? null,
@@ -117,6 +137,7 @@ function durableJob(job) {
 		result: job.result ? {
 			...(job.result.summary !== undefined ? { summary: compact(job.result.summary, 1200) } : {}),
 			...(job.result.outcome !== undefined ? { outcome: job.result.outcome } : {}),
+			...(job.result.recommended_next_step !== undefined ? { recommended_next_step: job.result.recommended_next_step } : {}),
 			...(job.result.goal_satisfied !== undefined ? { goal_satisfied: job.result.goal_satisfied } : {}),
 		} : null,
 		resultPath: job.resultPath ?? null,
@@ -137,8 +158,14 @@ export function formatSubagentSessionJob(job) {
 }
 
 export function buildWorkerPrompt(input) {
-	return [RESEARCH_PRINCIPLES, researchRolePrompt(input.role), input.systemPrompt,
-		input.role === "advisor" ? "" : SUBAGENT_WORKSPACE_POLICY].filter(Boolean).join("\n\n");
+	return buildSubagentSystemPrompt({
+		role: input.role,
+		systemPrompt: input.systemPrompt,
+		writeScope: input.writeScope,
+		experiment: input.experiment,
+		resourceClaims: input.resourceClaims,
+		textOnlyBackend: true,
+	});
 }
 
 function writeRecord(child, value) {
@@ -202,6 +229,9 @@ export function createSubagentSessionManager(options = {}) {
 	const onUpdate = options.onUpdate ?? (async () => {});
 	const policy = { ...runtimeMemoryPolicy(), ...options.memoryPolicy };
 	const clock = options.clock ?? Date.now;
+	const startupStallMs = Number.isFinite(Number(options.startupStallMs))
+		? Math.max(0, Number(options.startupStallMs))
+		: DEFAULT_STARTUP_STALL_MS;
 	const jobs = new Map();
 	const actorJobs = new Map();
 	let disposed = false, performanceTimer, idleTimer, sweeping = false;
@@ -279,9 +309,67 @@ export function createSubagentSessionManager(options = {}) {
 		await onUpdate(publicJob(job), event ?? null);
 	};
 
+	const clearTurnTimers = (job) => {
+		if (job.startupTimer) { clearTimeout(job.startupTimer); job.startupTimer = undefined; }
+		if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined; }
+	};
+
+	const markTurnActivity = (job) => {
+		job.hasTurnActivity = true;
+		job.lastActivityAt = now();
+		if (job.startupTimer) { clearTimeout(job.startupTimer); job.startupTimer = undefined; }
+		if (job.stalled) {
+			job.stalled = false;
+			job.stallReason = null;
+		}
+	};
+
+	const armTurnTimers = (job, turn) => {
+		clearTurnTimers(job);
+		if (startupStallMs > 0) {
+			const seconds = Math.max(1, Math.round(startupStallMs / 1000));
+			job.startupTimer = setTimeout(() => {
+				if (disposed || job.closed || job.turn !== turn || job.hasTurnActivity || job.cancelling) return;
+				if (job.status !== "running" || job.nativeBlocked || job.pendingRequest) return;
+				job.stalled = true;
+				job.stallReason = `No model or tool activity received within ${seconds}s after starting turn ${turn}`;
+				job.progress = `stalled: ${job.stallReason}`;
+				void enqueue(job, async () => {
+					if (job.turn !== turn || !job.stalled || FINAL_STATUSES.has(job.status)) return;
+					await persistJob(job);
+					await emit(job, { type: "stall", summary: job.progress });
+				});
+			}, startupStallMs);
+			job.startupTimer.unref();
+		}
+		if (Number.isFinite(job.timeoutMinutes) && job.timeoutMinutes > 0) {
+			const timeoutMs = Math.max(1, Math.round(job.timeoutMinutes * 60_000));
+			job.timeoutTimer = setTimeout(() => {
+				if (disposed || job.closed || job.turn !== turn || FINAL_STATUSES.has(job.status)) return;
+				const reason = `Subagent timed out after ${job.timeoutMinutes} minute(s)`;
+				job.cancelling = true;
+				try {
+					if (job.backend === "pi" && job.child?.stdin?.writable) {
+						writeRecord(job.child, { id: `abort-timeout-${turn}`, type: "abort" });
+					}
+					job.child?.kill("SIGTERM");
+				} catch {
+					// Process may already have exited.
+				}
+				void enqueue(job, async () => {
+					if (job.turn !== turn || FINAL_STATUSES.has(job.status)) return;
+					await settle(job, "failed", null, reason);
+				});
+			}, timeoutMs);
+			job.timeoutTimer.unref();
+		}
+	};
+
 	const settle = async (job, status, result = null, error = null) => {
+		clearTurnTimers(job);
 		for (const request of job.approvals.values()) request.abort();
 		job.approvals.clear(); job.pendingRequest = null; job.nativeBlocked = false;
+		job.stalled = false; job.stallReason = null;
 		job.status = status;
 		job.finishedAt = now();
 		job.idleSince = clock();
@@ -300,6 +388,7 @@ export function createSubagentSessionManager(options = {}) {
 	};
 
 	const beginTurn = async (job, body, source = "research-leader", messageId = null, reportToLeader = source !== "user", images) => {
+		clearTurnTimers(job);
 		job.idleSince = null;
 		job.reportToLeader = reportToLeader;
 		job.turn += 1;
@@ -311,10 +400,15 @@ export function createSubagentSessionManager(options = {}) {
 		job.resultPath = null;
 		job.error = null;
 		job.cancelling = false;
+		job.hasTurnActivity = false;
+		job.stalled = false;
+		job.stallReason = null;
+		job.lastActivityAt = now();
 		job.lastResponse = ""; job.lastStopReason = null;
 		job.progress = `turn ${job.turn} running`;
 		await persistJob(job);
 		await emit(job, { type: "message", text: body, summary: compact(body, 300), source, messageId });
+		armTurnTimers(job, job.turn);
 		if (job.backend === "pi") {
 			writeRecord(job.child, { id: `prompt-${job.turn}`, type: "prompt", message: body, source, images });
 		} else {
@@ -413,26 +507,32 @@ export function createSubagentSessionManager(options = {}) {
 		if (record.type === "performance_sample") { job.performance = record.sample; return; }
 		if (record.type === "native_status") {
 			if (record.state === "blocked" && job.status === "running") {
+				markTurnActivity(job);
 				job.nativeBlocked = true; job.status = "input_required";
 				job.pendingRequest = { id: randomUUID(), kind: record.kind, summary: record.message };
 				job.progress = `${record.message ?? "Input required"} — open /watch to respond`;
 				await emit(job, { type: "input_required", summary: job.progress });
 			} else if (record.state !== "blocked" && job.nativeBlocked && job.pendingRequest?.route !== "leader") {
+				markTurnActivity(job);
 				job.nativeBlocked = false; job.pendingRequest = null; job.status = "running";
 				await emit(job, { type: "progress", summary: "Native input resolved" });
 			}
 		} else if (record.type === "subagent_ready") {
 			job.nativeTerminal = record.nativeTerminal;
 			await emit(job, { type: "progress", summary: "Native conversation ready" });
-		} else if (record.type === "agent_start" && FINAL_STATUSES.has(job.status)) {
-			finishHibernate(job);
-			job.reportToLeader = false;
-			job.turn += 1; job.actionId = `action:${job.id}:turn-${job.turn}`;
-			job.status = "running"; job.result = null; job.finishedAt = null; job.error = null; job.lastResponse = ""; job.lastStopReason = null; job.cancelling = false;
-			await emit(job, { type: "progress", summary: "User started a turn in the native conversation" });
+		} else if (record.type === "agent_start") {
+			markTurnActivity(job);
+			if (FINAL_STATUSES.has(job.status)) {
+				finishHibernate(job);
+				job.reportToLeader = false;
+				job.turn += 1; job.actionId = `action:${job.id}:turn-${job.turn}`;
+				job.status = "running"; job.result = null; job.finishedAt = null; job.error = null; job.lastResponse = ""; job.lastStopReason = null; job.cancelling = false;
+				await emit(job, { type: "progress", summary: "User started a turn in the native conversation" });
+			}
 		} else if (record.type === "message_update") {
 			const update = record.assistantMessageEvent;
 			if (["text_delta", "thinking_delta"].includes(update?.type)) {
+				markTurnActivity(job);
 				await emit(job, { type: update.type === "text_delta" ? "assistant_delta" : "thinking_delta", text: update.delta });
 			}
 		} else if (record.type === "response" && record.command === "get_state" && record.success) {
@@ -453,6 +553,7 @@ export function createSubagentSessionManager(options = {}) {
 				await emit(job, { type: "progress", summary: "Capability review cancelled" });
 			}
 		} else if (record.type === "extension_ui_request" && record.method === "host_capability" && record.id) {
+			markTurnActivity(job);
 			const controller = new AbortController();
 			job.approvals.set(record.id, controller);
 			job.pendingRequest = { ...record.pendingRequest, id: record.id, route: "leader" };
@@ -474,6 +575,7 @@ export function createSubagentSessionManager(options = {}) {
 				.then(response => respond(response ?? { error: "Leader capability review is unavailable" }), error => respond({ error: error.message }));
 		} else if (record.type === "extension_ui_request") {
 			if (["select", "confirm", "input", "editor"].includes(record.method) && record.id) {
+				markTurnActivity(job);
 				job.progress = `${record.method} request awaiting the Leader UI`;
 				await emit(job, { type: "progress", summary: job.progress });
 				const response = await options.onUiRequest?.(publicJob(job), record);
@@ -482,14 +584,18 @@ export function createSubagentSessionManager(options = {}) {
 				await emit(job, { type: "progress", summary: job.progress });
 			}
 		} else if (record.type === "tool_execution_start") {
+			markTurnActivity(job);
 			job.progress = `${record.toolName ?? "tool"} running`;
 			await emit(job, { type: "tool", summary: job.progress, tool: record.toolName ?? null, toolCallId: record.toolCallId, phase: "running", args: record.args });
 		} else if (record.type === "tool_execution_update") {
+			markTurnActivity(job);
 			await emit(job, { type: "tool", summary: `${record.toolName} running`, tool: record.toolName, toolCallId: record.toolCallId, phase: "running", result: record.partialResult });
 		} else if (record.type === "tool_execution_end") {
+			markTurnActivity(job);
 			job.progress = `${record.toolName ?? "tool"} ${record.isError ? "failed" : "completed"}`;
 			await emit(job, { type: record.isError ? "error" : "tool", summary: job.progress, tool: record.toolName ?? null, toolCallId: record.toolCallId, phase: "completed", result: record.result, isError: record.isError });
 		} else if (record.type === "message_end") {
+			markTurnActivity(job);
 			if (record.message?.role === "assistant") {
 				job.lastStopReason = record.message.stopReason;
 				job.lastModelError = record.message.errorMessage;
@@ -503,7 +609,7 @@ export function createSubagentSessionManager(options = {}) {
 		} else if (record.type === "agent_settled") {
 			if (job.cancelling || job.lastStopReason === "aborted") await settle(job, "cancelled", null, "cancelled by user");
 			else if (job.lastStopReason === "error") await settle(job, "failed", null, job.lastModelError ?? "Model request failed");
-			else await settle(job, "completed", { summary: job.lastResponse || "Pi runner completed without a text response." });
+			else await settle(job, "completed", parseTextSubagentResult(job.lastResponse || "Pi runner completed without a text response."));
 		} else if (record.type === "response" && record.success === false) {
 			await settle(job, "failed", null, record.error ?? `${record.command ?? "RPC command"} failed`);
 		}
@@ -549,6 +655,7 @@ export function createSubagentSessionManager(options = {}) {
 		let record;
 		try { record = JSON.parse(line); } catch { return; }
 		if (record.event === "init") {
+			markTurnActivity(job);
 			job.conversationId = record.conversation_id ?? record.init?.conversation_id ?? null;
 			job.backendSessionId = job.conversationId;
 			await persistJob(job);
@@ -556,6 +663,7 @@ export function createSubagentSessionManager(options = {}) {
 			return;
 		}
 		if (record.event === "step_update") {
+			markTurnActivity(job);
 			const step = record.step_update ?? {};
 			const info = step.tool_info ?? {};
 			const summary = step.step_type === "tool"
@@ -568,11 +676,12 @@ export function createSubagentSessionManager(options = {}) {
 			return;
 		}
 		if (record.event !== "result") return;
+		markTurnActivity(job);
 		const result = record.result ?? {};
 		job.conversationId = result.conversation_id ?? job.conversationId;
 		job.backendSessionId = job.conversationId;
-		if (result.status === "SUCCESS") await settle(job, "completed", { summary: String(result.response ?? "").trim(), usage: result.usage ?? null });
-		else if (result.status === "WAITING") await settle(job, "input_required", { summary: String(result.response ?? "").trim() }, result.error ?? null);
+		if (result.status === "SUCCESS") await settle(job, "completed", parseTextSubagentResult(String(result.response ?? "").trim(), { usage: result.usage ?? null }));
+		else if (result.status === "WAITING") await settle(job, "input_required", parseTextSubagentResult(String(result.response ?? "").trim()), result.error ?? null);
 		else if (["CANCELED", "INTERRUPTED"].includes(result.status)) await settle(job, "cancelled", null, result.error ?? result.status);
 		else await settle(job, "failed", null, result.error ?? `Antigravity ended with ${result.status ?? "ERROR"}`);
 	};
@@ -583,18 +692,28 @@ export function createSubagentSessionManager(options = {}) {
 		if (!BACKENDS.has(backend)) throw new Error(`Unsupported process subagent backend: ${backend}`);
 		const id = input.id ?? createJobId(backend);
 		if (actorJobs.has(input.actorId)) throw new Error("This Actor already has a session; continue it instead of starting another process");
+		const role = input.role ?? "general";
+		const writeScope = role === "advisor"
+			? []
+			: Array.isArray(input.writeScope) && input.writeScope.length > 0
+				? [...input.writeScope]
+				: ["."];
 		const job = {
 			id,
 			actionId: input.actionId ?? `action:${id}:turn-1`,
 			actorId: input.actorId,
 			backend,
-			role: input.role ?? "general",
-			fullAccess: input.role !== "advisor" && (input.fullAccess ?? process.env.RESEARCH_PI_FULL_ACCESS === "1"),
+			role,
+			fullAccess: role !== "advisor" && (input.fullAccess ?? process.env.RESEARCH_PI_FULL_ACCESS === "1"),
 			leaderSessionId: input.leaderSessionId,
 			mission: input.mission ?? null,
 			task: input.task,
 			model: input.model ?? "inherit",
 			thinking: input.thinking ?? "inherit",
+			writeScope,
+			resourceClaims: Array.isArray(input.resourceClaims) ? [...input.resourceClaims] : [],
+			experiment: input.experiment ?? null,
+			timeoutMinutes: Number.isFinite(Number(input.timeoutMinutes)) && Number(input.timeoutMinutes) > 0 ? Number(input.timeoutMinutes) : null,
 			cwd: resolve(input.cwd),
 			workspaceKey: input.workspaceKey ?? null,
 			projectKey: input.projectKey ?? null,
@@ -604,6 +723,10 @@ export function createSubagentSessionManager(options = {}) {
 			activityPath: input.activityPath ?? null,
 			systemPrompt: input.systemPrompt,
 			status: "starting",
+			stalled: false,
+			stallReason: null,
+			hasTurnActivity: false,
+			lastActivityAt: now(),
 			progress: "starting runner",
 			createdAt: now(),
 			startedAt: null,
@@ -700,6 +823,12 @@ export function createSubagentSessionManager(options = {}) {
 		if ((input.model && input.model !== job.model) || (input.thinking && input.thinking !== job.thinking)) {
 			throw new Error("A live Pi/Antigravity session keeps its model settings; use reuse=never to choose another model or thinking level");
 		}
+		if (job.role !== "advisor" && Array.isArray(input.writeScope) && input.writeScope.length > 0) {
+			job.writeScope = [...input.writeScope];
+		}
+		if (input.timeoutMinutes !== undefined) {
+			job.timeoutMinutes = Number.isFinite(Number(input.timeoutMinutes)) && Number(input.timeoutMinutes) > 0 ? Number(input.timeoutMinutes) : null;
+		}
 		job.researchTrackRef = input.researchTrackRef ?? job.researchTrackRef;
 		job.workstreamId = job.workstreamId ?? normalizeWs(input.workstreamId);
 		await send(job.actorId, { body: input.followUp, from: "research-leader" }, { jobId: id, onReady: input.onReady });
@@ -712,7 +841,10 @@ export function createSubagentSessionManager(options = {}) {
 		if (expectedAction && expectedAction !== job.actionId) throw Error("This execution has changed; refresh the pane");
 		if (job.cancelling || (FINAL_STATUSES.has(job.status) && !job.nativeBlocked)) return publicJob(job);
 		const action = job.actionId;
+		clearTurnTimers(job);
 		job.cancelling = true;
+		job.stalled = false;
+		job.stallReason = null;
 		job.status = "cancelling";
 		job.progress = "cancelling";
 		await emit(job, { type: "progress", summary: "cancelling" });
@@ -745,6 +877,7 @@ export function createSubagentSessionManager(options = {}) {
 	const dispose = async () => {
 		disposed = true; clearInterval(performanceTimer); clearInterval(idleTimer); unsubscribePerformance();
 		for (const job of jobs.values()) {
+			clearTurnTimers(job);
 			for (const request of job.approvals.values()) request.abort();
 			job.approvals.clear();
 			if (!FINAL_STATUSES.has(job.status)) {
@@ -790,18 +923,23 @@ export function createSubagentSessionManager(options = {}) {
 			const resumeInfo = await stat(data.resumeSessionFile).catch(() => null);
 			if (!resumeInfo?.isFile()) continue;
 			if (jobs.has(data.id) || actorJobs.has(data.actorId)) continue;
+			const role = data.role ?? "general";
 			const job = {
 				id: data.id,
 				actionId: data.actionId ?? `action:${data.id}:turn-${data.turn ?? 1}`,
 				actorId: data.actorId,
 				backend: "pi",
-				role: data.role ?? "general",
+				role,
 				fullAccess: Boolean(data.fullAccess),
 				leaderSessionId: data.leaderSessionId ?? null,
 				mission: data.mission ?? null,
 				task: null,
 				model: data.model ?? "inherit",
 				thinking: data.thinking ?? "inherit",
+				writeScope: Array.isArray(data.writeScope) ? data.writeScope : (role === "advisor" ? [] : ["."]),
+				resourceClaims: Array.isArray(data.resourceClaims) ? data.resourceClaims : [],
+				experiment: data.experiment ?? null,
+				timeoutMinutes: data.timeoutMinutes ?? null,
 				cwd: resolve(data.cwd),
 				workspaceKey: data.workspaceKey ?? null,
 				projectKey: data.projectKey ?? null,
@@ -811,6 +949,10 @@ export function createSubagentSessionManager(options = {}) {
 				activityPath: data.activityPath ?? null,
 				systemPrompt: null,
 				status: data.status ?? "completed",
+				stalled: false,
+				stallReason: null,
+				hasTurnActivity: false,
+				lastActivityAt: data.lastActivityAt ?? null,
 				progress: data.progress ?? "Session saved; process hibernated",
 				createdAt: data.createdAt ?? now(),
 				startedAt: data.startedAt ?? null,

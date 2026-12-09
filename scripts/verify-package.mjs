@@ -109,6 +109,7 @@ for (const required of [
 	".pi/skills/research-briefing/SKILL.md",
 	".pi/skills/research-project-management/SKILL.md",
 	".pi/skills/experiment-systems-optimization/SKILL.md",
+	".pi/skills/subagent-steering/SKILL.md",
 	".pi/skills/research-html/SKILL.md",
 	".pi/skills/research-html/runtime/pack.mjs",
 	".pi/skills/research-html/runtime/fonts.mjs",

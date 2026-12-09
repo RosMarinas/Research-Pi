@@ -180,7 +180,7 @@ function createSubagentRegistry(options = {}) {
 				writers.set(job.id, writer);
 			}
 			await writer?.append(job, event);
-			const fingerprint = JSON.stringify([job.status, job.turn, job.residency, job.model, job.thinking, job.backendSessionId, job.nativeTerminal, job.contextUsage?.tokens, job.contextUsage?.contextWindow, job.pendingRequest?.id]);
+			const fingerprint = JSON.stringify([job.status, job.stalled, job.turn, job.residency, job.model, job.thinking, job.backendSessionId, job.nativeTerminal, job.contextUsage?.tokens, job.contextUsage?.contextWindow, job.pendingRequest?.id]);
 			const changed = fingerprint !== fingerprints.get(job.id);
 			if (changed) {
 				fingerprints.set(job.id, fingerprint);
@@ -190,6 +190,17 @@ function createSubagentRegistry(options = {}) {
 			// refreshes for lifecycle changes or completed/started tools, not each token.
 			if (ctx && (changed || (event?.type === "tool" && (event.phase === "completed" || event.args)))) {
 				await getRuntimeUiAdapter()?.refresh(ctx, { backend: job.backend, jobs: manager.list(job.backend) });
+			}
+			if (event?.type === "stall" && job.stalled && job.status === "running") {
+				await writer?.flush();
+				const stallKey = `${job.id}:${job.turn}:stall`;
+				if (deliveredTurns.get(job.id) !== stallKey) {
+					deliveredTurns.set(job.id, stallKey);
+					if (ctx?.hasUI) ctx.ui.notify(`${job.backend}/${job.role} (${job.id}) appears stalled: ${job.stallReason ?? job.progress}`, "warning");
+					const message = await recordSubagentRuntimeEvent(runtime, job);
+					if (ctx && message) await getRuntimeUiAdapter()?.deliver(ctx, { messageId: message.id });
+				}
+				return;
 			}
 			if (!TERMINAL.has(job.status)) return;
 			if (job.pendingRequest?.route === "leader") return;
