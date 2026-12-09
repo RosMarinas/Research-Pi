@@ -14,6 +14,8 @@ import { subagentConversationExtension } from "./subagent-conversation-extension
 import { registerHostCapabilityRequestAdapter } from "./research-runtime-adapters.mjs";
 import { SYSTEM_TMPDIR } from "./project-boundary.mjs";
 
+// Project extensions may load in this runtime too. Only the Leader owns the Web bridge.
+delete process.env.RESEARCH_PI_WEB_SOCKET;
 process.umask(0o077);
 const options = JSON.parse(process.env.RESEARCH_PI_SUBAGENT);
 const output = event => {
