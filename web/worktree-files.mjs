@@ -216,40 +216,6 @@ function checkIgnore(repo, paths) {
   });
 }
 
-async function trackedIgnoredDirectories(repo, dirs) {
-  const visible = new Set();
-  for (let i = 0; i < dirs.length; i += 128) {
-    const batch = dirs.slice(i, i + 128);
-    const repoDirs = batch.map((dir) =>
-      [repo.prefix, dir].filter(Boolean).join("/"),
-    );
-    const { stdout } = await run(
-      "git",
-      [
-        "--literal-pathspecs",
-        "ls-files",
-        "--cached",
-        "-z",
-        "--",
-        ...repoDirs,
-      ],
-      { cwd: repo.root, timeout: 2500, maxBuffer: 8 * 1024 * 1024 },
-    );
-    for (const path of stdout.split("\0").filter(Boolean)) {
-      let local = path;
-      if (repo.prefix) {
-        if (path === repo.prefix) local = "";
-        else if (path.startsWith(repo.prefix + "/"))
-          local = path.slice(repo.prefix.length + 1);
-        else continue;
-      }
-      for (const dir of batch)
-        if (local === dir || local.startsWith(dir + "/")) visible.add(dir);
-    }
-  }
-  return visible;
-}
-
 function aggregateStatus(values) {
   let result = "clean";
   for (const value of values) {
@@ -299,38 +265,23 @@ export async function listWorktreeFiles(cwd, requestedDir = "") {
     if (!(own && own.directory) && !hasChildren) throw Error("Directory not found");
   }
 
+  const hidden = new Set([".git", ".DS_Store"]);
   const disk = target.exists
-    ? await readdir(target.absolute, { withFileTypes: true })
+    ? (await readdir(target.absolute, { withFileTypes: true })).filter(item => !hidden.has(item.name))
     : [];
-  const directPaths = disk
-    .filter((entry) => entry.name !== ".git")
-    .map((entry) => publicPath(dir, entry.name));
-  const ignored = repo ? await checkIgnore(repo, directPaths) : new Set();
-  const ignoredDirs = disk
-    .filter(
-      (entry) =>
-        entry.name !== ".git" &&
-        entry.isDirectory() &&
-        ignored.has(publicPath(dir, entry.name)),
-    )
-    .map((entry) => publicPath(dir, entry.name));
-  if (repo && ignoredDirs.length) {
-    const trackedDirs = await trackedIgnoredDirectories(repo, ignoredDirs);
-    for (const path of trackedDirs) ignored.delete(path);
-  }
-
-  const rootStatus = statuses.get(dir);
-  const inherited =
-    rootStatus?.directory && rootStatus.status === "untracked"
-      ? "untracked"
-      : "clean";
+  // Git can collapse an untracked directory to one status record. Its
+  // ignored children are still browsable, but should not inherit that mark.
+  const untrackedParent = statuses.get(dir)?.status === "untracked" && statuses.get(dir).directory;
+  const ignored = untrackedParent
+    ? await checkIgnore(repo, disk.map(item => publicPath(dir, item.name)))
+    : new Set();
+  const inheritedStatus = path => untrackedParent && !ignored.has(path) ? "untracked" : "clean";
   const aggregate = repo ? directoryStatuses(statuses) : new Map();
   const entries = new Map();
 
   for (const item of disk) {
-    if (item.name === ".git") continue;
     const path = publicPath(dir, item.name);
-    if (ignored.has(path)) continue;
+    const inherited = inheritedStatus(path);
     const symlink = item.isSymbolicLink();
     const directory = !symlink && item.isDirectory();
     const status = directory
@@ -357,7 +308,7 @@ export async function listWorktreeFiles(cwd, requestedDir = "") {
     }
     const parts = rest.split("/");
     const name = parts[0];
-    if (!name || name === ".git") continue;
+    if (!name || hidden.has(name)) continue;
     const existing = entries.get(name);
     const nested = parts.length > 1 || record.directory;
     if (!existing) {
@@ -380,6 +331,7 @@ export async function listWorktreeFiles(cwd, requestedDir = "") {
   }
 
   for (const item of entries.values()) {
+    const inherited = inheritedStatus(item.path);
     if (item.directory)
       item.status = aggregateStatus([...(aggregate.get(item.path) || []), inherited]);
     else if (!item.symlink)
