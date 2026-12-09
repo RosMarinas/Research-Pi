@@ -38,14 +38,9 @@ const paneCommands = new Set(["tree","copy","usage","session","model","thinking"
 export const isPaneCommand = (name, args = "") =>
   paneCommands.has(name) && (!args || name === "watch" || (name === "runtime" && args === "board"));
 
-const actorActions = [
-  { name: "ask", description: "Ask the current actor", source: "scope" },
-  { name: "reply", description: "Reply to the current actor", source: "scope" },
-  {
-    name: "steer",
-    description: "Steer the current actor",
-    source: "scope",
-  },
+const deliveryCommands = [
+  { name: "squeue", description: "Send after the current task finishes", source: "scope" },
+  { name: "steer", description: "Guide the active task now", source: "scope" },
 ];
 
 function contextMatches(value) {
@@ -111,13 +106,17 @@ export function createCommands({
   }
 
   function commandList() {
-    return activeScope.kind === "actor"
-      ? [...availableCommands.filter(c => paneCommands.has(c.name) && ["builtin","extension"].includes(c.source)), ...actorActions]
-      : availableCommands;
+    const catalog = availableCommands.filter(c => !deliveryCommands.some(d => d.name === c.name));
+    if (activeScope.kind !== "actor" && activeScope.busy && !activeScope.nativePrompt)
+      return [...deliveryCommands, ...catalog.filter(c => isPaneCommand(c.name) || ["session", "export"].includes(c.name))];
+    const visible = activeScope.kind === "actor"
+      ? catalog.filter(c => paneCommands.has(c.name) && ["builtin", "extension"].includes(c.source))
+      : catalog;
+    return [...visible, ...deliveryCommands];
   }
 
   function canRunHostCommand(query) {
-    return isPaneCommand(query.namePrefix, query.args.trim()) || ["session", "export"].includes(query.namePrefix) || (!activeScope.nativePrompt && !activeScope.busy);
+    return (!activeScope.nativePrompt && deliveryCommands.some(c => c.name.startsWith(query.namePrefix))) || isPaneCommand(query.namePrefix, query.args.trim()) || ["session", "export"].includes(query.namePrefix) || (!activeScope.nativePrompt && !activeScope.busy);
   }
 
   function unavailable(name) {
@@ -216,7 +215,7 @@ export function createCommands({
       description.textContent =
         command.description || sourceNames[command.source] || "Research agent action";
       source.textContent =
-        command.source === "scope" ? "Agent" : isPaneCommand(command.name) ? "Pane" : sourceNames[command.source];
+        command.source === "scope" ? "Message" : isPaneCommand(command.name) ? "Pane" : sourceNames[command.source];
       option.onpointerenter = () => {
         selectedIndex = index;
         picker
@@ -258,7 +257,7 @@ export function createCommands({
         return;
       }
       await execute({
-        kind: "actor-message",
+        kind: "conversation-message",
         action: command.name,
         text: args,
         actorId: activeScope.actorId,

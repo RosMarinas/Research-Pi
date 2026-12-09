@@ -1075,6 +1075,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			if (!TERMINAL_JOB_STATUSES.has(latest.status) && latest.workerResponsive === false) return { status: "queued", detail: "Worker heartbeat is temporarily unavailable; message retained for recovery" };
 			const ownerCheck = projectJobManagementScope(ctx, owner);
 			const live = !TERMINAL_JOB_STATUSES.has(latest.status);
+			if (live && message.metadata?.afterTurn) return { status: "queued", detail: "Waiting for the current Codex turn" };
 			const instruction = runtimeMessageText(message, (await readRuntimeSnapshot(runtime)).actors);
 			let nextJob = latest;
 			if (message.metadata?.requestId && (!live || message.metadata.requestId !== latest.pendingRequest?.id)) {

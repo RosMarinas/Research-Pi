@@ -60,9 +60,12 @@ export class SubagentWatchView {
 		if (text.trim() === "/back" || text.trim() === "/quit") { this.close(); return; }
 		this.sending = true;
 		try {
-			const match = text.trim().match(/^\/(ask|reply|steer)\s+([\s\S]+)$/);
-			if (text.trim().startsWith("/") && !match) throw new Error("Enter a message, /ask, /reply, /steer, or /back");
-			const receipt = await this.client.send(this.view.actor, match ? match[2] : text, match?.[1] ?? (this.view.job.status === "input_required" ? "reply" : "notify"));
+			const match = text.trim().match(/^\/(squeue|steer)\s+([\s\S]+)$/);
+			if (text.trim().startsWith("/") && !match) throw new Error("Enter a message, /squeue, /steer, or /back");
+			const answering = !match && (this.view.actor.needsUser || this.view.job.status === "input_required");
+			const steer = match?.[1] === "steer";
+			const receipt = await this.client.send(this.view.actor, match ? match[2] : text, steer ? "steer" : answering ? "reply" : "notify",
+				steer ? "steer" : answering ? undefined : "followUp");
 			this.setNotice(`Queued ${receipt.id}`, 8000);
 			this.editor.addToHistory(text); this.editor.setText(""); this.offset = 0;
 			await this.refresh();
@@ -153,7 +156,7 @@ export class SubagentWatchView {
 		const noticeLine = budget >= 6 && displayNotice ? [displayNotice] : [];
 		const shortcuts = budget >= 4 ? [width < 64
 			? `Enter send · ${agentCount > 1 ? "Tab agent · " : ""}Esc back`
-			: `Enter send · /ask /reply /steer · ${agentCount > 1 ? "Tab switch · " : ""}PgUp/Dn · Esc back`] : [];
+			: `Enter send · /squeue /steer · ${agentCount > 1 ? "Tab switch · " : ""}PgUp/Dn · Esc back`] : [];
 		const height = Math.max(0, budget - top.length - noticeLine.length - shortcuts.length - 1);
 		this.offset = Math.min(this.offset, Math.max(0, lines.length - height));
 		const end = Math.max(0, lines.length - this.offset);

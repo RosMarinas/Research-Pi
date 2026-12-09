@@ -37,6 +37,7 @@ export async function createResearchSessionRuntime({ args, cwd, agentDir, sessio
 		const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent,
 			model: sessionStartEvent ? undefined : model ?? resolved.model, thinkingLevel: sessionStartEvent ? undefined : parsed.thinking ?? resolved.thinkingLevel,
 			scopedModels, tools: parsed.tools, excludeTools: parsed.excludeTools, noTools: parsed.noTools ? "all" : parsed.noBuiltinTools ? "builtin" : undefined });
+		created.session.agent.researchPiInstantSteer = true;
 		installAcpContextUsage(created.session);
 		initTheme(services.settingsManager.getTheme(), false);
 		return { ...created, services, diagnostics: services.diagnostics };

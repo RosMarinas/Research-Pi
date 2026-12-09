@@ -777,6 +777,8 @@ export function createSubagentSessionManager(options = {}) {
 		// Bind the caller only after the old process's final callback released
 		// its context. This hook is synchronous and precedes any restored prompt.
 		onReady?.();
+		if (message.metadata?.afterTurn && (["running", "starting", "cancelling"].includes(job.status) || job.nativeBlocked))
+			return { status: "queued", detail: "Waiting for the current Actor turn" };
 		if (job.residency === "cold" && !job.retired) {
 			job.waking = (async () => {
 				const header = readSessionIdentity(job.resumeSessionFile);
@@ -799,9 +801,7 @@ export function createSubagentSessionManager(options = {}) {
 		const reportToLeader = message.from !== "user" && !["notify", "reply"].includes(message.type);
 		if (job.backend === "pi") {
 			if (job.status === "running" || job.status === "starting" || job.nativeBlocked) {
-				// Pi steering enters the current agent loop at its next safe boundary,
-				// matching Runtime's direct-message semantics without creating a
-				// second queued turn whose lifecycle would be ambiguous here.
+				// Send through the active session so its tool execution and reporting stay attached.
 				if (message.from && reportToLeader) job.reportToLeader = true;
 				writeRecord(job.child, { type: "steer", message: body, images: message.images, source: message.from ?? "user" });
 				await emit(job, { type: "message", source: message.from ?? "user", messageId: message.id, text: body, summary: compact(body, 300) });
@@ -811,6 +811,7 @@ export function createSubagentSessionManager(options = {}) {
 			return { status: "delivered", detail: `resumed Pi Actor ${actorId}` };
 		}
 		if (job.status === "running" || job.status === "starting") {
+			if (message.type === "steer") return { status: "superseded", detail: "Antigravity cannot steer an active task. Use /squeue." };
 			return { status: "queued", detail: `waiting in Runtime for Antigravity Actor ${actorId}; the next turn starts after the current result` };
 		}
 		await beginTurn(job, body, message.from ?? "user", message.id, reportToLeader, message.images);

@@ -88,7 +88,7 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		return { actor, job, events, messages, actors, queue, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
 	};
 	const send = async (actor, body, type = "notify", behavior, imagePaths) => {
-		if (!["notify", "reply", "ask", "steer"].includes(type)) throw new Error("Use a message, /ask, /reply, or /steer");
+		if (!["notify", "reply", "ask", "steer"].includes(type)) throw new Error("Unsupported Actor message kind");
 		return await queueSubagentMessage(runtime, { actorId: actor.id, body, type, behavior, imagePaths });
 	};
 	return { runtime, stateRoot, list, read, send };

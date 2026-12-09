@@ -252,6 +252,11 @@ export function listRuntimeMissions({
 		.map(({ seenJobIds: _seen, ...mission }) => mission);
 }
 
+function hasActiveTurn(backend, status) {
+	// Antigravity reports WAITING as a final result and exits that turn.
+	return LIVE.has(status) && !(backend === "antigravity" && status === "input_required");
+}
+
 export async function queueSubagentMessage(runtime, input) {
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const actor = resolveRuntimeActor(snapshot, input.actorId);
@@ -259,6 +264,9 @@ export async function queueSubagentMessage(runtime, input) {
 	if (actor.metadata?.workspaceKey && actor.metadata.workspaceKey !== runtime.workspaceKey) {
 		throw new Error("This subagent belongs to another workspace");
 	}
+	if (input.type === "steer" && runtimeActorBackend(actor) === "antigravity" &&
+		hasActiveTurn("antigravity", snapshot.actions.findLast(action => action.actorId === actor.id)?.status))
+		throw new Error("Antigravity cannot steer an active task. Use /squeue to send after it finishes.");
 	const matchingAction = (input.jobId && snapshot.actions.find((action) => action.externalId === input.jobId))
 		?? [...snapshot.actions].reverse().find((action) => action.actorId === actor.id && action.workstreamId);
 	const workstreamId = normalizeWs(input.workstreamId ?? actor.metadata?.workstreamId ?? matchingAction?.workstreamId ?? null);
@@ -298,13 +306,13 @@ export async function deliverSubagentMessage(runtime, message, ctx) {
 			await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: ctx.sessionManager.getSessionId() });
 			const latest = await readRuntimeSnapshot(runtime);
 			if (runtimeActorRetired(latest.actors.find((item) => item.id === actor.id))) return { status: "superseded", detail: "Actor retired" };
-			if (current.metadata?.afterTurn && LIVE.has(latest.actions.findLast(a => a.actorId === actor.id)?.status))
+			if (current.metadata?.afterTurn && hasActiveTurn(runtimeActorBackend(actor), latest.actions.findLast(a => a.actorId === actor.id)?.status))
 				return { status:"queued", detail:"Waiting for the current Actor turn" };
 			return await adapter.dispatch({ runtime, actor, message: current, ctx,
 				jobId: current.metadata?.jobId ?? undefined, preempt: current.metadata?.preempt === true });
 		});
 		if (receipt.status === "delivered" || receipt.status === "superseded") {
-			await settleRuntimeMessage(runtime, current.id, receipt.status, { actorId: actor.id });
+			await settleRuntimeMessage(runtime, current.id, receipt.status, { actorId: actor.id, ...(receipt.status === "superseded" ? { reason: receipt.detail } : {}) });
 		}
 		return { ...receipt, settledByDelivery: true };
 	});

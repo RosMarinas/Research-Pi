@@ -17,6 +17,43 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
     initialMessage: runtime.startupInput?.initialMessage, initialImages: runtime.startupInput?.initialImages,
     initialMessages: runtime.startupMessages,
   });
+  // The native Leader and attached Pi workers share this editor. Keep ordinary
+  // native commands (including the explicitly addressed /steer @actor form).
+  const baseAutocomplete = mode.createBaseAutocompleteProvider.bind(mode);
+  mode.createBaseAutocompleteProvider = () => {
+    const provider = baseAutocomplete();
+    provider.commands = [
+      { name: "squeue", description: "Send after the current task finishes" },
+      { name: "steer", description: "Guide the active task now" },
+      ...provider.commands.filter(cmd => !["steer", "squeue"].includes(cmd.name)),
+    ];
+    return provider;
+  };
+  const setupSubmit = mode.setupEditorSubmitHandler.bind(mode);
+  mode.setupEditorSubmitHandler = () => {
+    setupSubmit();
+    const submit = mode.defaultEditor.onSubmit;
+    mode.defaultEditor.onSubmit = async raw => {
+      const text = raw.trim();
+      const command = /^\/(squeue|steer)(?:\s+([\s\S]*))?$/.exec(text);
+      if (command?.[1] === "steer" && /^(?:--preempt\s+)?@\S+\s/.test(command[2] ?? "")) return submit(raw);
+      if (!command && (!text || /^[!/]/.test(text) || (!runtime.session.isStreaming && !runtime.session.isCompacting))) return submit(raw);
+      const body = command ? command[2]?.trim() : text;
+      if (!body) { mode.showStatus(`Usage: /${command[1]} <message>`); return; }
+      const behavior = command?.[1] === "steer" ? "steer" : "followUp";
+      if (runtime.session.isCompacting) { mode.queueCompactionMessage(body, behavior); return; }
+      mode.editor.addToHistory?.(text);
+      mode.editor.setText("");
+      try {
+        await runtime.session.prompt(body, { streamingBehavior: behavior, expandPromptTemplates: false });
+      } catch (error) {
+        if (!mode.editor.getText()) mode.editor.setText(raw);
+        mode.showError(error.message);
+      }
+      mode.updatePendingMessagesDisplay();
+      mode.ui.requestRender();
+    };
+  };
   if (runtime.memoryControl) {
     runtime.memoryControl.presentationObserved = false;
     runtime.memoryControl.presentation = installPresentationWindow(mode);

@@ -45,7 +45,6 @@ export function mountConversation(
       textContent: text,
     });
   const input = $("textarea"),
-    mode = $("#mode"),
     feed = $("#feed"),
     scroll = $("#scroll");
   const setObservations = mountResearchCards(root, () => project, signal);
@@ -155,11 +154,7 @@ export function mountConversation(
       name,
       actorLabel,
       currentActor: () => actor,
-      reply: () => {
-        input.value = "/reply " + input.value.replace(/^\/(?:ask|reply|steer)(?:\s+|$)/, "");
-        input.dispatchEvent(new Event("input"));
-        input.focus();
-      },
+      reply: () => input.focus(),
       openActor: id => notifyShell("actor", id),
       openHistory: (key) => historyUI.open(key),
       notice,
@@ -274,8 +269,6 @@ export function mountConversation(
     input.disabled = true;
     input.value = "";
     $("#stop-turn").hidden = true;
-    mode.hidden = true;
-    mode.value = "followUp";
     $(".send").disabled = true;
     $(".selection").hidden = true;
     $("#quote").replaceChildren();
@@ -424,7 +417,6 @@ export function mountConversation(
   };
   scroll.addEventListener("scroll", showLatest, { passive: true, signal });
   let waitingForSelection = false,
-    queueActorMessage = false,
     previousStatus,
     actorUsage;
   const starters = starterCards((prompt) => {
@@ -836,8 +828,6 @@ export function mountConversation(
       }
       previousStatus = status;
       showTurn(status, view ? view.queue : s.turn?.queue);
-      mode.hidden = view ? true : s.idle;
-      queueActorMessage = !!view?.deliveryModes && isWorking(status);
       showPending();
       const rows = view
         ? view.rows
@@ -1086,7 +1076,7 @@ export function mountConversation(
       ? "\n\nAttachments (project paths)\n" + files.map((f) => f.path).join("\n")
       : "";
   }
-  async function send(actorMessage) {
+  async function send(deliveryCommand) {
     if (!currentKey || input.disabled || busy || !canSend()) return;
     const key = currentKey,
       turn = epoch,
@@ -1095,20 +1085,21 @@ export function mountConversation(
     const files = [...(d.files || [])],
       owner = session.sessionId;
     let method, params;
-    if (!actorMessage && raw.startsWith("/")) {
+    if (!deliveryCommand && raw.startsWith("/")) {
       await commandUI.submit();
       return;
     }
     const snapshot = JSON.stringify([d.text, d.citations, d.files]);
-    const body = composeMessage(d.citations, actorMessage?.text ?? raw) + fileReferences(files);
+    const body = composeMessage(d.citations, deliveryCommand?.text ?? raw) + fileReferences(files);
+    const steer = deliveryCommand?.action === "steer";
     if (actor === "leader") {
       method = "prompt";
-      params = { message: body, behavior: mode.value };
+      params = { message: body, behavior: steer ? "steer" : "followUp" };
     } else {
       method = "actor.send";
-      const kind = actorMessage?.action ?? (["input_required", "user"].includes(previousStatus) ? "reply" : "notify");
-      const behavior = !actorMessage && queueActorMessage && kind === "notify" ? "followUp" : undefined;
-      params = { actorId: actor, body, kind, behavior };
+      const answering = !deliveryCommand && ["input_required", "user"].includes(previousStatus);
+      const kind = steer ? "steer" : answering ? "reply" : "notify";
+      params = { actorId: actor, body, kind, behavior: steer ? "steer" : answering ? undefined : "followUp" };
     }
     const payload = JSON.stringify([method, params, session.sessionId]);
     if (d.pending?.payload !== payload)
@@ -1178,13 +1169,13 @@ export function mountConversation(
     if (
       (draft().files?.length || uploads.get(currentKey)) &&
       !op.fromToolbar &&
-      op.kind !== "actor-message" && op.action !== "tree"
+      op.kind !== "conversation-message" && op.action !== "tree"
     ) {
       notice("Send or remove attachments before running a command");
       return;
     }
     if (uploads.get(currentKey)) return;
-    if (op.kind === "actor-message") {
+    if (op.kind === "conversation-message") {
       if (op.actorId !== actor) throw Error("Actor switched");
       return send(op);
     }
