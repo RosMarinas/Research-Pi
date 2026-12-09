@@ -875,7 +875,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (gesture) finish();
   else if (e.target === document.body && !document.querySelector("dialog[open], :popover-open"))
-    frames.get(state?.active)?.client?.interruptOnEscape(e);
+    frames.get(state?.active)?.client?.handleWorkspaceEscape?.(e);
 });
 const expandedRepos = new Set(),
   disclosures = new Map();

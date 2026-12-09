@@ -598,11 +598,14 @@ export function createHistory(options) {
     input.focus();
   }
 
-  input.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.isComposing || input.value.trim()) {
+  function handleShortcut(event) {
+    if (active || input.disabled || event.defaultPrevented || event.isComposing || input.value.trim() ||
+        event.key !== "Escape" || options.surface.querySelector("dialog[open], :popover-open, #picker:not([hidden])") ||
+        event.composedPath().some(node => node !== input && node.matches?.("input, textarea, select, [contenteditable=true], #pending, #preview, #worktree-files"))) {
       escapeAt = 0;
       return;
     }
+    if (event.repeat) return;
     const now = performance.now();
     if (escapeAt && now - escapeAt <= 500) {
       event.preventDefault();
@@ -612,7 +615,7 @@ export function createHistory(options) {
       if (action==="fork") void options.openFork?.();
       else if (action==="tree") void open();
     } else escapeAt = now;
-  });
+  }
 
   search.addEventListener("input", () => {
     const next = search.value;
@@ -735,6 +738,7 @@ export function createHistory(options) {
 
   return {
     open,
+    handleShortcut,
     close: dismiss,
     isOpen: () => active,
     handleKeydown(event) {

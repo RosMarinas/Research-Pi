@@ -233,6 +233,7 @@ export function mountConversation(
       input.focus();
     },
   });
+  host.addEventListener("keydown", historyUI.handleShortcut, { signal });
   $("#history").onclick = () => historyUI.open();
   const closePreview = mountPreview({
     layoutKey: "rpi-file-layout:" + workspace.id + ":" + paneId,
@@ -1458,7 +1459,10 @@ export function mountConversation(
   );
   return {
     layout,
-    interruptOnEscape,
+    handleWorkspaceEscape(event) {
+      interruptOnEscape(event);
+      historyUI.handleShortcut(event);
+    },
     refreshRoutes,
     openFiles: closePreview.openFiles,
     openFile(ref) {
