@@ -467,7 +467,7 @@ A new workspace receives an immutable research branch binding on Runtime initial
 
 Bindings live under `runtime/projects/workspaces/<workspaceKey>.json`; branch ledgers live under `runtime/projects/<projectKey>/branches/<branchId>/events.jsonl`. `RESEARCH_PI_RUNTIME_DIR` overrides the `runtime/projects` root. Branch IDs persist independently of Git branch names and repaired Git metadata. Existing workspaces with legacy Runtime history keep their original ledger and running jobs; live migration and branch switching are not part of this phase.
 
-Memory defaults to the current research branch. Explicit `current_project` or `all_projects` scopes broaden retrieval without changing ownership. The generation-aware derived index is `memory/memory-v5.sqlite`, separate from indexes used by older running versions. See [the Runtime guide](research-runtime-test-guide.md#独立研究分支第一阶段) for compatibility and local acceptance checks.
+Memory defaults to the current research branch. Explicit `current_project` or `all_projects` scopes broaden retrieval without changing ownership. The generation-aware derived index is `memory/memory-v5.sqlite`, separate from indexes used by older running versions.
 
 ### Checkpoints, forks, archive and maintenance
 
@@ -489,7 +489,7 @@ ACP prompt token usage may aggregate several internal model calls. Research Pi p
 
 Below the context threshold, native automatic compaction is filtered before `compaction_start`, rather than cancelled in `session_before_compact`. Above the threshold, automatic compaction remains enabled. Explicit overflow/length recovery with retry and manual `/compact` remain available. ACP compaction `tokensBefore` uses the same retained-transcript estimate. Other providers keep the native accounting behavior.
 
-The adapter uses the compaction entry points when available in the pinned Pi Core; run `node --test tests/acp-context-usage.test.mjs tests/runtime-compaction-scheduling.test.mjs` when upgrading Pi. Server-measured occupancy remains unavailable until the ACP provider exposes an independent, current context measurement; cumulative prompt usage must not be substituted for it.
+The adapter uses the compaction entry points when available in the pinned Pi Core. Server-measured occupancy remains unavailable until the ACP provider exposes an independent, current context measurement; cumulative prompt usage must not be substituted for it.
 
 ## Expose Research Pi to a local MCP client
 

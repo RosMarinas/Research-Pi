@@ -28,13 +28,11 @@
     "docs/oracle-mcp.md",
     "docs/cache-diagnostics.md",
     "docs/pi-1-migration.md",
-    "docs/research-runtime-test-guide.md",
     "docs/security-model.md",
     ".env.example",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
-    "CONTRIBUTING.md",
     "docs/installation.md",
     "docs/troubleshooting.md",
     "SECURITY.md",
@@ -42,7 +40,6 @@
     "THIRD_PARTY_NOTICES.md",
     "web/",
     "docs/mobile-web.md",
-    "docs/native-ui-runtime-boundary.md",
     "docs/subagent-conversations.md",
     "integrations/vscode-terminal/",
     "integrations/antigravity/",
@@ -58,8 +55,7 @@
     "check:package": "node scripts/verify-package.mjs",
     "prepack": "npm run check && npm run check:package",
     "setup:web": "node scripts/prepare-web.mjs",
-    "postinstall": "node scripts/prepare-pi.mjs && node scripts/prepare-web.mjs",
-    "test": "node --test tests/*.test.mjs"
+    "postinstall": "node scripts/prepare-pi.mjs && node scripts/prepare-web.mjs"
   },
   "engines": {
     "node": ">=22.19"

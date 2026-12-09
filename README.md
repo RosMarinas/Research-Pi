@@ -101,7 +101,7 @@ flowchart LR
 
 - **Getting Started**: [Installation & Prerequisites](docs/installation.md) · [Basic Guide](docs/pi-basic-guide.md) · [Configuration & API Keys](docs/configuration.md) · [Troubleshooting](docs/troubleshooting.md)
 - **Architecture & Workflows**: [Subagent Collaboration](docs/subagent-conversations.md) · [Shared Web Hub](web/README.md) · [Mobile Access (Tailscale)](docs/mobile-web.md) · [Security Model](docs/security-model.md)
-- **Integrations & Reference**: [Ghostty SSH Split Integration](integrations/ghostty-ssh/README.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+- **Integrations & Reference**: [Ghostty SSH Split Integration](integrations/ghostty-ssh/README.md) · [Changelog](CHANGELOG.md)
 
 ## License
 

@@ -101,7 +101,7 @@ flowchart LR
 
 - **入门与配置**：[安装与前置依赖](docs/installation.md) · [基本使用指南](docs/pi-basic-guide.md) · [配置与 API Key](docs/configuration.md) · [常见问题排查](docs/troubleshooting.md)
 - **架构与进阶**：[Subagent 协作机制](docs/subagent-conversations.md) · [共享 Web Hub 说明](web/README.md) · [手机网页访问](docs/mobile-web.md) · [安全模型](docs/security-model.md)
-- **集成与开发**：[Mac Ghostty 远程分屏](integrations/ghostty-ssh/README.md) · [更新日志](CHANGELOG.md) · [参与开发](CONTRIBUTING.md)
+- **集成与参考**：[Mac Ghostty 远程分屏](integrations/ghostty-ssh/README.md) · [更新日志](CHANGELOG.md)
 
 ## License
 

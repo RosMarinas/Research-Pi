@@ -36,7 +36,6 @@ for (const required of [
 	"README.md",
 	"README.zh-CN.md",
 	"CHANGELOG.md",
-	"CONTRIBUTING.md",
 	"docs/installation.md",
 	"docs/troubleshooting.md",
 	"web/index.html",

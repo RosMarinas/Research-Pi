@@ -4,7 +4,7 @@ Oracle runs as a local MCP server and uses a signed-in Chromium browser to submi
 a question and selected context to ChatGPT, then returns the answer to Pi.
 The Leader keeps its own model. Oracle is an on-demand second opinion.
 
-## Local setup verified on 2026-10-23
+## Local setup example
 
 The `pi` command on this Mac resolves to this checkout's `run-pi.sh`.
 Its native Pi configuration is `.pi/agent/mcp.json`, not `~/.pi/agent/mcp.json`.
@@ -101,22 +101,3 @@ automatically receive the entire Pi conversation. Its answer is external advice,
 not experimental evidence. Do not infer successful GPT-6 Pro selection from a
 configuration preview alone: the live browser must select the model and Pro tier
 and return a completed answer.
-
-## Verification status
-
-- Oracle 0.22.0 installed and started on this Mac.
-- Native Pi MCP client: `oracle: connected, 5 tools`.
-- Real MCP `consult` dry run: `engine=browser`, `model=gpt-6-pro`,
-  `desiredModel=GPT-6`, `thinkingTime=pro`, `modelStrategy=select`.
-- Proxy endpoint: local Clash Verge mixed port `7897`; HTTPS CONNECT succeeds.
-  The dedicated Edge process carries the proxy flag and its network service has
-  established TCP connections to `127.0.0.1:7897`.
-  A command-line ChatGPT request receives a Cloudflare challenge, which is not
-  evidence of a completed browser login or model response.
-- Live login, browser selection and completed answer: pending first login/test.
-
-Sources: [Oracle MCP](https://github.com/steipete/oracle/blob/main/docs/mcp.md),
-[browser mode](https://github.com/steipete/oracle/blob/main/docs/browser-mode.md),
-[configuration](https://github.com/steipete/oracle/blob/main/docs/configuration.md).
-The installed package and local Pi 1.2.0 docs were also inspected; the preset
-warning above comes from installed Oracle code, not the README's wording.
