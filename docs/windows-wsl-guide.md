@@ -36,11 +36,16 @@ Research Pi 在 Windows 上的推荐入口是 WSL2。Agent、项目文件、Node
 
 ## 1. 安装 WSL2
 
-在管理员 PowerShell 中执行：
+在 Windows 端用管理员身份打开 **PowerShell 7 或更高版本**（`pwsh.exe`），执行以下命令。如果机器上只有系统自带的 Windows PowerShell 5.1，可先运行 `winget install --id Microsoft.PowerShell --exact`，再打开新安装的 PowerShell。
 
 ```powershell
-wsl --install -d Ubuntu
-wsl --update
+& {
+    if ($PSVersionTable.PSEdition -ne 'Core' -or $PSVersionTable.PSVersion.Major -lt 7) {
+        throw "当前为 PowerShell $($PSVersionTable.PSVersion)，请使用 pwsh.exe 7+ 打开此终端。"
+    }
+    wsl --install -d Ubuntu
+    wsl --update
+}
 ```
 
 重启 Windows 后进入 Ubuntu，确认版本：
