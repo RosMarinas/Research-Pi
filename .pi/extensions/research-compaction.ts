@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	buildSessionProjection,
 	convertToLlm,
+	estimateTokens,
 	serializeConversation,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -12,23 +13,25 @@ import {
 	mergeProjectRuntimeEvidence,
 	normalizeResearchState,
 	parseResearchCompactionResponse,
-	RESEARCH_HARD_COMPACT_TOKENS,
 	RESEARCH_COMPACTION_SYSTEM_PROMPT,
 	RESEARCH_SUMMARY_MAX_TOKENS,
 	renderResearchSummary,
 	RESEARCH_COMPACTION_KIND,
 	RESEARCH_COMPACTION_VERSION,
-	RESEARCH_SOFT_COMPACT_TOKENS,
 	RESEARCH_STATE_TOOL,
 	selectResearchCompactionPolicy,
 } from "../lib/research-compact.mjs";
 import { readRuntimeSnapshot, resolveResearchRuntime, runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
-import { defaultResearchPiConfig, readResearchPiConfig } from "../lib/research-config.mjs";
-import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
+import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
+import { DEFAULT_WORKSTREAM_ID, resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
 
 import { reserveRuntimeCompaction } from "../lib/runtime-compaction-gate.mjs";
 
-const defaultCompaction = { ...defaultResearchPiConfig().research.compaction, softTokens: RESEARCH_SOFT_COMPACT_TOKENS, hardTokens: RESEARCH_HARD_COMPACT_TOKENS };
+import { acpContextUsage } from "../lib/acp-context-usage.mjs";
+
+function contextUsage(ctx: ExtensionContext) {
+	return ctx.sessionManager?.buildSessionProjection ? acpContextUsage(ctx) ?? ctx.getContextUsage() : ctx.getContextUsage();
+}
 
 function fileLists(fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> }) {
 	const modified = new Set([...fileOps.written, ...fileOps.edited]);
@@ -38,34 +41,22 @@ function fileLists(fileOps: { read: Set<string>; written: Set<string>; edited: S
 	};
 }
 
-
-export function researchCompactionThresholds(model?: { contextWindow?: number; id?: string; provider?: string } | null, config = defaultCompaction) {
-	const override = ["openai", "openai-codex"].includes(model?.provider ?? "") && config.modelOverrides?.[model?.id ?? ""];
-	const soft = override?.softTokens ?? config.softTokens;
-	const hard = override?.hardTokens ?? config.hardTokens;
-	const contextWindow = Number(model?.contextWindow);
-	if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
-		return { softTokens: soft, hardTokens: hard };
-	}
-	const reserved = Math.max(32 * 1024, Math.floor(contextWindow * 0.1));
-	const modelSafeHard = Math.max(64 * 1024, contextWindow - reserved);
-	const hardTokens = Math.min(hard, modelSafeHard);
-	// Scale the configured ratio only for smaller models. A fixed 75% cap would
-	// silently turn the requested 360k/384k thresholds into 288k/384k.
-	const softTokens = Math.min(soft, Math.floor(hardTokens * soft / hard));
-	return { softTokens, hardTokens };
-}
+export { researchCompactionThresholds };
 
 export default function (pi: ExtensionAPI) {
-	const compactConfig = process.env.RESEARCH_PI_HARNESS_ROOT
-		? readResearchPiConfig(resolveResearchPiPaths({ harnessRoot: process.env.RESEARCH_PI_HARNESS_ROOT }).configPath).research.compaction
-		: defaultCompaction;
+	const compactConfig = readResearchCompactionConfig();
 	let compactionRunning = false;
 	let releaseCompaction: (() => void) | undefined;
 	let compactTimer: ReturnType<typeof setTimeout> | undefined;
-	let scheduledCompaction: { trigger: "soft" | "hard"; tokens: number } | undefined;
+	let scheduledCompaction: "soft" | "hard" | undefined;
 
-	pi.on("session_start", () => {
+	const markAcpEstimate = (ctx: ExtensionContext, provider?: string) => {
+		if (ctx.hasUI) ctx.ui.setStatus("acp-context-estimate", provider === "antigravity-acp" ? "ACP context: estimated" : undefined);
+	};
+	pi.on("model_select", (event, ctx) => markAcpEstimate(ctx, event.model.provider));
+
+	pi.on("session_start", (_event, ctx) => {
+		markAcpEstimate(ctx, ctx.model?.provider);
 		if (compactTimer) clearTimeout(compactTimer);
 		compactTimer = undefined;
 		releaseCompaction?.();
@@ -90,13 +81,17 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", (_event, ctx) => {
-		const usage = ctx.getContextUsage();
+		const usage = contextUsage(ctx);
 		const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
-		if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens || compactionRunning) return;
+		if (compactionRunning) return;
+		if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
+			scheduledCompaction = undefined;
+			return;
+		}
 
 		const trigger = usage.tokens >= thresholds.hardTokens ? "hard" : "soft";
-		if (scheduledCompaction && (scheduledCompaction.trigger === "hard" || trigger === "soft")) return;
-		scheduledCompaction = { trigger, tokens: usage.tokens };
+		if (scheduledCompaction && (scheduledCompaction === "hard" || trigger === "soft")) return;
+		scheduledCompaction = trigger;
 		if (ctx.hasUI) {
 			ctx.ui.notify(
 				`Research ${trigger} compaction scheduled after the current run settles: ${usage.tokens.toLocaleString()} context tokens.`,
@@ -106,8 +101,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
-		const scheduled = scheduledCompaction;
-		if (!scheduled || compactionRunning) return;
+		if (!scheduledCompaction || compactionRunning) return;
 		compactionRunning = true;
 		releaseCompaction = reserveRuntimeCompaction(ctx);
 		// Leave agent_settled before invoking the native manual interface. Other
@@ -128,8 +122,17 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			scheduledCompaction = undefined;
+			// A native ACP compaction or model switch can lower context pressure
+			// after a tool turn scheduled this request. Use the settled context.
+			const usage = contextUsage(ctx);
+			const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
+			if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
+				finish();
+				return;
+			}
+			const trigger = usage.tokens >= thresholds.hardTokens ? "hard" : "soft";
 			ctx.compact({
-				customInstructions: `Automatic research ${scheduled.trigger} compaction at ${scheduled.tokens} context tokens.`,
+				customInstructions: `Automatic research ${trigger} compaction at ${usage.tokens} context tokens.`,
 				onComplete: finish,
 				onError: (error) => {
 					finish();
@@ -140,6 +143,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
+		const acpUsage = acpContextUsage(ctx);
+		if (acpUsage) event.preparation.tokensBefore = acpUsage.tokens;
 		if (!ctx.model) {
 			ctx.ui.notify("Research compaction could not resolve the active model; falling back to Pi compaction.", "warning");
 			return;
@@ -159,21 +164,25 @@ export default function (pi: ExtensionAPI) {
 			policy.softTriggerTokens = thresholds.softTokens;
 			policy.hardTriggerTokens = thresholds.hardTokens;
 			const sessionId = ctx.sessionManager.getSessionId();
+			const workstreamId = resolveSessionWorkstream(branchEntries);
 			const sessionEvidence = collectResearchEvidence(branchEntries, sessionId, preparation.firstKeptEntryId, {
 				inheritancePolicy,
 				projectedEntries: buildSessionProjection(branchEntries).entries,
+				workstreamId,
 			});
 			const evidence = inheritancePolicy === "clean"
 				? sessionEvidence
-				: mergeProjectRuntimeEvidence(sessionEvidence, runtimeSnapshot);
-			const latestResearchCompaction = [...branchEntries].reverse().find((entry) =>
-				entry.type === "compaction"
-				&& entry.details?.kind === RESEARCH_COMPACTION_KIND
-				&& entry.details?.version === RESEARCH_COMPACTION_VERSION,
+				: mergeProjectRuntimeEvidence(sessionEvidence, runtimeSnapshot, { workstreamId });
+			const latestCompactionBelongsToOtherWorkstream = Boolean(
+				evidence.latestCompactionWorkstreamId && evidence.latestCompactionWorkstreamId !== workstreamId,
 			);
+			const latestCompaction = [...branchEntries].reverse().find((entry) => entry.type === "compaction");
 			const independentSessionSummary = inheritancePolicy === "project"
-				&& latestResearchCompaction?.type === "compaction"
-				&& ["clean", "analysis"].includes(latestResearchCompaction.details?.inheritancePolicy)
+				&& !latestCompactionBelongsToOtherWorkstream
+				&& latestCompaction?.type === "compaction"
+				&& latestCompaction.details?.kind === RESEARCH_COMPACTION_KIND
+				&& latestCompaction.details?.version === RESEARCH_COMPACTION_VERSION
+				&& ["clean", "analysis"].includes(latestCompaction.details?.inheritancePolicy)
 					? preparation.previousSummary
 					: undefined;
 			const conversationText = serializeConversation(
@@ -183,7 +192,9 @@ export default function (pi: ExtensionAPI) {
 			const prompt = buildResearchCompactionPrompt({
 				conversationText,
 				previousState: evidence.previousState,
-				legacyPreviousSummary: evidence.previousState ? undefined : preparation.previousSummary,
+				legacyPreviousSummary: evidence.previousState || latestCompactionBelongsToOtherWorkstream
+					? undefined
+					: preparation.previousSummary,
 				independentSessionSummary,
 				experiments: evidence.experiments,
 				checkpoints: evidence.checkpoints,
@@ -191,6 +202,7 @@ export default function (pi: ExtensionAPI) {
 				sourceCatalogCount: evidence.sourceCatalogCount,
 				projectTransitions: selectedTransitions,
 				projectTransitionCount: inheritancePolicy === "clean" ? 0 : runtimeSnapshot.transitions?.length ?? 0,
+				workstreamId,
 				customInstructions,
 			});
 
@@ -263,6 +275,7 @@ export default function (pi: ExtensionAPI) {
 				policy,
 				projectRevision,
 				inheritancePolicy,
+				workstreamId,
 			});
 
 			if (validationWarnings.length) {

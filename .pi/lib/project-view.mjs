@@ -73,6 +73,7 @@ const TERMINAL_ACTION_STATUSES = new Set(["completed", "failed", "cancelled"]);
 export function projectViewRefreshFingerprint(snapshot = {}) {
 	return fingerprint({
 		projectRevision: snapshot.revision ?? 0,
+		branchId: snapshot.branchId ?? null,
 		actions: (snapshot.actions ?? [])
 			.filter((action) => LIVE_ACTION_STATUSES.has(action.status))
 			.map((action) => ({
@@ -174,6 +175,8 @@ async function sessionCandidates(sessionDir) {
 }
 
 export async function migrateLatestProjectState({ runtime, sessionDir, cwd, leaderSessionId, attachmentEpoch, appendRuntimeEvent, appendRuntimeEventAtRevision, readRuntimeSnapshot }) {
+	// Branches never auto-import unbound historical summaries.
+	if (runtime.branchId) return null;
 	let bytes = 0;
 	for (const candidate of await sessionCandidates(sessionDir)) {
 		if (bytes + candidate.size > MAX_SESSION_BYTES) break;
@@ -227,7 +230,7 @@ export async function readRecentExperiments(path, maxRecords = 6) {
 	return records.slice(-maxRecords);
 }
 
-export function buildProjectView({ runtime, snapshot, git = {}, experiments = [], anchor = null }) {
+export function buildProjectView({ runtime, snapshot, git = {}, experiments = [], anchor = null, siblingBranches = [] }) {
 	const currentTrack = runtimeResearchTrack(snapshot);
 	const briefState = snapshot.projectBrief?.state ?? snapshot.projectState?.state ?? null;
 	const liveActions = snapshot.actions.filter((action) => LIVE_ACTION_STATUSES.has(action.status));
@@ -263,7 +266,7 @@ export function buildProjectView({ runtime, snapshot, git = {}, experiments = []
 	const stateRouteStatus = runtimeTrackStatus(snapshot, stateTrackRef);
 	const transitionAfterState = snapshot.transitions?.find((transition) => transition.revision > stateRevision);
 	const evidenceById = new Map();
-	for (const item of experiments) if (item?.id) evidenceById.set(item.id, item);
+	for (const item of experiments) if (item?.id && (!runtime.branchId || item.branchId === runtime.branchId)) evidenceById.set(item.id, item);
 	for (const item of snapshot.evidence ?? []) if (item?.id) evidenceById.set(item.id, { ...evidenceById.get(item.id), ...item });
 	const recentEvidence = [...evidenceById.values()]
 		.sort((left, right) => Date.parse(left.timestamp ?? left.recordedAt ?? "") - Date.parse(right.timestamp ?? right.recordedAt ?? ""))
@@ -309,6 +312,8 @@ export function buildProjectView({ runtime, snapshot, git = {}, experiments = []
 	return {
 		version: PROJECT_VIEW_VERSION,
 		projectKey: runtime.projectKey,
+		branchId: runtime.branchId ?? null,
+		branchName: runtime.branchName ?? null,
 		workspaceRoot: runtime.workspaceRoot,
 		anchor,
 		briefState,
@@ -318,6 +323,7 @@ export function buildProjectView({ runtime, snapshot, git = {}, experiments = []
 		stateAmendment: snapshot.projectState?.amendment ?? null,
 		stateRevision,
 		projectRevision: snapshot.revision ?? 0,
+		branchId: snapshot.branchId ?? null,
 		freshness,
 		freshnessReasons,
 		currentTrack,
@@ -334,6 +340,7 @@ export function buildProjectView({ runtime, snapshot, git = {}, experiments = []
 			&& stateRouteStatus === "retired",
 		),
 		experiments: recentEvidence,
+		siblingBranches: Array.isArray(siblingBranches) ? siblingBranches.filter(Boolean).slice(0, 6) : [],
 		actions,
 		actionCount: liveActions.length,
 		generatedFrom: {
@@ -348,17 +355,58 @@ function bullets(items, formatter, empty) {
 	return items.length ? items.map((item) => `- ${formatter(item)}`) : [`- ${empty}`];
 }
 
+function formatArtifactPointer(artifact) {
+	if (typeof artifact === "string") return compact(artifact).slice(0, 200);
+	if (!artifact || typeof artifact !== "object") return "";
+	const name = compact(artifact.name).slice(0, 80);
+	const path = compact(artifact.path ?? artifact.url ?? artifact.uri).slice(0, 240);
+	const kind = compact(artifact.kind).slice(0, 40);
+	if (!name && !path) return "";
+	const label = name && path && name !== path ? `${name} (${path})` : (path || name);
+	return kind ? `${label} [${kind}]` : label;
+}
+
 function evidenceBrief(item) {
 	const checks = list(item.validityChecks, 2).map((check) => compact(check, 180)).join(" | ");
+	const artifacts = list(item.artifacts, 8).map(formatArtifactPointer).filter(Boolean).join("; ");
+	const originBranch = compact(item.origin?.branchName || item.origin?.branchId).slice(0, 80);
+	const originEvidence = compact(item.origin?.evidenceId).slice(0, 120);
 	return [
 		`- ${item.id} [${item.validityJudgment ?? "inconclusive"}] [${item.evidenceMode ?? "unspecified"}] [route=${item.routeStatus}] ${compact(item.question, 280)}`,
 		`  intervention: ${compact(item.intervention, 340) || "not recorded"}`,
 		`  observation: ${compact(item.observation, 440) || "not available in the bounded record"}`,
 		`  validity: ${checks || "no checks recorded"}`,
 		`  interpretation: ${compact(item.conclusion, 440) || "no conclusion recorded"}`,
+		artifacts ? `  artifacts: ${artifacts}` : undefined,
+		originBranch && originEvidence ? `  origin: ${originBranch}/${originEvidence}` : undefined,
 		item.nextStep ? `  next: ${compact(item.nextStep, 300)}` : undefined,
 		item.runId ? `  run: ${compact(item.runId, 180)}${item.runGitCommit ? ` @ ${compact(item.runGitCommit, 100)}` : ""}` : undefined,
 	].filter(Boolean);
+}
+
+function siblingBranchLines(siblingBranches, { lean = false } = {}) {
+	if (!Array.isArray(siblingBranches) || !siblingBranches.length) return [];
+	const limit = lean ? 4 : 6;
+	const selected = siblingBranches.slice(0, limit);
+	const lines = ["=== SIBLING BRANCHES (READ-ONLY PROJECT OVERVIEW) ==="];
+	for (const sibling of selected) {
+		const name = compact(sibling.branchName ?? sibling.branchId).slice(0, 80) || "unknown";
+		const cp = compact(sibling.latestCheckpointId).slice(0, 48);
+		const question = compact(sibling.currentQuestion).slice(0, lean ? 120 : 180);
+		const handoff = compact(sibling.latestHandoffSummary).slice(0, lean ? 140 : 200);
+		const summaryParts = [
+			question ? `question=${question}` : null,
+			handoff ? `handoff=${handoff}` : null,
+		].filter(Boolean);
+		const headerSuffix = cp ? ` [cp=${cp}]` : "";
+		lines.push(`- ${name}${headerSuffix}: ${summaryParts.join(" | ") || "no question or handoff recorded"}`);
+		const artifacts = list(sibling.artifacts, 4).map(formatArtifactPointer).filter(Boolean).join("; ");
+		if (artifacts) lines.push(`  artifacts: ${artifacts}`);
+	}
+	if (siblingBranches.length > selected.length) {
+		lines.push(`(${selected.length} of ${siblingBranches.length} active sibling branches shown; use research_branch_history with branch="*" for full overview)`);
+	}
+	return lines;
 }
 
 export function renderProjectBrief(view) {
@@ -368,6 +416,7 @@ export function renderProjectBrief(view) {
 		"<research_project_view>",
 		"Project Brief from the latest successful research compaction: enduring orientation, complemented by the frontier captured in this ProjectView. Later conversation and tool results carry subsequent progress.",
 		`Project: ${view.projectKey} · ${view.workspaceRoot}`,
+		...(view.branchId ? [`Research branch: ${view.branchName} (${view.branchId})`] : []),
 		`Brief boundary: Project revision ${view.briefRevision || "none"}`,
 	];
 	if (view.anchor) {
@@ -515,6 +564,7 @@ export function renderProjectViewDelta(view, options = {}) {
 	} else {
 		frontier.push("No structured current frontier is available yet.");
 	}
+	const siblings = siblingBranchLines(view.siblingBranches, { lean });
 	const footer = [
 		lean ? "This is a compact index, not complete evidence. Retrieve exact records and validity judgments before consequential decisions; /runtime view shows more detail." : undefined,
 		includeDirectedMessages
@@ -527,6 +577,7 @@ export function renderProjectViewDelta(view, options = {}) {
 		...header,
 		...progress,
 		...frontier,
+		...siblings,
 		...footer,
 	].filter(Boolean).join("\n");
 }

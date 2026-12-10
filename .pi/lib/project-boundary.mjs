@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { access, appendFile, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { getWslVersion } from "@anthropic-ai/sandbox-runtime";
@@ -13,6 +14,63 @@ export const PROJECT_BOUNDARY_PROFILE = "research_pi_project";
 export const CODEX_EXECUTOR_PROFILE = "research_pi_executor";
 export const CODEX_ADVISOR_PROFILE = "research_pi_advisor";
 export const CODEX_FULL_ACCESS_PROFILE = "research_pi_full_access";
+// Keep control sockets and OS sandbox exclusions on the original system temp
+// path when model-facing tools use the active project's temporary directory.
+export const SYSTEM_TMPDIR = process.env.RESEARCH_PI_SYSTEM_TMPDIR ?? tmpdir();
+
+export function projectTemporaryEnvironment(runtimeTmp) {
+	return { TMPDIR: runtimeTmp, TMP: runtimeTmp, TEMP: runtimeTmp, RESEARCH_PI_SYSTEM_TMPDIR: SYSTEM_TMPDIR };
+}
+
+export function projectSandboxSpawn(wrapped, runtime, options = {}) {
+	if ((options.platform ?? process.platform) !== "linux") return wrapped;
+	const argv = wrapped.argv.length === 3 && wrapped.argv[1] === "-c" ? parseAnalysisShellWords(wrapped.argv[2]) : null;
+	// sandbox-runtime 0.0.71 returns a quoted bwrap invocation on Linux. Spawn
+	// its argv directly, preserving the user script as one opaque argument.
+	if (!argv || basename(argv[0]) !== "bwrap" || argv.at(-4) !== "--" || argv.at(-2) !== "-c") {
+		throw new Error("Unexpected Linux sandbox wrapper; refusing to run outside the project boundary");
+	}
+	if (runtime.runtimeTmp && (!isWithinRoot(runtime.root, runtime.runtimeTmp) || resolve(runtime.runtimeTmp) === resolve(runtime.root))) {
+		throw new Error("Runtime temp must be a directory inside the project");
+	}
+	const separator = argv.length - 4;
+	const mounts = argv.slice(0, separator);
+	const result = [];
+	for (let index = 0; index < mounts.length; index += 1) {
+		result.push(mounts[index]);
+		if (mounts[index] === "--ro-bind" && mounts[index + 1] === runtime.root && mounts[index + 2] === runtime.root) {
+			result.push(mounts[++index], mounts[++index]);
+			// Restoring a read-only project under a hidden home otherwise covers
+			// its writable scratch bind. Rebind here, before credential masks.
+			if (runtime.runtimeTmp) result.push("--bind", runtime.runtimeTmp, runtime.runtimeTmp);
+		}
+	}
+	for (const socket of new Set(options.networkSockets ?? [])) {
+		if (!socket) continue;
+		if (!mounts.some((arg, index) => arg === "--bind" && mounts[index + 1] === socket && mounts[index + 2] === socket)) {
+			throw new Error("Sandbox proxy socket was not present in the generated mounts");
+		}
+		// The runtime binds proxy sockets before masking system temp. Restore
+		// only these exact sockets after the masks, leaving system temp hidden.
+		result.push("--bind", socket, socket);
+	}
+	return { ...wrapped, argv: [...result, ...argv.slice(separator)] };
+}
+
+export const LINUX_SANDBOX_INSTALL_HINT = "Linux/WSL2 sandbox dependencies: ripgrep, bubblewrap, socat. Ubuntu/Debian: sudo apt-get install ripgrep bubblewrap socat; Fedora: sudo dnf install ripgrep bubblewrap socat; Arch: sudo pacman -S ripgrep bubblewrap socat. Restart Research Pi from a shell whose PATH includes these tools.";
+
+export async function resolveSandboxDependencies({ platform = process.platform, ensureTool, onStatus } = {}) {
+	if (platform !== "linux") return {};
+	// Reuse Core's managed binary/download instead of requiring rg on PATH.
+	const resolveTool = ensureTool ?? (await import(new URL("./utils/tools-manager.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href)).ensureTool;
+	let detail;
+	const command = await resolveTool("rg", status => {
+		if (status.type === "warning") detail = status.message;
+		onStatus?.(status);
+	});
+	if (!command) throw new Error(`ripgrep (rg) is unavailable${detail ? `: ${detail}` : ""}.\n${LINUX_SANDBOX_INSTALL_HINT}`);
+	return { ripgrep: { command } };
+}
 
 export function assertWslFullAccess(fullAccess, wslVersion = getWslVersion()) {
 	if (fullAccess && wslVersion !== undefined) {
@@ -382,6 +440,31 @@ export async function resolveExecutablePath(command, options = {}) {
 	throw new Error(`Codex executable is unavailable or not executable: ${requested}`);
 }
 
+export function codexRuntimePolicy(runtimePolicy, codexBin) {
+	const policy = normalizeSystemRuntimePolicy(runtimePolicy);
+	const readRoots = new Set([...policy.readRoots, resolve(codexBin)]);
+	// npm's launcher re-execs a native binary, which may be in a hoisted
+	// platform package. Grant those code directories without opening $HOME.
+	let cursor = dirname(resolve(codexBin));
+	for (let depth = 0; depth < 8 && cursor !== dirname(cursor) && cursor !== homedir(); depth += 1, cursor = dirname(cursor)) {
+		const manifestPath = join(cursor, "package.json");
+		try {
+			const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+			if (manifest.name !== "@openai/codex" && !/^@openai\/codex-(linux|darwin|win32)-(x64|arm64)$/.test(manifest.name ?? "")) continue;
+			readRoots.add(cursor);
+			const require = createRequire(manifestPath);
+			for (const name of Object.keys(manifest.optionalDependencies ?? {})) {
+				if (!/^@openai\/codex-(linux|darwin|win32)-(x64|arm64)$/.test(name)) continue;
+				try { readRoots.add(dirname(require.resolve(`${name}/package.json`))); } catch { /* Other platforms need not be installed. */ }
+			}
+			break;
+		} catch {
+			// Standalone binaries need only the exact executable grant above.
+		}
+	}
+	return { ...policy, readRoots: [...readRoots] };
+}
+
 export async function readGitIdentity(cwd) {
 	const readValue = async (key) => {
 		try {
@@ -401,6 +484,10 @@ export async function readGitIdentity(cwd) {
 }
 
 function workspaceRules(access) {
+	// Scan credential-tree contents rather than inventing bind targets for
+	// absent children of Codex's own protected directories. Explicit missing
+	// .aws/credentials (or .aws itself) conflicts with its synthetic mounts.
+	const credentialPaths = [...new Set(CREDENTIAL_RELATIVE_PATHS.map((path) => path.startsWith(".pi/") ? path : `${path.split("/")[0]}/**`))];
 	return [
 		`"." = "${access}"`,
 		'".env" = "deny"',
@@ -408,14 +495,14 @@ function workspaceRules(access) {
 		'"**/.env" = "deny"',
 		'"**/.env.*" = "deny"',
 		...CREDENTIAL_BASENAMES.flatMap((name) => [`${JSON.stringify(name)} = "deny"`, `${JSON.stringify(`**/${name}`)} = "deny"`]),
-		...CREDENTIAL_RELATIVE_PATHS.map((path) => `${JSON.stringify(path)} = "deny"`),
+		...credentialPaths.map((path) => `${JSON.stringify(path)} = "deny"`),
 		'".git/hooks" = "read"',
 	].join(", ");
 }
 
 function temporaryDenyRules() {
-	const paths = new Set(["/tmp", "/private/tmp", tmpdir()]);
-	if (tmpdir().startsWith("/var/")) paths.add(`/private${tmpdir()}`);
+	const paths = new Set(["/tmp", "/private/tmp", SYSTEM_TMPDIR]);
+	if (SYSTEM_TMPDIR.startsWith("/var/")) paths.add(`/private${SYSTEM_TMPDIR}`);
 	return [...paths].map((path) => `${JSON.stringify(path)} = "deny"`).join(", ");
 }
 
@@ -445,15 +532,10 @@ function gitMetadataRoots(workspaceRoot) {
 function gitRules(workspaceRoot, access) {
 	const roots = gitMetadataRoots(workspaceRoot);
 	if (!roots.length) return "";
-	const writableGitPaths = roots.flatMap((gitPath) => [
-		gitPath,
-		...[
-			"COMMIT_EDITMSG", "FETCH_HEAD", "HEAD", "HEAD.lock", "MERGE_HEAD", "ORIG_HEAD", "config", "config.lock",
-			"index", "index.lock", "logs", "modules", "objects", "packed-refs", "packed-refs.lock", "refs", "research-pi", "rr-cache", "worktrees",
-		].map((name) => join(gitPath, name)),
-	]);
+	// File-level write roots make Codex scan for credential directories beneath
+	// regular files (e.g. packed-refs/.aws), which aborts its Linux mount setup.
 	return [
-		...writableGitPaths.map((path) => `${JSON.stringify(path)} = "${access}"`),
+		...roots.map((path) => `${JSON.stringify(path)} = "${access}"`),
 		...roots.map((gitPath) => `${JSON.stringify(join(gitPath, "hooks"))} = "read"`),
 	].join(", ");
 }
@@ -475,14 +557,18 @@ function filesystemBaseRules(workspaceRoot, access, runtimePolicy) {
 		.join(", ");
 }
 
-export function permissionProfileDefinition({ access = "write", workspaceRoot, runtimePolicy } = {}) {
+export function permissionProfileDefinition({ access = "write", workspaceRoot, runtimePolicy, runtimeTmp } = {}) {
 	if (access !== "read" && access !== "write") throw new Error(`Unsupported project access: ${access}`);
+	if (runtimeTmp && (!workspaceRoot || !isWithinRoot(workspaceRoot, runtimeTmp) || resolve(runtimeTmp) === resolve(workspaceRoot))) {
+		throw new Error("Runtime temp must be a directory inside the project");
+	}
 	return [
 		"{",
 		`description = "Research Pi project ${access} access boundary",`,
 		workspaceRoot ? `workspace_roots = { ${JSON.stringify(workspaceRoot)} = true },` : undefined,
 		"filesystem = {",
 		`${filesystemBaseRules(workspaceRoot, access, runtimePolicy)},`,
+		runtimeTmp ? `${JSON.stringify(runtimeTmp)} = "write",` : undefined,
 		`":workspace_roots" = { ${workspaceRules(access)} }`,
 		"},",
 		'network = { enabled = true, allow_local_binding = true, domains = { "*" = "allow" } }',
@@ -536,7 +622,7 @@ export function codexPermissionConfigArguments(mode, workspaceRoot, runtimeTmp, 
 		"-c",
 		`default_permissions=${JSON.stringify(profile)}`,
 		"-c",
-		`permissions.${profile}=${fullAccess ? fullAccessPermissionProfileDefinition() : permissionProfileDefinition({ access, workspaceRoot, runtimePolicy: normalizedRuntime })}`,
+		`permissions.${profile}=${fullAccess ? fullAccessPermissionProfileDefinition() : permissionProfileDefinition({ access, workspaceRoot, runtimePolicy: normalizedRuntime, runtimeTmp })}`,
 		"-c",
 		'shell_environment_policy.inherit="core"',
 		"-c",
@@ -556,15 +642,7 @@ export async function runCodexSandboxPreflight(options) {
 	const profile = codexPermissionProfile(mode, { fullAccess });
 	const cwd = resolve(options.cwd);
 	const runtimePolicy = normalizeSystemRuntimePolicy(options.runtimePolicy);
-	const permissionArgs = codexPermissionConfigArguments(
-		mode,
-		cwd,
-		options.runtimeTmp,
-		options.gitIdentity,
-		runtimePolicy,
-		{ fullAccess },
-	);
-	const commands = ["git --version >/dev/null"];
+	const commands = ["set -eu", "git --version >/dev/null"];
 	if (existsSync(join(cwd, ".git"))) {
 		commands.push("git status --porcelain=v1 --untracked-files=no >/dev/null");
 	}
@@ -582,11 +660,15 @@ export async function runCodexSandboxPreflight(options) {
 			'git -C "$probe" -c user.name="Research Pi Doctor" -c user.email="doctor@research-pi.invalid" commit -q -m "permission probe"',
 		);
 	}
+	if (mode === "advisor" && options.runtimeTmp) {
+		commands.push('probe=$(mktemp "$TMPDIR/advisor-preflight.XXXXXX")', 'trap \'rm -f "$probe"\' EXIT', 'printf "scratch probe\\n" > "$probe"', 'cat "$probe" >/dev/null');
+	}
 	commands.push('if command -v python3 >/dev/null 2>&1; then python3 --version >/dev/null; fi');
 	commands.push('printf "research-pi-codex-preflight=ok\\n"');
 	const environment = {
 		...sanitizeBoundaryEnvironment(options.environment ?? process.env),
 		...runtimePolicy.environment,
+		...(options.runtimeTmp ? projectTemporaryEnvironment(options.runtimeTmp) : {}),
 		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_OPTIONAL_LOCKS: "0",
@@ -596,6 +678,10 @@ export async function runCodexSandboxPreflight(options) {
 			cwd,
 			environment,
 		});
+		const executableRuntime = codexRuntimePolicy(runtimePolicy, codexBin);
+		const permissionArgs = codexPermissionConfigArguments(
+			mode, cwd, options.runtimeTmp, options.gitIdentity, executableRuntime, { fullAccess },
+		);
 		const selfProbe = await execFileAsync(
 			codexBin,
 			[
@@ -643,7 +729,7 @@ export async function runCodexSandboxPreflight(options) {
 			codexVersion: selfProbe.stdout.trim(),
 			stdout: stdout.trim(),
 			stderr: [selfProbe.stderr, stderr].filter(Boolean).join("\n").trim(),
-			runtimePolicy,
+			runtimePolicy: executableRuntime,
 		};
 	} catch (error) {
 		const detail = [error?.message, error?.stdout, error?.stderr].filter(Boolean).join("\n").slice(-12_000);
@@ -652,17 +738,17 @@ export async function runCodexSandboxPreflight(options) {
 }
 
 function canonicalTemporaryPaths() {
-	const paths = new Set(["/tmp", "/private/tmp", "/var/tmp", tmpdir()]);
-	if (tmpdir().startsWith("/var/")) paths.add(`/private${tmpdir()}`);
+	const paths = new Set(["/tmp", "/private/tmp", "/var/tmp", SYSTEM_TMPDIR]);
+	if (SYSTEM_TMPDIR.startsWith("/var/")) paths.add(`/private${SYSTEM_TMPDIR}`);
 	return [...paths];
 }
 
 function macOSXcrunCachePaths() {
 	if (process.platform !== "darwin") return [];
-	const paths = new Set([`${tmpdir()}/xcrun_db`, `${tmpdir()}/xcrun_db-*`]);
-	if (tmpdir().startsWith("/var/")) {
-		paths.add(`/private${tmpdir()}/xcrun_db`);
-		paths.add(`/private${tmpdir()}/xcrun_db-*`);
+	const paths = new Set([`${SYSTEM_TMPDIR}/xcrun_db`, `${SYSTEM_TMPDIR}/xcrun_db-*`]);
+	if (SYSTEM_TMPDIR.startsWith("/var/")) {
+		paths.add(`/private${SYSTEM_TMPDIR}/xcrun_db`);
+		paths.add(`/private${SYSTEM_TMPDIR}/xcrun_db-*`);
 	}
 	return [...paths];
 }
@@ -723,7 +809,7 @@ export function buildSandboxRuntimeConfig(root, environment = process.env, runti
 		network: {
 			allowedDomains: [],
 			deniedDomains: [],
-			strictAllowlist: access === "read",
+			strictAllowlist: false,
 			allowAllUnixSockets: false,
 			allowLocalBinding: true,
 		},
@@ -773,18 +859,7 @@ export async function resolveProjectRoot(root) {
 export async function prepareBoundaryRuntime(root) {
 	const canonicalRoot = await resolveProjectRoot(root);
 	assertWslWorkspaceBoundary(canonicalRoot);
-	let runtimeTmp;
-	try {
-		const gitDir = join(canonicalRoot, ".git");
-		if ((await stat(gitDir)).isDirectory()) {
-			runtimeTmp = await usableRuntimeCandidate(canonicalRoot, join(gitDir, "research-pi", "tmp"));
-		}
-	} catch {
-		// Non-Git repositories use a project-local fallback below.
-	}
-	if (!runtimeTmp) {
-		runtimeTmp = await usableRuntimeCandidate(canonicalRoot, join(canonicalRoot, ".pi", "research-pi-runtime", "tmp"));
-	}
+	const runtimeTmp = await usableRuntimeCandidate(canonicalRoot, join(canonicalRoot, "tmp", "pi"));
 	if (!runtimeTmp) throw new Error("Could not create a project-local runtime directory without crossing the project boundary");
 
 	return { root: canonicalRoot, runtimeTmp };
@@ -808,17 +883,18 @@ export async function ensureProjectLocalStateExcluded(root, options = {}) {
 		return { status: "not-git", changed: false, path: null };
 	}
 
-	try {
-		await execFileAsync("git", ["check-ignore", "-q", "--no-index", ".pi/research/experiments.jsonl"], {
-			cwd,
-			env: environment,
-			timeout: 5000,
-			maxBuffer: 4096,
-		});
-		return { status: "already-ignored", changed: false, path: null };
-	} catch (error) {
-		if (error?.code !== 1) throw error;
+	const missing = [];
+	for (const [probe, rule] of [[".pi/research/experiments.jsonl", "/.pi/"], ["tmp/pi/output.log", "/tmp/pi/"]]) {
+		try {
+			await execFileAsync("git", ["check-ignore", "-q", "--no-index", probe], {
+				cwd, env: environment, timeout: 5000, maxBuffer: 4096,
+			});
+		} catch (error) {
+			if (error?.code !== 1) throw error;
+			missing.push(rule);
+		}
 	}
+	if (!missing.length) return { status: "already-ignored", changed: false, path: null };
 
 	const { stdout } = await execFileAsync("git", ["rev-parse", "--git-path", "info/exclude"], {
 		cwd,
@@ -834,10 +910,7 @@ export async function ensureProjectLocalStateExcluded(root, options = {}) {
 		if (error?.code === "ENOENT") return "";
 		throw error;
 	});
-	if (current.split(/\r?\n/).some((line) => ["/.pi/", ".pi/", "/.pi", ".pi"].includes(line.trim()))) {
-		return { status: "already-excluded", changed: false, path: excludePath };
-	}
 	const prefix = current && !current.endsWith("\n") ? "\n" : "";
-	await appendFile(excludePath, `${prefix}# Research Pi local runtime state\n/.pi/\n`, { encoding: "utf8", mode: 0o600 });
+	await appendFile(excludePath, `${prefix}# Research Pi local runtime state\n${missing.join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
 	return { status: "added", changed: true, path: excludePath };
 }

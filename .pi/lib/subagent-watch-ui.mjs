@@ -3,6 +3,7 @@ import { AssistantMessageComponent, UserMessageComponent, CustomEditor, ToolExec
 import { join, resolve } from "node:path";
 import { createSubagentWatchClient, openSubagentTerminal, subagentWatchLabel, subagentWatchTranscript } from "./subagent-watch.mjs";
 import { HARNESS_ROOT } from "./codex-jobs.mjs";
+import { captureTerminalContext } from "./terminal-launcher.mjs";
 import { resolveResearchPiPaths } from "./runtime-paths.mjs";
 import { attachNativeTerminal } from "./native-terminal-client.mjs";
 import { selectModel } from "./model-picker.mjs";
@@ -59,9 +60,12 @@ export class SubagentWatchView {
 		if (text.trim() === "/back" || text.trim() === "/quit") { this.close(); return; }
 		this.sending = true;
 		try {
-			const match = text.trim().match(/^\/(ask|reply|steer)\s+([\s\S]+)$/);
-			if (text.trim().startsWith("/") && !match) throw new Error("Enter a message, /ask, /reply, /steer, or /back");
-			const receipt = await this.client.send(this.view.actor, match ? match[2] : text, match?.[1] ?? (this.view.job.status === "input_required" ? "reply" : "notify"));
+			const match = text.trim().match(/^\/(squeue|steer)\s+([\s\S]+)$/);
+			if (text.trim().startsWith("/") && !match) throw new Error("Enter a message, /squeue, /steer, or /back");
+			const answering = !match && (this.view.actor.needsUser || this.view.job.status === "input_required");
+			const steer = match?.[1] === "steer";
+			const receipt = await this.client.send(this.view.actor, match ? match[2] : text, steer ? "steer" : answering ? "reply" : "notify",
+				steer ? "steer" : answering ? undefined : "followUp");
 			this.setNotice(`Queued ${receipt.id}`, 8000);
 			this.editor.addToHistory(text); this.editor.setText(""); this.offset = 0;
 			await this.refresh();
@@ -152,7 +156,7 @@ export class SubagentWatchView {
 		const noticeLine = budget >= 6 && displayNotice ? [displayNotice] : [];
 		const shortcuts = budget >= 4 ? [width < 64
 			? `Enter send · ${agentCount > 1 ? "Tab agent · " : ""}Esc back`
-			: `Enter send · /ask /reply /steer · ${agentCount > 1 ? "Tab switch · " : ""}PgUp/Dn · Esc back`] : [];
+			: `Enter send · /squeue /steer · ${agentCount > 1 ? "Tab switch · " : ""}PgUp/Dn · Esc back`] : [];
 		const height = Math.max(0, budget - top.length - noticeLine.length - shortcuts.length - 1);
 		this.offset = Math.min(this.offset, Math.max(0, lines.length - height));
 		const end = Math.max(0, lines.length - this.offset);
@@ -192,11 +196,12 @@ export async function attachSubagentInUi(ctx, record) {
  });
 }
 
-export async function openTerminalFromLeader(ctx, options) {
+export async function openTerminalFromLeader(ctx, options, capturedAction) {
  return await ctx.ui.custom((tui, _theme, _keys, done) => {
+  const requestAction = capturedAction ?? tui.terminal.captureActionClient?.() ?? tui.terminal.requestAction?.bind(tui.terminal);
   setImmediate(async () => {
-   try { done(tui.terminal.requestAction
-    ? await tui.terminal.requestAction("open-subagent-terminal", options)
+   try { done(requestAction
+    ? await requestAction("open-subagent-terminal", options)
     : await openSubagentTerminal(options)); }
    catch (error) { done({ opened: false, error: error.message }); }
   });
@@ -206,18 +211,29 @@ export async function openTerminalFromLeader(ctx, options) {
 
 export async function openSubagentWatch(ctx, selector = "") {
  try {
+  const here = /(?:^|\s)--here(?:\s|$)/.test(selector);
+  selector = selector.replace(/(?:^|\s)--here(?=\s|$)/g, " ").trim();
   const paths = resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT });
   const client = await createSubagentWatchClient({ cwd: ctx.cwd, stateRoot: paths.stateRoot });
   if (!(await client.list()).length) { ctx.ui.notify("No subagent is registered in this workspace.", "info"); return; }
   selector ||= await chooseSubagentConversation(ctx, client);
   if (!selector) return;
-  const mode = await ctx.ui.select("Subagent terminal", ["Switch in this terminal", "Open a new terminal"]);
+  const capabilities = here ? {} : await ctx.ui.custom((tui, _theme, _keys, done) => {
+   const requestAction = tui.terminal.captureActionClient?.() ?? tui.terminal.requestAction?.bind(tui.terminal);
+   setImmediate(async () => {
+    try { done({ ...(requestAction ? await requestAction("terminal-capabilities", {}) : { provider: captureTerminalContext().provider }), requestAction }); }
+    catch { done({}); } // Older physical clients keep the existing chooser.
+   });
+   return { render: () => [], invalidate() {} };
+  });
+  const mode = here ? "Switch in this terminal" : capabilities.provider === "ghostty-ssh" ? "Open a new terminal"
+   : await ctx.ui.select("Subagent terminal", ["Switch in this terminal", "Open a new terminal"]);
   if (!mode) return;
   if (mode === "Open a new terminal") {
    const { actor } = await client.read(selector);
-   const result = await openTerminalFromLeader(ctx, { launcher: join(HARNESS_ROOT, "bin", "pi.mjs"), cwd: ctx.cwd, stateRoot: paths.stateRoot, actorId: actor.id });
-   ctx.ui.notify(result.opened ? "Subagent terminal opened. The Leader continues here."
-    : `${result.error ?? "Could not open a terminal automatically."}${result.command ? `\nRun this in a new integrated terminal:\n${result.command}` : ""}`, result.opened ? "info" : "warning");
+   const result = await openTerminalFromLeader(ctx, { launcher: join(HARNESS_ROOT, "bin", "pi.mjs"), cwd: ctx.cwd, stateRoot: paths.stateRoot, actorId: actor.id }, capabilities.requestAction);
+   ctx.ui.notify(result.opened ? `Subagent terminal opened${result.appName ? ` in ${result.appName}` : ""}.`
+    : `${result.error ?? "Could not open a terminal automatically."}${result.command ? `\nRun this in another terminal in the same application, or choose “Switch in this terminal”:\n${result.command}` : ""}`, result.opened ? "info" : "warning");
    return;
   }
   while (selector) {

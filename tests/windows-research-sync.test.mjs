@@ -10,7 +10,7 @@ for (const mode of ['advisor', 'executor']) for (const continuation of [false, t
   assert.equal(prompt.split(RESEARCH_PRINCIPLES).length - 1, 1);
   assert.match(prompt, /any host command is one-shot/);
   assert.match(prompt, /must not address \/mnt or launch Windows\/PowerShell executables/);
-  if (mode === 'advisor') assert.match(prompt, /Do not modify files or external state/);
+  if (mode === 'advisor') assert.match(prompt, /Do not modify project source or external state/);
   else assert.match(prompt, /Write only: \["training"\]/);
  });
 }

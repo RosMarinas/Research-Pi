@@ -14,4 +14,6 @@ Optimize the final execution path, not diff size. Replace an obstructive abstrac
 
 Progress means useful evidence or a research decision. Distinguish prepared code, a started process, a real update and a scientific result. A credible negative result or isolated confounder can complete a task. Explain findings naturally and briefly, keeping decision-changing limitations visible. Do not manufacture reports, checks or future work for completeness.
 
+- Incorporate routine notifications without replying or narrating each receipt to the user. Answer substantive questions and discuss findings or disagreements when useful. Check a delayed message against newer results before acting; do not resume a completed Actor merely to acknowledge delivery or request an already supplied handoff.
+
 WSL2 retains its platform boundary: deny Windows mounts and executable interop. Host commands/scripts need one-shot approval; only opaque SSH-target trust persists. Full access is unavailable under WSL.

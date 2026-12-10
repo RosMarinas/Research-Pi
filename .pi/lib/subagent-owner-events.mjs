@@ -1,3 +1,4 @@
+import { createTextPreview, displayMessage } from "./acp-display-message.mjs";
 // The owner needs deltas and lifecycle, never a cumulative assistant snapshot
 // per token. Full conversation state remains in the owning native session.
 export function projectOwnerEvent(event) {
@@ -19,6 +20,7 @@ export function projectOwnerEvent(event) {
 // Tool output is a replaceable snapshot. Keep only the newest snapshot per
 // call in a 100ms window; lifecycle boundaries flush pending updates in order.
 export function createOwnerEventWriter(send) {
+ const previewText = createTextPreview();
  const pending = new Map(); let timer;
  const flush = () => {
   clearTimeout(timer); timer = undefined;
@@ -27,7 +29,11 @@ export function createOwnerEventWriter(send) {
  };
  return {
   append(event) {
-   const projected = projectOwnerEvent(event); if (!projected) return;
+   const delta = previewText(event);
+   if (delta) send({type:"message_update", assistantMessageEvent:{type:"text_delta", delta}});
+   if (event.assistantMessageEvent?.type === "text_delta") return;
+   const projected = projectOwnerEvent(event.type === "message_end" ? {...event, message:displayMessage(event.message)} : event);
+   if (!projected) return;
    if (event.type === 'tool_execution_update' && event.toolCallId) {
     pending.set(event.toolCallId, projected);
     if (!timer) { timer = setTimeout(flush, 100); timer.unref(); }

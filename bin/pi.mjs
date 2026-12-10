@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { formatBoundaryDoctor, runBoundaryDoctor } from "../.pi/lib/boundary-doctor.mjs";
+import { formatBoundaryDoctor, runBoundaryDoctorProcess } from "../.pi/lib/boundary-doctor.mjs";
+import { prepareAntigravityAcpProvider } from "../.pi/lib/antigravity-acp-provider.mjs";
 import {
 	ensureResearchPiConfig,
 	researchPiCredentialEnvironmentNames,
@@ -21,18 +22,15 @@ import {
 	readCodexAnalysisContext,
 } from "../.pi/lib/research-analysis-bridge.mjs";
 import { resolveResearchPiPaths } from "../.pi/lib/runtime-paths.mjs";
+import { getWslVersion } from "@anthropic-ai/sandbox-runtime";
 import { assertWslFullAccess } from "../.pi/lib/project-boundary.mjs";
 import { parseWebOptions } from "../.pi/lib/web-launcher.mjs";
-import { researchPiExtensions } from "../.pi/lib/research-extensions.mjs";
+import { researchPiExtensions, providerExtensionPaths } from "../.pi/lib/research-extensions.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const paths = resolveResearchPiPaths({ harnessRoot: packageRoot });
 const packageJson = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
 const coreVersion = String(packageJson.dependencies?.["@earendil-works/pi-coding-agent"] ?? "").replace(/^[^0-9]*/, "");
-
-// Conversations, traces, memory indexes, and capability receipts are private
-// even in development mode. The child Pi process inherits this umask.
-process.umask(0o077);
 
 function parseCredentialFile(path) {
 	if (!existsSync(path)) return {};
@@ -113,20 +111,22 @@ function loadConfigurationEnvironment() {
 	}
 }
 
-function takeResearchOptions(argv, config) {
+export function takeResearchOptions(argv, config) {
 	const args = [...argv];
 	let sessionMode;
-	let fullAccess = process.env.RESEARCH_PI_FULL_ACCESS === "1";
-	const fullAccessIndex = args.indexOf("--full-access");
-	if (fullAccessIndex >= 0) {
-		fullAccess = true;
-		args.splice(fullAccessIndex, 1);
+	let fullAccess = getWslVersion() === undefined ? process.env.RESEARCH_PI_FULL_ACCESS !== "0" : process.env.RESEARCH_PI_FULL_ACCESS === "1";
+	for (let index = 0; index < args.length;) {
+		if (args[index] === "--full-access" || args[index] === "--no-full-access") {
+			fullAccess = args[index] === "--full-access";
+			args.splice(index, 1);
+		} else index++;
 	}
 	assertWslFullAccess(fullAccess);
 	const analysisIndex = args.indexOf("--analysis");
 	if (analysisIndex >= 0) {
 		sessionMode = "analysis";
 		args.splice(analysisIndex, 1);
+		fullAccess = false;
 	}
 	let workspace = process.env.PI_RESEARCH_WORKSPACE ?? process.cwd();
 	const index = args.indexOf("--workspace");
@@ -175,7 +175,7 @@ async function configCommand(argv) {
 		if (mode === undefined) { process.stdout.write(JSON.stringify(config.ui.web, null, 2) + "\n"); return; }
 		if (!["off", "local", "tailscale"].includes(mode)) throw new Error("Usage: pi config web [off|local|tailscale]");
 		writeResearchPiConfig(paths.configPath, { ...config, ui: { ...config.ui, web: { ...config.ui.web, mode } } });
-		process.stdout.write("Web default: " + mode + ". Applies when starting pi; --no-web disables it for one launch.\n");
+		process.stdout.write("Web Hub auto-launch default: " + mode + ". Applies when starting pi; --no-web skips Web Hub for one launch.\n");
 		return;
 	}
 	if (action === "context") {
@@ -230,20 +230,27 @@ async function analysisCommand(argv) {
 	throw new Error("Usage: pi analysis [context|send <message>]");
 }
 
-function restartSessionArgs(args, sessionId, { emptyUnpersistedSession = false } = {}) {
+export function usesResidentRuntime(argv) {
+	const directMode = argv.some(arg => ["--mode", "--print", "-p", "--version", "--help", "-h"].includes(arg) || arg.startsWith("--mode="));
+	const noResident = argv.includes("--no-resident-runtime");
+	if (noResident && argv.includes("--resident-runtime")) throw new Error("Choose --resident-runtime or --no-resident-runtime");
+	return !directMode && !noResident;
+}
+
+export function restartSessionArgs(args, sessionId, { emptyUnpersistedSession = false } = {}) {
 	const selectsSession = args.some(arg => ["--session", "--session-id", "--resume", "-r", "--continue", "-c", "--fork", "--no-session"].includes(arg));
 	return selectsSession || emptyUnpersistedSession ? [...args] : [...args, ...(sessionId ? ["--session", sessionId] : ["--continue"])];
 }
 
 async function spawnCore(argv, { background = false } = {}) {
-	let nativeRuntime = argv.includes("--resident-runtime");
-	argv = argv.filter(arg => arg !== "--resident-runtime");
+	const nativeRuntime = usesResidentRuntime(argv);
+	const directMode = argv.some(arg => ["--mode", "--print", "-p", "--version", "--help", "-h"].includes(arg) || arg.startsWith("--mode="));
+	argv = argv.filter(arg => !["--resident-runtime", "--no-resident-runtime"].includes(arg));
 	const baseConfig = prepareConfig();
-	if (background && baseConfig.ui.web.mode === "off" && !argv.includes("--no-web") && !argv.includes("--web-tailscale") && !argv.includes("--web")) argv = [...argv, "--web"];
-	const web = parseWebOptions(argv, baseConfig.ui.web, { interactive: background || Boolean(process.stdin.isTTY && process.stdout.isTTY) });
+	const web = parseWebOptions(argv, baseConfig.ui.web, { interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY) });
 	const { workspace, args: userArgs, config, sessionMode, fullAccess } = takeResearchOptions(web.args, baseConfig);
 	if (web.enabled && userArgs.some((arg) => ["--mode", "--print", "-p"].includes(arg) || arg.startsWith("--mode="))) throw new Error("--web requires interactive TUI mode");
-	if (background && !web.enabled && !nativeRuntime) throw new Error("Background launch requires a resident Runtime or Web mode");
+	if (background && !nativeRuntime) throw new Error("Background launch requires resident Runtime mode");
 	writeResearchPiAgentConfig(paths.agentDir, config, { coreVersion });
 	if (!existsSync(workspace)) throw new Error(`Research workspace does not exist: ${workspace}`);
 	loadConfigurationEnvironment();
@@ -253,6 +260,13 @@ async function spawnCore(argv, { background = false } = {}) {
 	const deepSeekSearchEnabled = informational ? false : researchPiDeepSeekSearchEnabled(config, process.env);
 	const coreCli = join(packageRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 	if (!existsSync(coreCli)) throw new Error(`Pinned Pi core is missing: ${coreCli}`);
+	prepareAntigravityAcpProvider(join(paths.agentDir, "npm", "node_modules", "pi-antigravity-acp-provider"));
+	const providerPaths = providerExtensionPaths(config);
+	for (const entry of providerPaths) {
+		if (entry.endsWith("/pi-antigravity-acp-provider/extensions/index.ts")) {
+			prepareAntigravityAcpProvider(dirname(dirname(entry)));
+		}
+	}
 
 	process.env.PI_CODING_AGENT_DIR = paths.agentDir;
 	process.env.RESEARCH_PI_CONFIG_DIR = paths.configRoot;
@@ -260,11 +274,12 @@ async function spawnCore(argv, { background = false } = {}) {
 	process.env.RESEARCH_PI_SESSION_DIR = paths.sessionDir;
 	process.env.RESEARCH_PI_HARNESS_ROOT = packageRoot;
 	process.env.RESEARCH_PI_CORE_CLI = coreCli;
-	if (sessionMode === "analysis") process.env.RESEARCH_PI_INITIAL_SESSION_MODE = "analysis";
-	if (fullAccess) process.env.RESEARCH_PI_FULL_ACCESS = "1";
+	process.env.RESEARCH_PI_INITIAL_SESSION_MODE = sessionMode === "analysis" ? "analysis" : "project";
+	process.env.RESEARCH_PI_FULL_ACCESS = fullAccess ? "1" : "0";
 	if (process.env.RESEARCH_PI_TRACE === "1") process.env.PI_TRACE_DIR = paths.traceDir;
 
-	const args = ["--no-skills", "--no-extensions", "--no-themes"];
+	// Extensions from settings packages stay enabled so installed providers (e.g. pi-antigravity-acp-provider) load.
+	const args = ["--no-skills", "--no-themes"];
 	// A shared, resizable terminal needs an application-owned scroll viewport.
 	if (web.enabled && !userArgs.includes("--tui-mode")) args.push("--tui-mode", "fullscreen");
 	const skillPaths = [
@@ -288,38 +303,59 @@ async function spawnCore(argv, { background = false } = {}) {
 		anchor: process.env.RESEARCH_PI_DEEPSEEK_ANCHOR === "1" || userArgs.some((arg) => arg === "--v4-pro-anchor" || arg.startsWith("--v4-pro-anchor=")),
 		trace: process.env.RESEARCH_PI_TRACE === "1",
 	})) args.push("--extension", extension);
+	for (const extension of providerPaths) args.push("--extension", extension);
 	args.push(...userArgs);
 
-	if (!informational && !nativeRuntime) {
+	if (!informational && !nativeRuntime && web.enabled) {
+		throw new Error("Web Hub requires resident Runtime mode; remove --no-resident-runtime or pass --no-web");
+	}
+	if (!informational && !nativeRuntime && !directMode) {
 		const { findNativeRuntime } = await import("../.pi/lib/native-runtime-launcher.mjs");
-		if (await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis")) nativeRuntime = true;
+		if (await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis")) throw new Error("A Runtime already owns this workspace; use pi to attach or pi stop before standalone mode");
 	}
 	if (!informational && nativeRuntime) {
 		if (userArgs.some(arg => ["--mode", "--print", "-p"].includes(arg) || arg.startsWith("--mode="))) throw new Error("Resident native presentation supports interactive mode; print/RPC require a separate invocation without an active native Host");
 		const { launchNativeRuntime } = await import("../.pi/lib/native-runtime-launcher.mjs");
-		await launchNativeRuntime({ stateRoot: paths.stateRoot, agentDir: paths.agentDir, sessionDir: paths.sessionDir,
-			cwd: workspace, args, packageRoot, env: process.env, web, background,
-			analysis: sessionMode === "analysis", hasSessionOptions: userArgs.length > 0 || argv.includes("--full-access") });
-		return;
-	}
-	if (web.enabled && !informational) {
-		if (web.persistent || background) {
-			if (!background && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new Error("Use pi web start to launch a resident Pi without an interactive terminal");
-			const { ensureResidentWeb } = await import("../.pi/lib/web-resident.mjs");
-			const record = await ensureResidentWeb({ stateRoot: paths.stateRoot, cwd: workspace, env: process.env, packageRoot,
-				executable: process.execPath, args: [coreCli, ...args], options: web,
-				hasSessionOptions: userArgs.length > 0 || argv.includes("--analysis") || argv.includes("--full-access") });
-			printWebRecord(record);
-			if (!background) {
-				process.stderr.write("Ctrl+] detaches this terminal; Pi and Web stay running. Use pi web stop to stop the service.\n");
-				const { attachResidentTerminal } = await import("../.pi/lib/web-terminal.mjs");
-				await attachResidentTerminal(record);
+		const record = await launchNativeRuntime({
+			stateRoot: paths.stateRoot,
+			agentDir: paths.agentDir,
+			sessionDir: paths.sessionDir,
+			cwd: workspace,
+			args,
+			packageRoot,
+			env: process.env,
+			background: true,
+			analysis: sessionMode === "analysis",
+			hasSessionOptions: userArgs.length > 0 || argv.some(arg => ["--full-access", "--no-full-access"].includes(arg)),
+		});
+		if (web.enabled) {
+			try {
+				const { ensureWebHub } = await import("../web/ui-cli.mjs");
+				const hub = await ensureWebHub({
+					stateRoot: paths.stateRoot,
+					installRoot: packageRoot,
+					port: web.port > 0 ? web.port : 8174,
+					tailscale: web.tailscale,
+					httpsPort: web.httpsPort,
+					autoHttpsPort: web.autoHttpsPort,
+					preferExisting: true,
+					quiet: true,
+				});
+				if (hub?.state?.localUrl) {
+					process.stderr.write(`Research Pi Web Hub: ${hub.state.localUrl}\n`);
+					if (hub.tailscaleAccessUrl) {
+						process.stderr.write(`Research Pi Tailscale Web: ${hub.tailscaleAccessUrl}\n`);
+					}
+				}
+			} catch (error) {
+				process.stderr.write(`Research Pi Web Hub unavailable: ${error instanceof Error ? error.message : String(error)}\n`);
 			}
-			return;
 		}
-		const { launchResearchWeb } = await import("../.pi/lib/web-launcher.mjs");
-		process.exitCode = await launchResearchWeb({ executable: process.execPath, args: [coreCli, ...args], cwd: workspace, env: process.env, packageRoot, options: web });
-		return;
+		if (!background) {
+			const { attachResidentTerminal } = await import("../.pi/lib/web-terminal.mjs");
+			await attachResidentTerminal(record);
+		}
+		return record;
 	}
 
 	await new Promise((resolveRun, rejectRun) => {
@@ -337,72 +373,224 @@ async function spawnCore(argv, { background = false } = {}) {
 	});
 }
 
-function printWebRecord(record) {
-	process.stdout.write(`Research Pi Web: ${record.url}\nWorkspace: ${record.state?.cwd ?? record.cwd}\nProcess: ${record.pid}\nState: ${record.state?.ready ? record.state.idle ? "idle" : "running" : "starting"}\n`);
-}
-
-async function webCommand(argv) {
-	const action = argv[0] ?? "status";
-	if (action === "start") return await spawnCore(argv.slice(1), { background: true });
-	if (!["status", "stop"].includes(action)) throw new Error("Usage: pi web [start|status|stop] [--workspace <path>]");
-	const { workspace, args, sessionMode } = takeResearchOptions(argv.slice(1), {});
-	if (args.some((arg) => arg !== "--json")) throw new Error("Usage: pi web [status|stop] [--workspace <path>] [--json]");
-	const { findNativeRuntime, stopNativeGateway } = await import("../.pi/lib/native-runtime-launcher.mjs");
-	const native = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
-	if (native) {
-		if (action === "stop") { await stopNativeGateway(native); process.stdout.write("Stopped Web gateway; Native Runtime continues running\n"); }
-		else if (args.includes("--json")) process.stdout.write(JSON.stringify(native, null, 2) + "\n");
-		else if (native.url) printWebRecord(native);
-		else process.stdout.write("Native Runtime is running without a Web gateway\n");
+async function psCommand(argv) {
+	const jsonOutput = argv.includes("--json");
+	const { listNativeRuntimes } = await import("../.pi/lib/native-runtime-launcher.mjs");
+	const { isPidAlive, persistentUiToken, readUiState } = await import("../web/ui-auth.mjs");
+	const hosts = await listNativeRuntimes(paths.stateRoot);
+	const uiState = await readUiState(paths.stateRoot);
+	const webRunning = Boolean(uiState && isPidAlive(uiState.pid));
+	const tailscaleAccessUrl =
+		webRunning && uiState.tailscaleUrl
+			? `${uiState.tailscaleUrl}/#token=${await persistentUiToken(paths.stateRoot).catch(() => "")}`
+			: null;
+	const payload = {
+		webHub: webRunning
+			? { pid: uiState.pid, mode: uiState.mode, localUrl: uiState.localUrl, tailscaleAccessUrl }
+			: null,
+		hosts: hosts.map((h) => ({
+			id: h.id,
+			pid: h.pid,
+			cwd: h.cwd,
+			ready: Boolean(h.state?.ready),
+			idle: Boolean(h.state?.idle),
+			unavailable: Boolean(h.state?.unavailable),
+			sessionId: h.state?.sessionId ?? null,
+			model: h.state?.model ?? null,
+		})),
+	};
+	if (jsonOutput) {
+		process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
 		return;
 	}
-	const { findResidentWeb, stopResidentWeb } = await import("../.pi/lib/web-resident.mjs");
-	const record = await findResidentWeb(paths.stateRoot, workspace);
-	if (action === "stop" && record) { await stopResidentWeb(record); process.stdout.write("Stopped resident Pi for " + workspace + "\n"); return; }
-	if (args.includes("--json")) process.stdout.write(JSON.stringify(record, null, 2) + "\n");
-	else if (record) printWebRecord(record);
-	else process.stdout.write("No resident Pi for " + workspace + "\n");
+	process.stdout.write(
+		webRunning
+			? `Web Hub: running (${uiState.mode}, PID ${uiState.pid}) · ${uiState.localUrl}\n`
+			: "Web Hub: stopped (run 'pi web start' to start)\n",
+	);
+	if (!hosts.length) {
+		process.stdout.write("Runtime Hosts: none running\n");
+		return;
+	}
+	process.stdout.write(`Runtime Hosts (${hosts.length}):\n`);
+	for (const h of hosts) {
+		const stateTag = h.state?.unavailable
+			? "unavailable"
+			: !h.state?.ready
+				? "starting"
+				: h.state.idle
+					? "idle"
+					: "running";
+		const modelTag = h.state?.model?.id ? ` · ${h.state.model.id}` : "";
+		process.stdout.write(`  PID ${h.pid}\t${stateTag}\t${h.cwd}${modelTag}\n`);
+	}
+}
+
+async function statusCommand(argv) {
+	const jsonOutput = argv.includes("--json");
+	const filtered = argv.filter((a) => a !== "--json");
+	const { workspace, sessionMode } = takeResearchOptions(filtered, prepareConfig());
+	const { findNativeRuntime } = await import("../.pi/lib/native-runtime-launcher.mjs");
+	const { isPidAlive, persistentUiToken, readUiState } = await import("../web/ui-auth.mjs");
+	const host = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
+	const uiState = await readUiState(paths.stateRoot);
+	const webRunning = Boolean(uiState && isPidAlive(uiState.pid));
+	const tailscaleAccessUrl =
+		webRunning && uiState.tailscaleUrl
+			? `${uiState.tailscaleUrl}/#token=${await persistentUiToken(paths.stateRoot).catch(() => "")}`
+			: null;
+	if (jsonOutput) {
+		process.stdout.write(
+			JSON.stringify(
+				{
+					workspace,
+					host: host ? { pid: host.pid, cwd: host.cwd, state: host.state } : null,
+					webHub: webRunning
+						? { pid: uiState.pid, mode: uiState.mode, localUrl: uiState.localUrl, tailscaleAccessUrl }
+						: null,
+				},
+				null,
+				2,
+			) + "\n",
+		);
+		return;
+	}
+	if (host) {
+		const stateTag = host.state?.ready ? (host.state.idle ? "idle" : "running") : "starting";
+		process.stdout.write(`Runtime Host: ${stateTag} (PID ${host.pid}) · ${host.cwd}\n`);
+	} else {
+		process.stdout.write(`Runtime Host: stopped · ${workspace}\n`);
+	}
+	process.stdout.write(
+		webRunning
+			? `Web Hub: running (${uiState.mode}, PID ${uiState.pid}) · ${uiState.localUrl}\n`
+			: "Web Hub: stopped\n",
+	);
+	if (tailscaleAccessUrl) process.stdout.write(`Tailscale URL: ${tailscaleAccessUrl}\n`);
+}
+
+async function openCommand(argv) {
+	const tailscale = argv.includes("--tailscale");
+	const noBrowser = argv.includes("--no-browser");
+	const cleaned = argv.filter((a) => !["--tailscale", "--no-browser"].includes(a));
+	const config = prepareConfig();
+	const record = await spawnCore([...cleaned, "--no-web"], { background: true });
+	const { ensureWebHub } = await import("../web/ui-cli.mjs");
+	const hub = await ensureWebHub({
+		stateRoot: paths.stateRoot,
+		installRoot: packageRoot,
+		port: config.ui.web.port > 0 ? config.ui.web.port : 8174,
+		tailscale: tailscale || config.ui.web.mode === "tailscale",
+		httpsPort: config.ui.web.httpsPort > 0 ? config.ui.web.httpsPort : 8443,
+		autoHttpsPort: true,
+		preferExisting: true,
+		quiet: true,
+		open: !noBrowser,
+	});
+	process.stdout.write(`Runtime Host: running (PID ${record.pid}) · ${record.cwd}\n`);
+	process.stdout.write(`Web Hub: ${hub.state.localUrl}\n`);
+	if (hub.tailscaleAccessUrl) process.stdout.write(`Tailscale URL: ${hub.tailscaleAccessUrl}\n`);
+}
+
+async function stopOrRestartHosts(mode, argv) {
+	const all = argv.includes("--all");
+	const rawArgs = argv.filter((a) => !["--background", "--all"].includes(a));
+	const { findNativeRuntime, listNativeRuntimes, stopNativeRuntime } = await import("../.pi/lib/native-runtime-launcher.mjs");
+	if (all) {
+		if (rawArgs.includes("--workspace")) throw new Error("Choose either --all or --workspace");
+		const hosts = await listNativeRuntimes(paths.stateRoot);
+		if (!hosts.length) {
+			process.stdout.write("No Runtime Hosts running\n");
+			return;
+		}
+		for (const host of hosts) {
+			const sessionId = host.state?.sessionId;
+			const emptyUnpersisted = host.state?.emptyUnpersistedSession === true;
+			await stopNativeRuntime(host);
+			if (mode === "stop") {
+				process.stdout.write(`Stopped Research Pi for ${host.cwd}\n`);
+			} else {
+				const hostFlags = [...rawArgs, ...(host.id.endsWith("-analysis") ? ["--analysis"] : [])];
+				await spawnCore(
+					restartSessionArgs(["--workspace", host.cwd, "--no-web", ...hostFlags], sessionId, { emptyUnpersistedSession: emptyUnpersisted }),
+					{ background: true },
+				);
+				process.stdout.write(`Restarted Research Pi for ${host.cwd}\n`);
+			}
+		}
+		return;
+	}
+	if (mode === "restart" && !usesResidentRuntime(rawArgs)) {
+		throw new Error("pi restart requires resident interactive mode; use pi stop followed by a standalone invocation instead");
+	}
+	const { workspace, sessionMode } = takeResearchOptions(rawArgs, prepareConfig());
+	const record = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
+	const sessionId = record?.state?.sessionId;
+	if (record) await stopNativeRuntime(record);
+	else {
+		const { findResidentWeb, stopResidentWeb } = await import("../.pi/lib/web-resident.mjs");
+		const legacy = await findResidentWeb(paths.stateRoot, workspace);
+		if (legacy) await stopResidentWeb(legacy);
+	}
+	if (mode === "stop") {
+		process.stdout.write(`Stopped Research Pi for ${workspace}\n`);
+		return;
+	}
+	return spawnCore(
+		restartSessionArgs(rawArgs, sessionId, { emptyUnpersistedSession: record?.state?.emptyUnpersistedSession === true }),
+		{ background: argv.includes("--background") || !(process.stdin.isTTY && process.stdout.isTTY) },
+	);
+}
+
+async function branchCommand(argv) {
+	const { runResearchBranchCommand, formatResearchBranchCommand } = await import("../.pi/lib/research-branch-cli.mjs");
+	process.stdout.write(formatResearchBranchCommand(await runResearchBranchCommand(argv, { stateRoot: paths.stateRoot })));
 }
 
 async function main() {
+	process.umask(0o077);
 	const argv = process.argv.slice(2);
 	if (argv[0] === "restart" || argv[0] === "stop") {
-		const args = argv.slice(1).filter(arg => arg !== "--background");
-		if (argv[0] === "restart" && args.some(arg => ["--mode", "--print", "-p", "--version", "--help", "-h"].includes(arg) || arg.startsWith("--mode="))) throw new Error("pi restart requires resident interactive mode");
-		const { workspace, sessionMode } = takeResearchOptions(args, prepareConfig());
-		const { findNativeRuntime, stopNativeRuntime } = await import("../.pi/lib/native-runtime-launcher.mjs");
-		const record = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
-		const sessionId = record?.state?.sessionId;
-		if (record) await stopNativeRuntime(record);
-		else {
-			const { findResidentWeb, stopResidentWeb } = await import("../.pi/lib/web-resident.mjs");
-			const legacy = await findResidentWeb(paths.stateRoot, workspace);
-			if (legacy) await stopResidentWeb(legacy);
-		}
-		if (argv[0] === "stop") { process.stdout.write(`Stopped Research Pi for ${workspace}\n`); return; }
-		return spawnCore([...restartSessionArgs(args, sessionId, { emptyUnpersistedSession: record?.state?.emptyUnpersistedSession === true }), "--resident-runtime"], { background: argv.includes("--background") || !(process.stdin.isTTY && process.stdout.isTTY) });
+		return await stopOrRestartHosts(argv[0], argv.slice(1));
 	}
-	if (argv[0] === "web") return await webCommand(argv.slice(1));
+	if (argv[0] === "open") return await openCommand(argv.slice(1));
+	if (argv[0] === "ps") return await psCommand(argv.slice(1));
+	if (argv[0] === "status") return await statusCommand(argv.slice(1));
+	if (argv[0] === "mcp") {
+		const { serveResearchMcp } = await import("../.pi/lib/research-mcp-server.mjs");
+		return serveResearchMcp(packageJson.version);
+	}
+	if (argv[0] === "branch") return await branchCommand(argv.slice(1));
+	if (argv[0] === "web") {
+		const { runWebCommand } = await import("../web/ui-cli.mjs");
+		return await runWebCommand(argv.slice(1), {
+			stateRoot: paths.stateRoot,
+			installRoot: packageRoot,
+			webDefaults: prepareConfig().ui.web,
+		});
+	}
 	if (argv[0] === "watch") {
 		const { runSubagentWatch } = await import("../.pi/lib/subagent-watch-ui.mjs");
 		return await runSubagentWatch(argv.slice(1), paths);
 	}
 	if (argv[0] === "setup") return setup();
 	if (argv[0] === "config") return configCommand(argv.slice(1));
-	if (argv[0] === "native-runtime") {
+	if (argv[0] === "runtime") {
 		const action = argv[1] ?? "status";
-		if (action === "start") return spawnCore([...argv.slice(2), "--resident-runtime"], { background: true });
-		const { workspace, sessionMode } = takeResearchOptions(argv.slice(2), prepareConfig());
-		const { findNativeRuntime, stopNativeGateway } = await import("../.pi/lib/native-runtime-launcher.mjs");
-		const { residentRequest, attachResidentTerminal } = await import("../.pi/lib/web-terminal.mjs");
-		const record = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
-		if (!record) { process.stdout.write("No native Runtime Host running\n"); return; }
-		if (action === "stop") { await stopNativeGateway(record); await residentRequest(record, "stop"); }
-		else if (action === "web-stop") await stopNativeGateway(record);
-		else if (action === "attach") await attachResidentTerminal(record);
-		else if (action === "status") process.stdout.write(JSON.stringify({ pid: record.pid, cwd: record.cwd, state: record.state, web: Boolean(record.url) }, null, 2) + "\n");
-		else throw new Error("Usage: pi native-runtime [start|attach|status|web-stop|stop]");
-		return;
+		const rest = argv.slice(2);
+		if (action === "ls") return await psCommand(rest);
+		if (action === "start") return spawnCore([...rest, "--no-web", "--resident-runtime"], { background: true });
+		if (action === "stop" || action === "restart") return await stopOrRestartHosts(action, rest);
+		if (action === "status") return await statusCommand(rest);
+		if (action === "attach") {
+			const { workspace, sessionMode } = takeResearchOptions(rest, prepareConfig());
+			const { findNativeRuntime } = await import("../.pi/lib/native-runtime-launcher.mjs");
+			const { attachResidentTerminal } = await import("../.pi/lib/web-terminal.mjs");
+			const record = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
+			if (!record) { process.stdout.write("No Runtime Host running\n"); return; }
+			return await attachResidentTerminal(record);
+		}
+		throw new Error("Usage: pi runtime [ls|start|attach|status|restart|stop] [--workspace <path>] [--all]");
 	}
 	if (argv[0] === "analysis") return analysisCommand(argv.slice(1));
 	if (argv[0] === "paths") {
@@ -414,7 +602,7 @@ async function main() {
 		loadConfigurationEnvironment();
 		applyConfigurationEnvironment(config);
 		const { workspace } = takeResearchOptions(argv.slice(1), config);
-		const result = await runBoundaryDoctor({ cwd: workspace, environment: process.env });
+		const result = await runBoundaryDoctorProcess({ cwd: workspace, environment: process.env });
 		process.stdout.write(`${formatBoundaryDoctor(result)}\n`);
 		if (!result.ok) process.exitCode = 1;
 		return;
@@ -422,7 +610,7 @@ async function main() {
 	await spawnCore(argv);
 }
 
-main().catch((error) => {
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((error) => {
 	process.stderr.write(`Research Pi: ${error instanceof Error ? error.message : String(error)}\n`);
 	process.exitCode = 1;
 });

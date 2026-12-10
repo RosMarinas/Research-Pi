@@ -1,3 +1,4 @@
+import { uploadedImages } from "./workspace-uploads.mjs";
 import { spawn } from "node:child_process";
 import { codexModelConfigArgs, codexServiceTierParams } from "./model-settings.mjs";
 import { createHash } from "node:crypto";
@@ -23,11 +24,20 @@ import {
 	updateJobFile,
 	writeJsonAtomic,
 } from "./codex-jobs.mjs";
-import { codexPermissionConfigArguments, resolveExecutablePath, runCodexSandboxPreflight } from "./project-boundary.mjs";
+import { codexPermissionConfigArguments, codexRuntimePolicy, projectTemporaryEnvironment, resolveExecutablePath, runCodexSandboxPreflight } from "./project-boundary.mjs";
 import { resolveSystemRuntimePolicy } from "./security-policy.mjs";
 import { CODEX_COLLABORATION_TOOL, collaborateWithCodexPeers, formatPeerMessage } from "./codex-collaboration.mjs";
 import { CODEX_RUN_TOOL, listCodexExternalRuns, registerCodexExternalRun, releaseCodexResources, settleCodexExternalRun } from "./codex-resources.mjs";
-import { createRuntimeMessage, registerCodexRuntimeJob, RESEARCH_LEADER_ACTOR_ID, resolveResearchRuntime, settleRuntimeMessage } from "./research-runtime.mjs";
+import { createRuntimeMessage, registerCodexRuntimeJob, runtimeScopeOptions, RESEARCH_LEADER_ACTOR_ID, resolveResearchRuntime, settleRuntimeMessage } from "./research-runtime.mjs";
+
+async function turnInput(cwd, text, paths) {
+	const input = [{ type:"text", text }];
+	if (paths?.length) {
+		for (const image of await uploadedImages(cwd, paths))
+			input.push({ type:"image", url:"data:" + image.mimeType + ";base64," + image.data });
+	}
+	return input;
+}
 
 function now() {
 	return new Date().toISOString();
@@ -404,7 +414,8 @@ async function main() {
 				const args = params.arguments ?? {};
 				const ownerJobId = args.ownerJobId ?? request.jobId;
 				if (ownerJobId !== request.jobId) {
-					const owner = await readCodexJob(ownerJobId, { jobRoot: dirname(jobDir), expectedCwd: request.cwd });
+					const owner = await readCodexJob(ownerJobId, { jobRoot: dirname(jobDir), expectedCwd: request.cwd,
+						expectedProjectKey: request.projectKey, expectedResearchBranchId: request.branchId ?? null });
 					if (args.action === "register" || owner.actorId !== request.actorId || owner.leaderActorId !== request.leaderActorId || owner.researchTrackRef !== request.researchTrackRef) {
 						throw new Error("Only this Actor's earlier same-track runs may be inspected or settled after resume");
 					}
@@ -533,12 +544,13 @@ async function main() {
 				const args = params.arguments ?? {};
 				if (args.wait !== true && args.why_blocking === undefined) {
 					const job = await readCodexJob(request.jobId, { jobRoot: dirname(jobDir) });
-					const runtime = await resolveResearchRuntime(job.cwd, { runtimeRoot: job.runtimeRoot });
+					const runtime = await resolveResearchRuntime(job.cwd, runtimeScopeOptions(job));
 					const from = await registerCodexRuntimeJob(runtime, job);
 					const discussion = await createRuntimeMessage(runtime, {
 						type: "notify", from, to: RESEARCH_LEADER_ACTOR_ID,
+						workstreamId: job.workstreamId ?? undefined,
 						body: sourceField(args.question, 4000, "Discussion"),
-						metadata: { kind: "research_discussion", audience: args.audience ?? "leader", jobId: job.id, workspaceKey: job.workspaceKey },
+						metadata: { kind: "research_discussion", audience: args.audience ?? "leader", jobId: job.id, workspaceKey: job.workspaceKey, workstreamId: job.workstreamId ?? null },
 					});
 					send({ id: message.id, result: { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ messageId: discussion.id, status: "queued", replyTo: from }) }] } });
 					return;
@@ -680,6 +692,14 @@ async function main() {
 			else if (phase === "commentary") lastCommentaryText = diagnosticReceipt(params.item.text, 2000, "events.jsonl");
 		}
 		if (method === "error") lastError = diagnosticReceipt(params.error?.message ?? params.message ?? JSON.stringify(params), 4000, "events.jsonl");
+		if (method === "thread/tokenUsage/updated" && identity.thread === threadId && identity.turn === activeTurnId) {
+			const usage = params.tokenUsage;
+			const tokens = usage?.last?.totalTokens, contextWindow = usage?.modelContextWindow;
+			if (Number.isFinite(usage?.total?.totalTokens)) queueNotificationUpdate({
+				usage: usage.total,
+				contextUsage: Number.isFinite(tokens) && contextWindow > 0 ? {tokens, contextWindow} : null,
+			});
+		}
 		const activityUpdate = projectCodexActivityUpdate(message);
 		if (activityUpdate?.phase === "started") {
 			const key = activityUpdate.activity.id ?? `${activityUpdate.activity.category}:${activityUpdate.activity.summary}`;
@@ -736,7 +756,7 @@ async function main() {
 					await rpcRequest("turn/steer", {
 						threadId,
 						expectedTurnId: activeTurnId,
-						input: [{ type: "text", text: command.type === "peer_message" ? formatPeerMessage(command) : command.message }],
+						input: await turnInput(request.cwd, command.type === "peer_message" ? formatPeerMessage(command) : command.message, command.imagePaths),
 					});
 				} else if (command.type === "cancel") {
 					requestCancellation();
@@ -755,14 +775,14 @@ async function main() {
 						: {}),
 				});
 				if (command.runtimeMessageId) {
-					const runtime = await resolveResearchRuntime(request.cwd, { runtimeRoot: command.runtimeRoot });
+					const runtime = await resolveResearchRuntime(request.cwd, runtimeScopeOptions(request));
 					await settleRuntimeMessage(runtime, command.runtimeMessageId, "delivered", { actorId: command.runtimeActorId });
 				}
 			} catch (error) {
 				const { response: _response, answers: _answers, ...safeCommand } = command ?? {};
 				await writeJsonAtomic(path, { ...safeCommand, status: "failed", failedAt: now(), error: error instanceof Error ? error.message : String(error) });
 				if (command?.runtimeMessageId) {
-					const runtime = await resolveResearchRuntime(request.cwd, { runtimeRoot: command.runtimeRoot });
+					const runtime = await resolveResearchRuntime(request.cwd, runtimeScopeOptions(request));
 					await settleRuntimeMessage(runtime, command.runtimeMessageId, "superseded", { actorId: command.runtimeActorId, reason: "native_delivery_failed" });
 				}
 				enqueueJobUpdate({ progress: `command failed: ${error instanceof Error ? error.message : String(error)}` });
@@ -832,11 +852,12 @@ async function main() {
 		});
 		if (cancelledBeforeStart) return;
 
-		const systemRuntime = await resolveSystemRuntimePolicy();
+		const baseRuntime = await resolveSystemRuntimePolicy();
 		const codexBin = await resolveExecutablePath(request.codexBin, {
 			cwd: request.boundaryRoot ?? request.cwd,
 			environment: process.env,
 		});
+		const systemRuntime = codexRuntimePolicy(baseRuntime, codexBin);
 		const permissionArgs = codexPermissionConfigArguments(
 			request.mode,
 			request.boundaryRoot ?? request.cwd,
@@ -871,6 +892,7 @@ async function main() {
 		const codexStateHome = join(dirname(dirname(jobDir)), "state");
 		await mkdir(codexStateHome, { recursive: true, mode: 0o700 });
 		const codexChildEnvironment = sanitizeCodexEnvironment(process.env, request.hostCapabilityContext?.wslVersion);
+		if (request.runtimeTmp) Object.assign(codexChildEnvironment, projectTemporaryEnvironment(request.runtimeTmp));
 		// The worker retains the opaque SSH agent handle for research_pi_host;
 		// the sandboxed Codex process itself must not even inherit its path.
 		delete codexChildEnvironment.SSH_AUTH_SOCK;
@@ -985,7 +1007,7 @@ async function main() {
 			{
 				type: "function",
 				name: "consult_research_pi",
-				description: "Discuss a question, discovery or disagreement with the Leader or user. Default queues a discussion and lets you continue; set wait=true only when you need an answer before proceeding. For an advisor not currently available, ask the Leader to arrange a consultation.",
+				description: "Discuss questions, disagreements or findings that affect the Leader's or user's next decision. Routine progress and receipt acknowledgements belong in activity logs; final handoffs use submit_research_pi_result without a duplicate consultation. Default queues a discussion while you continue; set wait=true when you need an answer. Ask the Leader to arrange an unavailable advisor when useful.",
 				inputSchema: {
 					type: "object",
 					additionalProperties: false,
@@ -1028,7 +1050,7 @@ async function main() {
 			"turn/start",
 			{
 				threadId,
-				input: [{ type: "text", text: request.prompt }],
+				input: await turnInput(request.cwd, request.prompt, request.imagePaths),
 				cwd: request.cwd,
 				model: request.model,
 				effort: request.reasoningEffort,
