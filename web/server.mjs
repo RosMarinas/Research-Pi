@@ -44,6 +44,7 @@ import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, basename, join, isAbsolute } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { projectImage, upload, download } from "./files.mjs";
+import { buildWebBundle, computeWebSourceHash } from "./build-bundle.mjs";
 import { preserveActorMarkdown } from "./actor-markdown.mjs";
 import {
   buildAllowedOrigins,
@@ -217,75 +218,93 @@ const allowed = new Set([
   "turn.stop",
   "abort",
 ]);
-const files = new Map([
-  ["/", "index.html"],
-  ["/live.js", "live.js"],
-  ["/resume.js", "resume.js"],
-  ...[
-    "diagrams.js",
-    "diagram.html",
-    "diagram-frame.js",
-    "vendor/mermaid-12.4.1.min.js",
-  ].map((x) => ["/" + x, x]),
-  ["/appearance.js", "appearance.js"],
-  ...[
-    "artifact-drawer",
-    "rollout-links",
-    "file-links",
-    "media-player",
-    "media-compare",
-    "image-compare",
-    "diff-preview",
-    "workspace",
-    "entry",
-    "api",
-    "drafts",
-    "clipboard",
-    "session-files",
-    "session-controls",
-    "session-workflow",
-    "tiles",
-    "file-layout",
-    "experiment-history",
-    "stream-view",
-    "pane-poll",
-    "pane-dialog",
-    "pane-styles",
-    "composer-size",
-    "runtime-graph",
-    "worktree-tree",
-    "feed-rows",
-    "tool-activity",
-    "research-events",
-    "evidence",
-    "feed-render",
-    "feed-nav",
-    "charts",
-    "tabular",
-    "research-cards",
-    "quick-jump",
-    "usage",
-    "starter-cards",
-    "status",
-    "icons",
-    "workspace-events",
-    "sidebar",
-    "ui",
-    "experiment-views",
-    "code-blocks",
-    "code-highlight",
-    "image-data",
-    "image-dimensions",
-    "frame-times",
-  ].map((name) => ["/" + name + ".js", name + ".js"]),
-  ["/preview.js", "preview.js"],
-  ["/history.js", "history.js"],
-  ["/models-panel.js", "models-panel.js"],
-  ["/attachments.js", "attachments.js"],
-  ["/render.js", "render.js"],
-  ["/commands.js", "commands.js"],
-  ["/mention-picker.js", "mention-picker.js"],
-]);
+let bundleManifest = null;
+try {
+  const sourceHash = await computeWebSourceHash(here);
+  const existing = await json(join(here, "dist", "manifest.json")).catch(() => null);
+  if (existing?.sourceHash === sourceHash) {
+    bundleManifest = existing;
+  } else {
+    bundleManifest = await buildWebBundle({ webDir: here, outDir: join(here, "dist") }).catch(() => null);
+  }
+} catch {}
+
+const files = bundleManifest
+  ? new Map([
+      ["/", "index.html"],
+      ["/diagram.html", "diagram.html"],
+      ["/vendor/mermaid-12.4.1.min.js", "vendor/mermaid-12.4.1.min.js"],
+      ...(bundleManifest.jsFiles || []).map((name) => ["/" + name, "dist/" + name]),
+    ])
+  : new Map([
+      ["/", "index.html"],
+      ["/live.js", "live.js"],
+      ["/resume.js", "resume.js"],
+      ...[
+        "diagrams.js",
+        "diagram.html",
+        "diagram-frame.js",
+        "vendor/mermaid-12.4.1.min.js",
+      ].map((x) => ["/" + x, x]),
+      ["/appearance.js", "appearance.js"],
+      ...[
+        "artifact-drawer",
+        "rollout-links",
+        "file-links",
+        "media-player",
+        "media-compare",
+        "image-compare",
+        "diff-preview",
+        "workspace",
+        "entry",
+        "api",
+        "drafts",
+        "clipboard",
+        "session-files",
+        "session-controls",
+        "session-workflow",
+        "tiles",
+        "file-layout",
+        "experiment-history",
+        "stream-view",
+        "pane-poll",
+        "pane-dialog",
+        "pane-styles",
+        "composer-size",
+        "runtime-graph",
+        "worktree-tree",
+        "feed-rows",
+        "tool-activity",
+        "research-events",
+        "evidence",
+        "feed-render",
+        "feed-nav",
+        "charts",
+        "tabular",
+        "research-cards",
+        "quick-jump",
+        "usage",
+        "starter-cards",
+        "status",
+        "icons",
+        "workspace-events",
+        "sidebar",
+        "ui",
+        "experiment-views",
+        "code-blocks",
+        "code-highlight",
+        "image-data",
+        "image-dimensions",
+        "frame-times",
+      ].map((name) => ["/" + name + ".js", name + ".js"]),
+      ["/preview.js", "preview.js"],
+      ["/history.js", "history.js"],
+      ["/models-panel.js", "models-panel.js"],
+      ["/attachments.js", "attachments.js"],
+      ["/render.js", "render.js"],
+      ["/commands.js", "commands.js"],
+      ["/mention-picker.js", "mention-picker.js"],
+    ]);
 for (const asset of ["katex.mjs", "marked-cjk-friendly.mjs", "katex.min.css"]) {
   files.set("/vendor/" + asset, "vendor/" + asset);
 }
@@ -317,28 +336,30 @@ for (const path of [...files.keys(), ...vendors.keys()].sort()) {
   assets.set(path, { bytes, packed });
 }
 // Keep source styles modular, but deliver one render-blocking sheet to the shell.
-const styleSources = [
-  "base.css",
-  "render.css",
-  "history.css",
-  "material.css",
-  "dialogs.css",
-  "preview-ui.css",
-];
-const css = Buffer.from(
-  (
-    await Promise.all(
-      styleSources.map((file) => readFile(join(here, file), "utf8")),
-    )
-  ).join("\n"),
-);
+const styleSources = ["base.css", "material.css"];
+const css = bundleManifest?.cssFile
+  ? await readFile(join(here, "dist", bundleManifest.cssFile))
+  : Buffer.from(
+      (
+        await Promise.all(
+          styleSources.map((file) => readFile(join(here, file), "utf8")),
+        )
+      ).join("\n"),
+    );
 build.update("/workspace.css").update(css);
 assets.set("/workspace.css", { bytes: css, packed: false });
 const prefix = "/assets/" + build.digest("hex").slice(0, 20);
-const index = assets
-  .get("/")
-  .bytes.toString()
-  .replace(/(href|src)="\/(?!\/)/g, '$1="' + prefix + "/");
+let indexHtml = assets.get("/").bytes.toString();
+if (bundleManifest) {
+  const preloads = ["/entry.js", ...(bundleManifest.entryPreloads || [])]
+    .map((p) => `<link rel="modulepreload" href="${p}" />`)
+    .join("\n    ");
+  indexHtml = indexHtml.replace(
+    /([ \t]*)<link\s+rel="modulepreload"[^>]*>(?:\s*<link\s+rel="modulepreload"[^>]*>)*/,
+    (_, indent) => indent + preloads,
+  );
+}
+const index = indexHtml.replace(/(href|src)="\/(?!\/)/g, '$1="' + prefix + "/");
 const zip = promisify(gzip);
 const server = http.createServer(async (req, res) => {
   const output = (code, data) => {

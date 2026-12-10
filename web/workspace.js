@@ -1,14 +1,11 @@
-import { drawDelegationTree } from "./runtime-graph.js";
 import { starterCards, stageStarter } from "./starter-cards.js";
 import { createSidebar } from "./sidebar.js";
 import { subscribeWorkspace } from "./workspace-events.js";
 import { statusLabel } from "./status.js";
-import { mountQuickJump } from "./quick-jump.js";
 import { skeleton } from "./ui.js";
 import { createPanePoller } from "./pane-poll.js";
 import { removeLegacyEmptyPanes } from "./drafts.js";
 import { api, bridgeStarting } from "./api.js";
-import { mountExperimentHistory } from "./experiment-history.js";
 import { mountAppearance, assignTones, notificationsEnabled } from "./appearance.js";
 import { leaf, leaves, change, insert, moveLeaf, geometry, dropSide, splitHandle, describeHandle, placeBounds as bounds } from "./tiles.js";
 import { icon, mountIcons } from "./icons.js";
@@ -51,34 +48,48 @@ let project,
   gesture = null,
   revision = 0,
   lastView;
-const quickJump = mountQuickJump({
-  trees: () => projects,
-  current: () => project,
-  name: contextName,
-  roster: readRoster,
-  sessions: (p) => api("/api/projects/" + p.id + "/sessions"),
-  open: (p, actor) => (actor ? openTile(p, actor) : switchProject(p)),
-  resume: async (p, target) => {
-    const base = "/api/projects/" + p.id;
-    const { result } = await api(base + "/command", {
-      id: crypto.randomUUID(),
-      instance: p.instance,
-      method: "state",
-      params: {},
-    });
-    if (result.sessionId !== target)
-      await api(base + "/resume", {
-        instance: p.instance,
-        sessionId: result.sessionId,
-        target,
-      });
-    openTile(p, "leader");
-  },
+let quickJumpFn, quickJumpPromise;
+function openQuickJump(opts) {
+  if (quickJumpFn) return quickJumpFn(opts);
+  quickJumpPromise ??= import("./quick-jump.js").then(({ mountQuickJump }) =>
+    (quickJumpFn = mountQuickJump({
+      trees: () => projects,
+      current: () => project,
+      name: contextName,
+      roster: readRoster,
+      sessions: (p) => api("/api/projects/" + p.id + "/sessions"),
+      open: (p, actor) => (actor ? openTile(p, actor) : switchProject(p)),
+      resume: async (p, target) => {
+        const base = "/api/projects/" + p.id;
+        const { result } = await api(base + "/command", {
+          id: crypto.randomUUID(),
+          instance: p.instance,
+          method: "state",
+          params: {},
+        });
+        if (result.sessionId !== target)
+          await api(base + "/resume", {
+            instance: p.instance,
+            sessionId: result.sessionId,
+            target,
+          });
+        openTile(p, "leader");
+      },
+    })),
+  );
+  return quickJumpPromise.then((fn) => fn(opts));
+}
+window.addEventListener("keydown", (e) => {
+  if (quickJumpFn) return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    void openQuickJump();
+  }
 });
 const jumpButton = $("#jump-open");
 icon(jumpButton.firstElementChild, "search");
 jumpButton.querySelector("kbd").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K";
-jumpButton.onclick = () => quickJump();
+jumpButton.onclick = () => void openQuickJump();
 const poller = createPanePoller();
 const frames = new Map(),
   handles = new Map();
@@ -370,20 +381,27 @@ function makeRuntime(id) {
   const experiments = make("div", "experiment-history");
   const body = make("div", "runtime-body");
   const p = project;
-  const load = mountExperimentHistory(
-    experiments,
-    () => api("/api/worktrees/" + p.id + "/experiments"),
-    {
-      project: p,
-      openFile: (path) => {
-        const existing = leaves(state.tree).find((n) => n.actor === "leader");
-        if (!existing) place(id, "right", "leader");
-        const frame = frames.get(existing?.id || state.active);
-        if (frame?.client) frame.client.openFile(path);
-        else if (frame) frame.pendingFile = path;
-      },
-    },
-  );
+  let expLoader;
+  const load = async () => {
+    if (!expLoader) {
+      const { mountExperimentHistory } = await import("./experiment-history.js");
+      expLoader = mountExperimentHistory(
+        experiments,
+        () => api("/api/worktrees/" + p.id + "/experiments"),
+        {
+          project: p,
+          openFile: (path) => {
+            const existing = leaves(state.tree).find((n) => n.actor === "leader");
+            if (!existing) place(id, "right", "leader");
+            const frame = frames.get(existing?.id || state.active);
+            if (frame?.client) frame.client.openFile(path);
+            else if (frame) frame.pendingFile = path;
+          },
+        },
+      );
+    }
+    return expLoader();
+  };
   const treeTab = make("button", "", "Tree"),
     lanes = make("div", "runtime-timeline");
   lanes.hidden = true;
@@ -396,7 +414,10 @@ function makeRuntime(id) {
       b.setAttribute("aria-pressed", String(b === treeTab));
     skeleton(lanes);
     try {
-      const board = await api("/api/worktrees/" + p.id + "/board");
+      const [board, { drawDelegationTree }] = await Promise.all([
+        api("/api/worktrees/" + p.id + "/board"),
+        import("./runtime-graph.js"),
+      ]);
       if (turn === version && panel.isConnected)
         drawDelegationTree(lanes, board, {
           open: (actorId) =>
@@ -594,7 +615,7 @@ function mountChat(content, node) {
     }
     if (action === "watch") {
       if (actorId) openTile(workspace, actorId, node.id);
-      else quickJump({actorsOnly:workspace});
+      else void openQuickJump({actorsOnly:workspace});
     }
     if (action === "start") openDialog(workspace.cwd);
     if (action === "focus") activate(node.id);

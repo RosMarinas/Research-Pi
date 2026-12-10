@@ -1,4 +1,3 @@
-import {parseDelimited} from "./tabular.js";
 import { imageBlob, releaseImages } from "./image-data.js";
 import {
   copyToClipboard,
@@ -8,14 +7,10 @@ import {
   renderAnsi,
 } from "./code-blocks.js";
 import { renderMarkdown } from "./render.js";
-import { skeleton } from "./ui.js";
+import { h, skeleton } from "./ui.js";
 import { mountFileLinks } from "./file-links.js";
 import { mountFileLayout } from "./file-layout.js";
 import { mountArtifactDrawer } from "./artifact-drawer.js";
-import { mountVideoPlayer, mediaUrl } from "./media-player.js";
-import { openVideoCompare } from "./media-compare.js";
-import { openImageCompare } from "./image-compare.js";
-import { renderDiff } from "./diff-preview.js";
 import { actionIcon } from "./icons.js";
 
 const previewableImageTypes = new Set([
@@ -32,7 +27,181 @@ function formatImageSize(size) {
     : `${Math.max(1, Math.round(size / 1024))} KiB`;
 }
 
-function renderDelimited(body, source, delimiter, lineStart, lineEnd) {
+function mountInlineImageViewer(body, { src, alt, path, width, height, onOpenLightbox }) {
+  const ac = new AbortController(), { signal } = ac;
+  const makeZoomBtn = (text, label, onclick) =>
+    h("button", { type: "button", className: "pi-inline-image-btn", title: label, "aria-label": label, onclick }, text);
+  let scale = 1, fitScale = 1, fitMode = true, tx = 0, ty = 0;
+  let natW = width || 0, natH = height || 0;
+  let drag = null, suppressClickUntil = 0;
+  const zoomOut = makeZoomBtn("−", "Zoom out", () => setZoom(scale / 1.25));
+  const zoomFit = makeZoomBtn("Fit", "Fit image to preview", () => resetFit());
+  const zoomActual = makeZoomBtn("100%", "View at 100%", () => setZoom(1));
+  const zoomIn = makeZoomBtn("+", "Zoom in", () => setZoom(scale * 1.25));
+  const zoomLabel = h("span", { className: "pi-inline-image-zoom-label" }, "Fit");
+  const dimsLabel = h("span", { className: "pi-inline-image-dims" });
+  const expandBtn = actionIcon(h("button", { type: "button", className: "pi-inline-image-expand", onclick: () => onOpenLightbox(img) }), "open", "Open full view");
+  const img = h("img", {
+    className: "pi-inline-image",
+    draggable: false,
+    width: width > 0 ? width : undefined,
+    height: height > 0 ? height : undefined,
+    src,
+    alt,
+    dataset: { projectFile: path },
+  });
+  const stage = h("div", { className: "pi-inline-image-stage" }, img);
+  const viewer = h("div", { className: "pi-inline-image-viewer" },
+    h("div", { className: "pi-inline-image-toolbar" }, zoomOut, zoomFit, zoomActual, zoomIn, zoomLabel, dimsLabel, expandBtn),
+    stage,
+  );
+  body.append(viewer);
+
+  const stageCenter = (clientX, clientY) => {
+    const r = stage.getBoundingClientRect();
+    return [clientX - (r.left + r.width / 2), clientY - (r.top + r.height / 2)];
+  };
+  const computeFitScale = () => {
+    if (!natW || !natH) return (fitScale = 1);
+    const sw = Math.max(40, stage.clientWidth - 16);
+    const sh = Math.max(40, stage.clientHeight - 16);
+    return (fitScale = Math.min(1, sw / natW, sh / natH));
+  };
+  const clampPan = () => {
+    if (!natW || !natH) return;
+    const sw = stage.clientWidth || 1, sh = stage.clientHeight || 1;
+    const rw = natW * scale, rh = natH * scale;
+    const maxX = Math.max(0, (rw - sw) / 2 + 24);
+    const maxY = Math.max(0, (rh - sh) / 2 + 24);
+    tx = Math.max(-maxX, Math.min(maxX, tx));
+    ty = Math.max(-maxY, Math.min(maxY, ty));
+  };
+  const paint = () => {
+    clampPan();
+    if (img.classList.contains("is-ready")) {
+      img.style.transform = `translate(calc(-50% + ${tx.toFixed(1)}px), calc(-50% + ${ty.toFixed(1)}px)) scale(${scale})`;
+    }
+    const zoomed = !fitMode || Math.abs(scale - fitScale) > 0.005;
+    viewer.classList.toggle("is-zoomed", zoomed);
+    zoomLabel.textContent = fitMode ? "Fit" : `${Math.round(scale * 100)}%`;
+    zoomFit.setAttribute("aria-pressed", String(fitMode));
+    zoomActual.setAttribute("aria-pressed", String(!fitMode && Math.abs(scale - 1) < 0.01));
+  };
+  function resetFit() {
+    computeFitScale();
+    scale = fitScale;
+    fitMode = true;
+    tx = 0;
+    ty = 0;
+    paint();
+  }
+  function setZoom(nextScale, px = 0, py = 0) {
+    const minS = Math.min(0.1, fitScale * 0.5);
+    const maxS = Math.max(8, fitScale * 8);
+    const clamped = Math.max(minS, Math.min(maxS, nextScale));
+    const ratio = scale > 0 ? clamped / scale : 1;
+    tx = px - (px - tx) * ratio;
+    ty = py - (py - ty) * ratio;
+    scale = clamped;
+    fitMode = false;
+    paint();
+  }
+  img.addEventListener("load", () => {
+    natW = img.naturalWidth || natW;
+    natH = img.naturalHeight || natH;
+    if (natW > 0 && natH > 0) {
+      dimsLabel.textContent = `${natW} × ${natH}`;
+      img.style.width = `${natW}px`;
+      img.style.height = `${natH}px`;
+      img.classList.add("is-ready");
+      resetFit();
+    }
+  }, { signal });
+  if (img.complete && img.naturalWidth > 0) {
+    natW = img.naturalWidth;
+    natH = img.naturalHeight;
+    dimsLabel.textContent = `${natW} × ${natH}`;
+    img.style.width = `${natW}px`;
+    img.style.height = `${natH}px`;
+    img.classList.add("is-ready");
+    resetFit();
+  }
+  // expandBtn onclick attached via h() above
+  stage.addEventListener("wheel", (event) => {
+    if (!natW || !natH) return;
+    event.preventDefault();
+    const factor = event.ctrlKey
+      ? Math.exp(-event.deltaY * 0.01)
+      : event.deltaY < 0 ? 1.15 : 1 / 1.15;
+    const [px, py] = stageCenter(event.clientX, event.clientY);
+    setZoom(scale * factor, px, py);
+  }, { passive: false, signal });
+  stage.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || event.target.closest?.("button")) return;
+    drag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startTx: tx,
+      startTy: ty,
+      moved: false,
+    };
+  }, { signal });
+  stage.addEventListener("pointermove", (event) => {
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    const canPan = !fitMode || natW * scale > stage.clientWidth || natH * scale > stage.clientHeight;
+    if (!canPan) return;
+    if (!drag.moved && Math.hypot(dx, dy) > 4) {
+      drag.moved = true;
+      stage.classList.add("is-panning");
+      try { stage.setPointerCapture(event.pointerId); } catch {}
+    }
+    if (drag.moved) {
+      tx = drag.startTx + dx;
+      ty = drag.startTy + dy;
+      paint();
+    }
+  }, { signal });
+  const endDrag = (event) => {
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.moved) suppressClickUntil = performance.now() + 80;
+    drag = null;
+    stage.classList.remove("is-panning");
+    if (stage.hasPointerCapture?.(event.pointerId)) {
+      try { stage.releasePointerCapture(event.pointerId); } catch {}
+    }
+  };
+  stage.addEventListener("pointerup", endDrag, { signal });
+  stage.addEventListener("pointercancel", endDrag, { signal });
+  img.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (performance.now() < suppressClickUntil) return;
+    if (fitMode) onOpenLightbox(img);
+  }, { signal });
+  stage.addEventListener("dblclick", (event) => {
+    event.preventDefault();
+    if (!fitMode) resetFit();
+  }, { signal });
+  const ro = typeof ResizeObserver === "function"
+    ? new ResizeObserver(() => {
+        if (!img.classList.contains("is-ready")) return;
+        if (fitMode) resetFit();
+        else paint();
+      })
+    : null;
+  ro?.observe(stage);
+  return {
+    dispose() {
+      ac.abort();
+      ro?.disconnect();
+    },
+  };
+}
+
+function renderDelimited(body, source, delimiter, lineStart, lineEnd, parseDelimited) {
   const rows = parseDelimited(source, delimiter);
   const toolbar = body.ownerDocument.createElement("div");
   toolbar.className = "pi-csv-toolbar";
@@ -213,21 +382,10 @@ function appendMarkdownPreview(body, fragment) {
 }
 
 function mountFileActions(root, getProject, api, signal, canReveal = true) {
-  const menu = document.createElement("div");
-  menu.className = "pi-file-actions";
-  menu.popover = "auto";
-  menu.setAttribute("role", "group");
-  menu.setAttribute("aria-label", "Open with");
-  const finder = document.createElement("button");
-  finder.type = "button";
-  finder.textContent = "Reveal in Finder";
-  finder.hidden = !canReveal;
-  const vscode = document.createElement("a");
-  vscode.className = "pi-preview-vscode";
-  vscode.textContent = "Open in VS Code";
-  const error = document.createElement("small");
-  error.setAttribute("role", "alert");
-  menu.append(finder, vscode, error);
+  const finder = h("button", { type: "button", hidden: !canReveal }, "Reveal in Finder");
+  const vscode = h("a", { className: "pi-preview-vscode" }, "Open in VS Code");
+  const error = h("small", { role: "alert" });
+  const menu = h("div", { className: "pi-file-actions", popover: "auto", role: "group", "aria-label": "Open with" }, finder, vscode, error);
   (root.body || root).append(menu);
   let target;
 
@@ -318,6 +476,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
   let zoom = 1;
   let drag;
   let videoPlayer;
+  let inlineImageViewer;
   let diffView;
   let artifactDrawer;
   let fileLinksDispose;
@@ -329,86 +488,27 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
   const { signal } = listeners;
   const fileActions = mountFileActions(root, getProject, api, signal, canReveal);
 
-  const lightbox = documentRoot.createElement("dialog");
-  lightbox.className = "pi-image-lightbox";
-  lightbox.setAttribute("aria-label", "Image preview");
-  const lightboxFrame = documentRoot.createElement("div");
-  lightboxFrame.className = "pi-image-lightbox-frame";
-  const lightboxToolbar = documentRoot.createElement("div");
-  lightboxToolbar.className = "pi-image-lightbox-toolbar";
-  const imageName = documentRoot.createElement("span");
-  imageName.className = "pi-image-lightbox-name";
-  const imagePosition = documentRoot.createElement("span");
-  imagePosition.className = "pi-image-lightbox-position";
-  const imageDimensions = documentRoot.createElement("span");
-  imageDimensions.className = "pi-image-lightbox-dimensions";
-  const previousImage = documentRoot.createElement("button");
-  previousImage.type = "button";
-  previousImage.className = "pi-image-lightbox-step";
-  actionIcon(previousImage, "previous", "Previous image");
-  const nextImage = documentRoot.createElement("button");
-  nextImage.type = "button";
-  nextImage.className = "pi-image-lightbox-step";
-  actionIcon(nextImage, "next", "Next image");
-  const zoomOut = documentRoot.createElement("button");
-  zoomOut.type = "button";
-  zoomOut.className = "pi-image-lightbox-zoom";
-  zoomOut.title = "Zoom out";
-  zoomOut.setAttribute("aria-label", "Zoom out");
-  zoomOut.textContent = "−";
-  const zoomFit = documentRoot.createElement("button");
-  zoomFit.type = "button";
-  zoomFit.className = "pi-image-lightbox-zoom";
-  zoomFit.title = "Fit image to window";
-  zoomFit.setAttribute("aria-label", "Fit image to window");
-  zoomFit.textContent = "Fit";
-  const zoomReadout = documentRoot.createElement("span");
-  zoomReadout.className = "pi-image-lightbox-zoom-label";
-  zoomReadout.textContent = "100%";
-  const zoomActual = documentRoot.createElement("button");
-  zoomActual.type = "button";
-  zoomActual.className = "pi-image-lightbox-zoom";
-  zoomActual.title = "View at original size";
-  zoomActual.setAttribute("aria-label", "View at original size");
-  zoomActual.textContent = "100%";
-  const zoomIn = documentRoot.createElement("button");
-  zoomIn.type = "button";
-  zoomIn.className = "pi-image-lightbox-zoom";
-  zoomIn.title = "Zoom in";
-  zoomIn.setAttribute("aria-label", "Zoom in");
-  zoomIn.textContent = "+";
-  const saveImage = documentRoot.createElement("a");
-  saveImage.className = "pi-image-lightbox-download";
-  actionIcon(saveImage, "download", "Download image");
-  saveImage.download = "image";
-  const closeImage = documentRoot.createElement("button");
-  closeImage.type = "button";
-  closeImage.className = "pi-image-lightbox-close";
-  actionIcon(closeImage, "close", "Close image preview");
-  const lightboxError = documentRoot.createElement("div");
-  lightboxError.className = "pi-image-lightbox-error";
-  const fullImage = documentRoot.createElement("img");
-  fullImage.alt = "";
-  fullImage.hidden = true;
-  const thumbnailStrip = documentRoot.createElement("div");
-  thumbnailStrip.className = "pi-image-thumbnails";
-  thumbnailStrip.hidden = true;
-  lightboxToolbar.append(
-    imageName,
-    imagePosition,
-    imageDimensions,
-    previousImage,
-    nextImage,
-    zoomOut,
-    zoomFit,
-    zoomActual,
-    zoomIn,
-    zoomReadout,
-    saveImage,
-    closeImage,
-  );
-  lightboxFrame.append(lightboxToolbar, lightboxError, fullImage, thumbnailStrip);
-  lightbox.append(lightboxFrame);
+  const imageName = h("span", { className: "pi-image-lightbox-name" });
+  const imagePosition = h("span", { className: "pi-image-lightbox-position" });
+  const imageDimensions = h("span", { className: "pi-image-lightbox-dimensions" });
+  const stepBtn = (iconName, label) => actionIcon(h("button", { type: "button", className: "pi-image-lightbox-step" }), iconName, label);
+  const zoomBtn = (text, label) => h("button", { type: "button", className: "pi-image-lightbox-zoom", title: label, "aria-label": label }, text);
+  const previousImage = stepBtn("previous", "Previous image");
+  const nextImage = stepBtn("next", "Next image");
+  const zoomOut = zoomBtn("−", "Zoom out");
+  const zoomFit = zoomBtn("Fit", "Fit image to window");
+  const zoomReadout = h("span", { className: "pi-image-lightbox-zoom-label" }, "100%");
+  const zoomActual = zoomBtn("100%", "View at original size");
+  const zoomIn = zoomBtn("+", "Zoom in");
+  const saveImage = actionIcon(h("a", { className: "pi-image-lightbox-download", download: "image" }), "download", "Download image");
+  const closeImage = actionIcon(h("button", { type: "button", className: "pi-image-lightbox-close" }), "close", "Close image preview");
+  const lightboxError = h("div", { className: "pi-image-lightbox-error" });
+  const fullImage = h("img", { alt: "", hidden: true });
+  const thumbnailStrip = h("div", { className: "pi-image-thumbnails", hidden: true });
+  const lightboxToolbar = h("div", { className: "pi-image-lightbox-toolbar" },
+    imageName, imagePosition, imageDimensions, previousImage, nextImage, zoomOut, zoomFit, zoomActual, zoomIn, zoomReadout, saveImage, closeImage);
+  const lightbox = h("dialog", { className: "pi-image-lightbox", "aria-label": "Image preview" },
+    h("div", { className: "pi-image-lightbox-frame" }, lightboxToolbar, lightboxError, fullImage, thumbnailStrip));
   (root.nodeType === 9 ? root.body : root).append(lightbox);
 
   function clearThumbnails() {
@@ -502,6 +602,8 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     activePath = "";
     pane.hidden = true;
     surface.classList.remove("preview-open");
+    inlineImageViewer?.dispose();
+    inlineImageViewer = undefined;
     videoPlayer?.dispose();
     videoPlayer = undefined;
     diffView?.dispose();
@@ -644,6 +746,8 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     heading.title = path;
     source.textContent = path;
     source.title = path;
+    inlineImageViewer?.dispose();
+    inlineImageViewer = undefined;
     videoPlayer?.dispose();
     videoPlayer = undefined;
     diffView?.dispose();
@@ -688,17 +792,17 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
           body.append(frame);
         }
       } else if (file.kind === "image") {
-        const preview = documentRoot.createElement("img");
-        if (file.width > 0 && file.height > 0) {
-          preview.width = file.width;
-          preview.height = file.height;
-          preview.style.aspectRatio = `${file.width} / ${file.height}`;
-        }
-        preview.src = `/api/projects/${encodeURIComponent(project.id)}/image?path=${encodeURIComponent(file.path)}`;
-        preview.alt = file.path.split("/").at(-1);
-        preview.dataset.projectFile = file.path;
-        body.append(preview);
+        inlineImageViewer = mountInlineImageViewer(body, {
+          src: `/api/projects/${encodeURIComponent(project.id)}/image?path=${encodeURIComponent(file.path)}`,
+          alt: file.path.split("/").at(-1),
+          path: file.path,
+          width: file.width,
+          height: file.height,
+          onOpenLightbox: (img) => openImage(img),
+        });
       } else if (file.kind === "video") {
+        const { mountVideoPlayer, mediaUrl } = await import("./media-player.js");
+        if (sequence !== request) return;
         videoPlayer = mountVideoPlayer(body, {
           src: mediaUrl(project.id, file.path),
           initialTime: options.videoTime,
@@ -714,8 +818,12 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
         });
         appendMarkdownPreview(body, markdown);
       } else if (file.kind === "csv") {
-        renderDelimited(body, file.text, file.path.toLowerCase().endsWith(".tsv") ? "\t" : ",", lineStart, lineEnd);
+        const { parseDelimited } = await import("./tabular.js");
+        if (sequence !== request) return;
+        renderDelimited(body, file.text, file.path.toLowerCase().endsWith(".tsv") ? "\t" : ",", lineStart, lineEnd, parseDelimited);
       } else if (file.kind === "diff" && !lineStart) {
+        const { renderDiff } = await import("./diff-preview.js");
+        if (sequence !== request) return;
         diffView = renderDiff(body, file.text);
       } else if (jsonTreeShown) {
         // JSON opens as a tree. Line references select source below.
@@ -774,7 +882,12 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     fileActions.hide();
     compareHead.hidden = true;
     download.hidden = true;
+    inlineImageViewer?.dispose();
+    inlineImageViewer = undefined;
     videoPlayer?.dispose();
+    const seq = ++request;
+    const { mountVideoPlayer } = await import("./media-player.js");
+    if (seq !== request || signal.aborted) return;
     body.replaceChildren();
     videoPlayer = mountVideoPlayer(body, {
       src: item.url,
@@ -798,7 +911,10 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     const sequence = ++request;
     skeleton(body, 4);
     try {
-      const diff = await api(`/api/projects/${encodeURIComponent(project.id)}/file?compare=head&path=${encodeURIComponent(path)}`);
+      const [diff, { renderDiff }] = await Promise.all([
+        api(`/api/projects/${encodeURIComponent(project.id)}/file?compare=head&path=${encodeURIComponent(path)}`),
+        import("./diff-preview.js"),
+      ]);
       if (sequence !== request) return;
       heading.textContent = `${path.split("/").at(-1)} · HEAD`;
       body.replaceChildren();
@@ -905,7 +1021,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     if (
       image &&
       !image.closest(".pi-code-block") &&
-      !image.closest(".pi-image-lightbox, .pi-files-panel, .pi-image-compare-dialog, .pi-video-compare-dialog")
+      !image.closest(".pi-inline-image-viewer, .pi-image-lightbox, .pi-files-panel, .pi-image-compare-dialog, .pi-video-compare-dialog")
     ) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -930,13 +1046,15 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     revealTree: () => fileLayout.select("files"),
     getHistoricalArtifacts,
     onOpen: openArtifact,
-    onCompareImages: (items) => {
+    onCompareImages: async (items) => {
       comparison?.close?.();
-      comparison = openImageCompare(root, items, getProject()?.id);
+      const { openImageCompare } = await import("./image-compare.js");
+      if (!signal.aborted) comparison = openImageCompare(root, items, getProject()?.id);
     },
-    onCompareVideos: (items) => {
+    onCompareVideos: async (items) => {
       comparison?.close?.();
-      comparison = openVideoCompare(root, items, getProject()?.id);
+      const { openVideoCompare } = await import("./media-compare.js");
+      if (!signal.aborted) comparison = openVideoCompare(root, items, getProject()?.id);
     },
   });
 

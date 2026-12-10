@@ -4,7 +4,6 @@ import { mountFeedNav } from "./feed-nav.js";
 import { starterCards, takeStarter } from "./starter-cards.js";
 import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./status.js";
 import { mountIcons, actionIcon, icon } from "./icons.js";
-import { showUsage } from "./usage.js";
 import { mountComposerSize } from "./composer-size.js";
 import { disposeCodeBlocks } from "./code-blocks.js";
 import { setText, waitFor } from "./ui.js";
@@ -18,12 +17,8 @@ import { api, bridgeStarting, createHostCommand } from "./api.js";
 import { createCommands, isPaneCommand, webCoreCommands } from "./commands.js";
 import { createMentionPicker } from "./mention-picker.js";
 import { activityInfo } from "./tool-activity.js";
-import { createHistory } from "./history.js";
-import { selectSession } from "./resume.js";
 import { setPaneTone } from "./appearance.js";
-import { openModelPanel } from "./models-panel.js";
 import { researchEventRows } from "./research-events.js";
-import { mountPreview } from "./preview.js";
 import { renderMarkdown } from "./render.js";
 import { stage, imageURL, visionAttachments } from "./attachments.js";
 
@@ -270,7 +265,7 @@ export function mountConversation(
       if (turn === epoch && req === changesRequest) bar.hidden = true;
     }
   }
-  $("#changes-bar").onclick = () => closePreview.openChangedFiles();
+  $("#changes-bar").onclick = async () => (await ensurePreview())?.openChangedFiles();
   function notice(message, kind = "info") {
     const element = $("#notice");
     delete element.dataset.source;
@@ -330,86 +325,162 @@ export function mountConversation(
         void send();
       },
     });
-  const historyUI = createHistory({
-    surface,
-    input,
-    renderContent: (text, row) =>
-      messageText(
-        text,
-        { root, projectId: project.id, cwd: project.cwd },
-        row.role === "user",
-      ),
-    doubleEscape: () => {
-      const action = session?.preferences?.doubleEscape ?? "tree";
-      return actor !== "leader" && action === "fork" ? "tree" : action;
-    },
-    openFork: () => executeSlash({kind:"semantic-action",action:"fork",args:"",fromToolbar:true}),
-    loadHistory: async () => {
-      if (!currentKey) throw Error("Not connected");
-      if (actor === "leader") {
-        const state = await command("state");
-        if (state.sessionId !== session?.sessionId) throw Error("Session changed");
-        const history = await api("/api/projects/" + project.id + "/history?session=" +
-          encodeURIComponent(state.sessionId) + "&leaf=" + encodeURIComponent(("leafId" in state ? state.leafId : state.entries?.at(-1)?.id) ?? ""));
-        return {...history, filterMode:state.preferences?.historyFilter, canNavigate: state.treeNavigation, skipPrompt: state.skipBranchSummaryPrompt};
+  let historyCtrl = null, historyPromise = null, escapeAt = 0;
+  const getDoubleEscape = () => {
+    const action = session?.preferences?.doubleEscape ?? "tree";
+    return actor !== "leader" && action === "fork" ? "tree" : action;
+  };
+  const openForkFromShortcut = () =>
+    executeSlash({ kind: "semantic-action", action: "fork", args: "", fromToolbar: true });
+  function ensureHistory() {
+    if (signal.aborted) return Promise.resolve(null);
+    if (historyCtrl) return Promise.resolve(historyCtrl);
+    historyPromise ??= import("./history.js").then(({ createHistory }) => {
+      if (signal.aborted) return null;
+      return (historyCtrl = createHistory({
+        surface,
+        input,
+        renderContent: (text, row) =>
+          messageText(
+            text,
+            { root, projectId: project.id, cwd: project.cwd },
+            row.role === "user",
+          ),
+        doubleEscape: getDoubleEscape,
+        openFork: openForkFromShortcut,
+        loadHistory: async () => {
+          if (!currentKey) throw Error("Not connected");
+          if (actor === "leader") {
+            const state = await command("state");
+            if (state.sessionId !== session?.sessionId) throw Error("Session changed");
+            const history = await api("/api/projects/" + project.id + "/history?session=" +
+              encodeURIComponent(state.sessionId) + "&leaf=" + encodeURIComponent(("leafId" in state ? state.leafId : state.entries?.at(-1)?.id) ?? ""));
+            return {...history, filterMode:state.preferences?.historyFilter, canNavigate: state.treeNavigation, skipPrompt: state.skipBranchSummaryPrompt};
+          }
+          const view = await command("actor.read", { actorId: actor, knownTranscript: "" });
+          return {
+            filterMode: session?.preferences?.historyFilter,
+            entries: view.rows.map((row, i) => ({
+              ...row,
+              id: activityKey(row, i),
+              role:
+                row.kind === "user" && row.label && !/^You\b/.test(row.label)
+                  ? "activity"
+                  : row.kind,
+            })),
+          };
+        },
+        onNavigate: async ({sessionId, target, leaf, summarize, customInstructions}, cancel) => {
+          const turn = epoch, key = currentKey;
+          const valid = () => turn === epoch && key === currentKey && sessionId === session?.sessionId;
+          if (!valid()) throw Error("Session changed. Reopen history.");
+          const {id} = await command("tree.navigate", {target, leaf, summarize, customInstructions});
+          let result, cancelSent = false;
+          await waitFor(async () => {
+            if (!valid()) return true;
+            if (cancel.aborted && !cancelSent) {
+              cancelSent = true;
+              await command("tree.cancel", {id});
+            }
+            result = await command("tree.status", {id});
+            return !result.pending;
+          }, {signal, events:liveEvents, interval:1000, timeout:Infinity});
+          if (!valid()) return false;
+          if (result.error) throw Error(result.error);
+          if (result.cancelled) return false;
+          if (result.editorText && !hasDraft(draft())) {
+            input.value = result.editorText;
+            input.dispatchEvent(new Event("input"));
+          }
+          await refresh(turn);
+          return true;
+        },
+        onQuote: (text, row) => setQuote({ key: row.id, text }),
+        onReuse: (text) => {
+          input.value = input.value ? input.value + "\n" + text : text;
+          input.dispatchEvent(new Event("input"));
+          input.focus();
+        },
+      }));
+    });
+    return historyPromise;
+  }
+  const historyUI = {
+    open: async (key) => (await ensureHistory())?.open(key),
+    close: () => historyCtrl?.close(),
+    isOpen: () => Boolean(historyCtrl?.isOpen()),
+    handleShortcut(event) {
+      if (historyCtrl) return historyCtrl.handleShortcut(event);
+      if (input.disabled || event.defaultPrevented || event.isComposing || input.value.trim() ||
+          event.key !== "Escape" || surface.querySelector("dialog[open], :popover-open, #picker:not([hidden]), #mention-picker:not([hidden])") ||
+          event.composedPath().some(node => node !== input && node.matches?.("input, textarea, select, [contenteditable=true], #pending, #preview, #worktree-files"))) {
+        escapeAt = 0;
+        return;
       }
-      const view = await command("actor.read", { actorId: actor, knownTranscript: "" });
-      return {
-        filterMode: session?.preferences?.historyFilter,
-        entries: view.rows.map((row, i) => ({
-          ...row,
-          id: activityKey(row, i),
-          role:
-            row.kind === "user" && row.label && !/^You\b/.test(row.label)
-              ? "activity"
-              : row.kind,
-        })),
-      };
-    },
-    onNavigate: async ({sessionId, target, leaf, summarize, customInstructions}, cancel) => {
-      const turn = epoch, key = currentKey;
-      const valid = () => turn === epoch && key === currentKey && sessionId === session?.sessionId;
-      if (!valid()) throw Error("Session changed. Reopen history.");
-      const {id} = await command("tree.navigate", {target, leaf, summarize, customInstructions});
-      let result, cancelSent = false;
-      await waitFor(async () => {
-        if (!valid()) return true;
-        if (cancel.aborted && !cancelSent) {
-          cancelSent = true;
-          await command("tree.cancel", {id});
-        }
-        result = await command("tree.status", {id});
-        return !result.pending;
-      }, {signal, events:liveEvents, interval:1000, timeout:Infinity});
-      if (!valid()) return false;
-      if (result.error) throw Error(result.error);
-      if (result.cancelled) return false;
-      if (result.editorText && !hasDraft(draft())) {
-        input.value = result.editorText;
-        input.dispatchEvent(new Event("input"));
+      if (event.repeat) return;
+      const now = performance.now();
+      if (escapeAt && now - escapeAt <= 500) {
+        event.preventDefault();
+        event.stopPropagation();
+        escapeAt = 0;
+        const action = getDoubleEscape();
+        if (action === "fork") void openForkFromShortcut();
+        else if (action === "tree") void ensureHistory().then((h) => h?.open());
+        return;
       }
-      await refresh(turn);
-      return true;
+      escapeAt = now;
     },
-    onQuote: (text, row) => setQuote({ key: row.id, text }),
-    onReuse: (text) => {
-      input.value = input.value ? input.value + "\n" + text : text;
-      input.dispatchEvent(new Event("input"));
-      input.focus();
-    },
-  });
+  };
   host.addEventListener("keydown", historyUI.handleShortcut, { signal });
-  $("#history").onclick = () => historyUI.open();
-  const closePreview = mountPreview({
-    layoutKey: "rpi-file-layout:" + workspace.id + ":" + paneId,
-    getHistoricalArtifacts: () =>
-      nativeHistoryQuery ? api("/api/projects/" + project.id + "/session-artifacts?" + nativeHistoryQuery) : Promise.resolve([]),
-    root,
-    surface,
-    getProject: () => project,
-    api,
-    canReveal,
-  });
+  $("#history").onclick = () => void historyUI.open();
+
+  let previewCtrl = null, previewPromise = null;
+  function ensurePreview() {
+    if (signal.aborted) return Promise.resolve(null);
+    if (previewCtrl) return Promise.resolve(previewCtrl);
+    previewPromise ??= import("./preview.js").then(({ mountPreview }) => {
+      if (signal.aborted) return null;
+      return (previewCtrl = mountPreview({
+        layoutKey: "rpi-file-layout:" + workspace.id + ":" + paneId,
+        getHistoricalArtifacts: () =>
+          nativeHistoryQuery ? api("/api/projects/" + project.id + "/session-artifacts?" + nativeHistoryQuery) : Promise.resolve([]),
+        root,
+        surface,
+        getProject: () => project,
+        api,
+        canReveal,
+      }));
+    });
+    return previewPromise;
+  }
+  const closePreview = () => previewCtrl?.();
+  root.addEventListener("click", (event) => {
+    if (previewCtrl) return;
+    const img = event.target.closest?.("img");
+    if (img && !img.closest(".pi-code-block, .pi-inline-image-viewer, .pi-image-lightbox, .pi-files-panel, .pi-image-compare-dialog, .pi-video-compare-dialog")) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void ensurePreview().then((p) => p && img.isConnected && img.click());
+      return;
+    }
+    const link = event.target.closest?.("a[data-project-file]");
+    if (link && !link.closest(".pi-files-panel")) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void ensurePreview().then((p) => p && link.isConnected && link.click());
+    }
+  }, { signal });
+  root.addEventListener("pointerover", (event) => {
+    if (previewCtrl) return;
+    const link = event.target.closest?.("a[data-project-file], .pi-inline-file-chip");
+    if (link && !link.closest(".pi-files-panel")) {
+      void ensurePreview().then((p) => {
+        if (p && link.isConnected && link.matches(":hover")) {
+          link.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, clientX: event.clientX, clientY: event.clientY }));
+        }
+      });
+    }
+  }, { signal });
   async function choose(p, id) {
     if (historyUI.isOpen()) historyUI.close();
     if (surface.matches(".preview-open, .files-open")) closePreview();
@@ -1661,6 +1732,7 @@ export function mountConversation(
           const clone = commandName === "clone";
           let entryId = op.entryId;
           if (commandName === "fork" && !entryId) {
+            const { selectSession } = await import("./resume.js");
             const choices = command("session.fork.choices").then(rows => rows.map(row => ({id:row.entryId, name:row.text})));
             entryId = await selectSession(root, choices, null, {fork:true});
             if (!entryId) return;
@@ -1695,6 +1767,7 @@ export function mountConversation(
           await finishSwitch(commandName === "new" ? "New session started" : clone ? "Session cloned" : "Session forked", result.destination);
           return;
         } else if (commandName === "resume") {
+          const { selectSession } = await import("./resume.js");
           const base = "/api/projects/" + project.id;
           const sessions = api(base + "/sessions");
           if (turn !== epoch || session.sessionId !== owner) return;
@@ -1758,6 +1831,7 @@ export function mountConversation(
     if (!session) return;
     const turn = epoch,
       owner = session.sessionId;
+    const { openModelPanel } = await import("./models-panel.js");
     await openModelPanel({
       root,
       project,
@@ -1772,9 +1846,10 @@ export function mountConversation(
     }).catch((e) => notice(e.message, "error"));
   }
   $("#model").onclick = () => showModels();
-  const openUsage = () =>
-    session &&
-    showUsage(
+  const openUsage = async () => {
+    if (!session) return;
+    const { showUsage } = await import("./usage.js");
+    return showUsage(
       root,
       session,
       actor,
@@ -1782,6 +1857,7 @@ export function mountConversation(
       actorUsage,
       nativeHistoryQuery ? () => api("/api/projects/" + project.id + "/usage?" + nativeHistoryQuery) : null,
     );
+  };
   $("#context").onclick = openUsage;
   const flushDraft = () => {
     if (draftTimer) save();
@@ -1804,19 +1880,22 @@ export function mountConversation(
       historyUI.handleShortcut(event);
     },
     refreshRoutes,
-    openFiles: closePreview.openFiles,
+    openFiles: async () => (await ensurePreview())?.openFiles(),
     openFile(ref) {
       const [, path, line, end] = ref.match(/^(.*?)(?:#L(\d+)(?:-L?(\d+))?)?$/);
-      const link = el("a");
-      link.dataset.projectFile = path;
-      link.href = "#";
-      if (line) {
-        link.dataset.line = line;
-        link.dataset.lineEnd = end || line;
-      }
-      surface.append(link);
-      link.click();
-      link.remove();
+      void ensurePreview().then((p) => {
+        if (!p) return;
+        const link = el("a");
+        link.dataset.projectFile = path;
+        link.href = "#";
+        if (line) {
+          link.dataset.line = line;
+          link.dataset.lineEnd = end || line;
+        }
+        surface.append(link);
+        link.click();
+        link.remove();
+      });
     },
     event(type, data) {
       liveEvents.dispatchEvent(new MessageEvent(type, { data }));
@@ -1830,7 +1909,7 @@ export function mountConversation(
       cancelAnimationFrame(selectionFrame);
       observer.disconnect();
       abort.abort();
-      closePreview.dispose();
+      previewCtrl?.dispose();
       streamView.dispose();
       for (const dialog of root.querySelectorAll("dialog[open]"))
         dialog.close();
