@@ -24,7 +24,9 @@ export function compareExperiments(list, records) {
     ])
       row.insertCell().textContent = String(v ?? "—");
   }
-  list.append(table);
+  const wrap = element("div", "", "pi-table-wrap");
+  wrap.append(table);
+  list.append(wrap);
 }
 export function drawTracks(list, records) {
   const tracks = new Map(),

@@ -27,8 +27,9 @@ export async function copyToClipboard(text) {
 export function messageCopyButton(getText) {
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "message-copy";
-  button.title = "复制消息原文";
+  button.className = "message-copy icon-action";
+  button.title = "Copy";
+  button.setAttribute("aria-label", "Copy");
   const glyph = document.createElement("span");
   const label = document.createElement("span");
   label.setAttribute("aria-live", "polite");
@@ -37,13 +38,14 @@ export function messageCopyButton(getText) {
   function show(symbol, text) {
     icon(glyph, symbol);
     label.textContent = text;
+    label.hidden = !text;
   }
-  show("copy", "复制");
+  show("copy", "");
   button.onclick = async () => {
     const copied = await copyToClipboard(getText());
     clearTimeout(timer);
-    show(copied ? "check" : "close", copied ? "已复制" : "复制失败");
-    timer = setTimeout(() => show("copy", "复制"), 1600);
+    show(copied ? "check" : "close", copied ? "Copied" : "Failed");
+    timer = setTimeout(() => show("copy", ""), 1400);
   };
   return button;
 }

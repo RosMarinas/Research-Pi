@@ -373,6 +373,11 @@ export function mountArtifactDrawer(
   };
   return {
     open,
+    openChanged() {
+      changesOnly = true;
+      if (panel.hidden) open();
+      else show("worktree");
+    },
     close: hide,
     dispose() {
       hide();

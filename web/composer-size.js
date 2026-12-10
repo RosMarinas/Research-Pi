@@ -9,9 +9,17 @@ export function mountComposerSize(host, composer, input, grip, sizeKey) {
       composerSize[sizeClass()] ??
       (host.clientWidth <= 440 || host.clientHeight <= 300);
     composer.classList.toggle("compact", compact);
-    input.style.height = compact
-      ? "26px"
-      : Math.min(composerSize.height || 46, host.clientHeight * 0.42) + "px";
+    if (compact) {
+      input.style.height = "26px";
+    } else if (composerSize.manual && composerSize.height) {
+      input.style.height =
+        Math.min(composerSize.height, Math.max(60, host.clientHeight * 0.42)) + "px";
+    } else {
+      input.style.height = "auto";
+      const maxH = Math.min(240, Math.max(80, host.clientHeight * 0.42));
+      input.style.height =
+        Math.max(40, Math.min(input.scrollHeight || 40, maxH)) + "px";
+    }
     input.placeholder = compact
       ? "Message…"
       : input.dataset.destination || "Message…";
@@ -26,8 +34,10 @@ export function mountComposerSize(host, composer, input, grip, sizeKey) {
   }
   function resizeComposer(height) {
     composerSize[sizeClass()] = height < 35;
-    if (height >= 35)
-      composerSize.height = Math.min(height, host.clientHeight * 0.42);
+    if (height >= 35) {
+      composerSize.manual = true;
+      composerSize.height = Math.min(height, Math.max(80, host.clientHeight * 0.42));
+    }
     fitComposer();
   }
   grip.onpointerdown = (event) => {
@@ -59,14 +69,27 @@ export function mountComposerSize(host, composer, input, grip, sizeKey) {
     }
     suppressClick = false;
   };
+  grip.ondblclick = () => {
+    delete composerSize.manual;
+    delete composerSize.height;
+    composerSize[sizeClass()] = false;
+    fitComposer();
+    storeComposer();
+  };
   grip.onkeydown = (event) => {
     if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
     event.preventDefault();
     resizeComposer(input.offsetHeight + (event.key === "ArrowUp" ? 24 : -24));
     storeComposer();
   };
+  input.addEventListener("input", fitComposer);
   const observer = new ResizeObserver(fitComposer);
   observer.observe(host);
+  const origDisconnect = observer.disconnect.bind(observer);
+  observer.disconnect = () => {
+    origDisconnect();
+    input.removeEventListener("input", fitComposer);
+  };
   fitComposer();
   return { fitComposer, observer };
 }

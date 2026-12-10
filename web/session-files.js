@@ -1,3 +1,4 @@
+import { actionIcon } from "./icons.js";
 import { openPaneDialog } from "./pane-dialog.js";
 
 export async function chooseSessionFile(surface, action, argument) {
@@ -9,11 +10,22 @@ export async function chooseSessionFile(surface, action, argument) {
     !/^(?:html|jsonl|[^/\\]+\.(?:html|jsonl))$/i.test(arg)
   )
     throw Error("Choose an HTML or JSONL download filename");
+
   const dialog = document.createElement("dialog");
   dialog.className = "session-file-dialog";
-  const form = document.createElement("section");
+
+  const header = document.createElement("header");
   const title = document.createElement("strong");
-  title.textContent = importing ? "Import session" : "Export current branch";
+  title.textContent = importing ? "Import session" : "Export branch";
+  const close = actionIcon(document.createElement("button"), "close", "Close");
+  close.type = "button";
+  close.classList.add("close");
+  close.onclick = () => dialog.close("");
+  header.append(title, close);
+
+  const body = document.createElement("section");
+  body.className = "file-transfer-body";
+
   const field = document.createElement(importing ? "input" : "select");
   if (importing) {
     field.type = "file";
@@ -32,26 +44,37 @@ export async function chooseSessionFile(surface, action, argument) {
     "aria-label",
     importing ? "Pi session file" : "Export format",
   );
+
   const note = document.createElement("small");
+  note.className = "dialog-note";
   note.textContent = importing
-    ? "Open a trusted session as a new copy in this worktree." +
+    ? "Open a trusted JSONL file as a new session." +
       (arg ? " File: " + arg : "")
     : "";
-  const ok = document.createElement("button"),
-    cancel = document.createElement("button");
+  if (!note.textContent) note.hidden = true;
+  body.append(field, note);
+
+  const footer = document.createElement("footer");
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "ui-btn ui-btn-ghost";
+  cancel.textContent = "Cancel";
+  cancel.onclick = () => dialog.close("");
+
+  const ok = document.createElement("button");
   ok.type = "button";
+  ok.className = "ui-btn ui-btn-primary";
   ok.disabled = importing && !arg;
   field.onchange = () => {
     ok.disabled = importing && !arg && !field.files?.length;
   };
   ok.onclick = () => dialog.close("ok");
   ok.textContent = importing ? "Import" : "Download";
-  cancel.type = "button";
-  cancel.textContent = "Cancel";
-  cancel.onclick = () => dialog.close("");
-  form.append(title, field, note, ok, cancel);
-  dialog.append(form);
+
+  footer.append(cancel, ok);
+  dialog.append(header, body, footer);
   surface.append(dialog);
+
   const result = new Promise((resolve) =>
     dialog.addEventListener(
       "close",

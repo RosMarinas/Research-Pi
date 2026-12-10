@@ -1,12 +1,37 @@
 import { element } from "./ui.js";
 import { statusLabel } from "./status.js";
 
-export function timelineBar(events) {
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return totalSec + "s";
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  if (m < 60) return `${m}m${s ? " " + s + "s" : ""}`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+function clockTime(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  return new Date(ms).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+export function timelineBar(events, minAt, maxAt) {
   const bar = element("span", "", "timeline-bar");
-  const from = Date.parse(events[0].at),
-    to = Date.parse(events.at(-1).at);
+  if (!events?.length) return bar;
+  const from = Number.isFinite(minAt) && minAt > 0 ? minAt : Date.parse(events[0].at);
+  const to =
+    Number.isFinite(maxAt) && maxAt > from
+      ? maxAt
+      : Date.parse(events.at(-1).at);
   bar.title = [from, to].map((t) => new Date(t).toLocaleString()).join(" — ");
-  const scale = (t) => (100 * (Date.parse(t) - from)) / Math.max(1, to - from);
+  const scale = (t) =>
+    Math.min(100, Math.max(0, (100 * (Date.parse(t) - from)) / Math.max(1, to - from)));
   let span;
   for (const e of events) {
     const state = !/^(Sent|Received) /.test(e.label || "");
@@ -23,8 +48,150 @@ export function timelineBar(events) {
     bar.append(mark);
   }
   if (span)
-    span.style.width = Math.max(0, 100 - parseFloat(span.style.left)) + "%";
+    span.style.width =
+      Math.max(1.5, scale(events.at(-1).at) - parseFloat(span.style.left)) + "%";
   return bar;
+}
+
+export function drawDelegationTree(parent, data, { open, split } = {}) {
+  const nodes = data?.nodes || [];
+  if (!nodes.length) {
+    parent.textContent = "No agents in this worktree";
+    return;
+  }
+  const hasLive = nodes.some((n) => n.id !== "research-leader" && n.active);
+  let mode = hasLive ? "active" : "all";
+  let query = "";
+
+  const toolbar = element("div", "", "board-toolbar");
+  const filterGroup = element("div", "", "board-filter");
+  const activeBtn = element("button", "Active");
+  const allBtn = element("button", "All");
+  activeBtn.type = allBtn.type = "button";
+  const search = element("input", "", "board-search");
+  search.type = "search";
+  search.placeholder = "Filter agents";
+  search.setAttribute("aria-label", "Filter agents");
+  const spanLabel = element(
+    "small",
+    data.minAt && data.maxAt ? `${clockTime(data.minAt)} — ${clockTime(data.maxAt)}` : "",
+    "board-span",
+  );
+  filterGroup.append(activeBtn, allBtn);
+  toolbar.append(filterGroup, search, spanLabel);
+
+  const tree = element("div", "", "board-tree");
+
+  function render() {
+    activeBtn.setAttribute("aria-pressed", String(mode === "active"));
+    allBtn.setAttribute("aria-pressed", String(mode === "all"));
+    const q = query.trim().toLowerCase();
+    const visible = nodes.filter((n) => {
+      if (mode === "active" && !n.active && n.id !== "research-leader") return false;
+      if (q && ![n.label, n.role, n.status, n.id].join(" ").toLowerCase().includes(q))
+        return false;
+      return true;
+    });
+    tree.replaceChildren();
+    if (!visible.length) {
+      tree.append(element("p", "No matching agents", "board-empty"));
+      return;
+    }
+    for (const node of visible) {
+      const row = element("details", "", "board-row");
+      row.style.setProperty("--depth", String(Math.min(node.depth || 0, 5)));
+      const head = element("summary", "", "board-row-head");
+
+      const identity = element("span", "", "board-identity");
+      const dot = element("span", "", "board-state");
+      statusLabel(dot, node.status);
+      dot.textContent = "";
+      dot.title = node.status;
+      const name = element("strong", node.label);
+      identity.append(dot, name);
+      if (node.role) identity.append(element("small", node.role, "board-role"));
+
+      const metrics = element("span", "", "board-metrics");
+      const dur = formatDuration(node.durationMs);
+      if (dur) metrics.append(element("span", dur, "board-duration"));
+      const msgTotal = (node.msgIn || 0) + (node.msgOut || 0);
+      if (msgTotal) metrics.append(element("span", "⇄ " + msgTotal, "board-msgs"));
+
+      const gantt = element("span", "", "board-gantt");
+      if (node.events?.length) {
+        gantt.append(timelineBar(node.events, data.minAt, data.maxAt));
+      }
+
+      const actions = element("span", "", "board-actions");
+      if (open) {
+        const openBtn = element("button", "Open", "ui-btn ui-btn-sm");
+        openBtn.type = "button";
+        openBtn.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          open(node.id);
+        };
+        actions.append(openBtn);
+      }
+      if (split) {
+        const splitBtn = element("button", "◫", "ui-btn ui-btn-ghost ui-btn-sm");
+        splitBtn.type = "button";
+        splitBtn.title = "Split right";
+        splitBtn.setAttribute("aria-label", "Split right: " + node.label);
+        splitBtn.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          split(node.id);
+        };
+        actions.append(splitBtn);
+      }
+
+      head.append(identity, metrics, gantt, actions);
+      row.append(head);
+      row.ontoggle = () => {
+        if (row.open && row.children.length === 1) {
+          const log = element("div", "", "board-events");
+          if (!node.events?.length) {
+            log.append(element("small", "No recorded events"));
+          } else {
+            for (const ev of node.events.slice(-24)) {
+              log.append(
+                element(
+                  "small",
+                  new Date(ev.at).toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                    hour12: false,
+                  }) +
+                    " · " +
+                    ev.label,
+                ),
+              );
+            }
+          }
+          row.append(log);
+        }
+      };
+      tree.append(row);
+    }
+  }
+
+  activeBtn.onclick = () => {
+    mode = "active";
+    render();
+  };
+  allBtn.onclick = () => {
+    mode = "all";
+    render();
+  };
+  search.oninput = () => {
+    query = search.value;
+    render();
+  };
+
+  parent.replaceChildren(toolbar, tree);
+  render();
 }
 
 export function drawNetwork(parent, data, open) {

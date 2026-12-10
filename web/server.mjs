@@ -14,13 +14,18 @@ import { residentRequest } from "../.pi/lib/web-terminal.mjs";
 import { stopNativeRuntime } from "../.pi/lib/native-runtime-launcher.mjs";
 import { chooseFolder, droppedFolder } from "./folder-picker.mjs";
 import {
+  actorDelegationBoard,
   actorNetwork,
   actorTimeline,
   runtimeRows,
   experimentHistory,
 } from "./runtime-panel.mjs";
 import { workspaceIndex } from "./worktrees.mjs";
-import { listWorktreeFiles } from "./worktree-files.mjs";
+import {
+  listWorktreeFiles,
+  searchWorktreeFiles,
+  summarizeWorktreeChanges,
+} from "./worktree-files.mjs";
 import { loadSessionHistory } from "./history-server.mjs";
 import { roleSettings } from "./role-settings.mjs";
 import { createRequire } from "node:module";
@@ -279,6 +284,7 @@ const files = new Map([
   ["/attachments.js", "attachments.js"],
   ["/render.js", "render.js"],
   ["/commands.js", "commands.js"],
+  ["/mention-picker.js", "mention-picker.js"],
 ]);
 for (const asset of ["katex.mjs", "marked-cjk-friendly.mjs", "katex.min.css"]) {
   files.set("/vendor/" + asset, "vendor/" + asset);
@@ -316,6 +322,7 @@ const styleSources = [
   "render.css",
   "history.css",
   "material.css",
+  "dialogs.css",
   "preview-ui.css",
 ];
 const css = Buffer.from(
@@ -575,7 +582,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
     const runtimeRoute =
-      /^\/api\/worktrees\/([a-f0-9]{24}(?:-analysis)?)\/(runtime|timeline|experiments|topology|memory-entry|watch-job)$/.exec(
+      /^\/api\/worktrees\/([a-f0-9]{24}(?:-analysis)?)\/(runtime|timeline|board|experiments|topology|memory-entry|watch-job)$/.exec(
         path,
       );
     if (req.method === "GET" && runtimeRoute) {
@@ -662,6 +669,16 @@ const server = http.createServer(async (req, res) => {
         return output(
           200,
           actorNetwork(snapshot, scope.workspaceKey, runtimeApi),
+        );
+      if (runtimeRoute[2] === "board")
+        return output(
+          200,
+          actorDelegationBoard(
+            snapshot,
+            scope.workspaceKey,
+            runtimeApi,
+            await runtimeApi.readRuntimeEvents(scope),
+          ),
         );
       if (runtimeRoute[2] === "timeline")
         return output(
@@ -855,6 +872,28 @@ const server = http.createServer(async (req, res) => {
           url.searchParams.get("dir") || "",
         ),
       );
+    }
+    const fileSearchRoute =
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/file-search$/.exec(path);
+    if (fileSearchRoute) {
+      if (req.method !== "GET") return output(405, { error: "Method not allowed" });
+      const project = await projectForRead(fileSearchRoute[1]);
+      if (!project) return output(404, { error: "Worktree not found" });
+      return output(
+        200,
+        await searchWorktreeFiles(
+          project.cwd,
+          url.searchParams.get("q") || "",
+        ),
+      );
+    }
+    const changesRoute =
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/changes$/.exec(path);
+    if (changesRoute) {
+      if (req.method !== "GET") return output(405, { error: "Method not allowed" });
+      const project = await projectForRead(changesRoute[1]);
+      if (!project) return output(404, { error: "Worktree not found" });
+      return output(200, await summarizeWorktreeChanges(project.cwd));
     }
     const resolveFilesRoute =
       /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/files\/resolve$/.exec(path);

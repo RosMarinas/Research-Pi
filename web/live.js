@@ -16,6 +16,8 @@ import { createStreamView } from "./stream-view.js";
 import { composeMessage, hasDraft } from "./drafts.js";
 import { api, bridgeStarting, createHostCommand } from "./api.js";
 import { createCommands, isPaneCommand, webCoreCommands } from "./commands.js";
+import { createMentionPicker } from "./mention-picker.js";
+import { activityInfo } from "./tool-activity.js";
 import { createHistory } from "./history.js";
 import { selectSession } from "./resume.js";
 import { setPaneTone } from "./appearance.js";
@@ -84,17 +86,65 @@ export function mountConversation(
   analysisButton.onclick = async () => {
     analysisButton.disabled = true;
     analysisButton.setAttribute("aria-busy", "true");
-    analysisButton.querySelector(".analysis-caption").textContent = "正在打开…";
+    analysisButton.title = "Opening Analysis…";
     try { await notifyShell("analysis"); }
     catch (error) { notice(error.message, "error"); }
     finally {
       analysisButton.disabled = false;
       analysisButton.removeAttribute("aria-busy");
-      analysisButton.querySelector(".analysis-caption").textContent = "打开 Analysis";
+      analysisButton.title = "Analysis";
     }
   };
   $("#split").onclick = () => notifyShell("split");
   $(".mobile").onclick = () => notifyShell("menu");
+  const sessionMenuBtn = $("#session-menu");
+  const sessionMenuList = $("#session-menu-list");
+  actionIcon(sessionMenuBtn, "more", "Session actions");
+  const closeSessionMenu = () => {
+    if (!sessionMenuList.hidden) {
+      sessionMenuList.hidden = true;
+      sessionMenuBtn.setAttribute("aria-expanded", "false");
+    }
+  };
+  sessionMenuBtn.onclick = (e) => {
+    e.stopPropagation();
+    const opening = sessionMenuList.hidden;
+    sessionMenuList.hidden = !opening;
+    sessionMenuBtn.setAttribute("aria-expanded", String(opening));
+  };
+  for (const [label, run] of [
+    ["New session", () => executeSlash({ kind: "host-command", name: "new", command: "/new", source: "builtin", fromToolbar: true })],
+    ["Resume session", () => executeSlash({ kind: "host-command", name: "resume", command: "/resume", source: "builtin", fromToolbar: true })],
+    ["Session info", () => executeSlash({ kind: "semantic-action", action: "session", args: "", source: "builtin", fromToolbar: true })],
+    ["Usage", () => openUsage()],
+    ["Settings", () => executeSlash({ kind: "semantic-action", action: "settings", args: "", source: "builtin", fromToolbar: true })],
+    ["Shortcuts", () => executeSlash({ kind: "semantic-action", action: "hotkeys", args: "", source: "builtin", fromToolbar: true })],
+  ]) {
+    const item = el("button", "", label);
+    item.type = "button";
+    item.setAttribute("role", "menuitem");
+    item.onclick = () => {
+      closeSessionMenu();
+      void run();
+    };
+    sessionMenuList.append(item);
+  }
+  root.addEventListener("pointerdown", (e) => {
+    if (!sessionMenuList.hidden && !e.target.closest?.("#session-menu, #session-menu-list"))
+      closeSessionMenu();
+  }, { signal });
+  document.addEventListener("pointerdown", (e) => {
+    if (!sessionMenuList.hidden && !host.contains(e.target))
+      closeSessionMenu();
+  }, { signal });
+  host.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !sessionMenuList.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSessionMenu();
+      sessionMenuBtn.focus();
+    }
+  }, { capture: true, signal });
   const liveEvents = new EventTarget();
   function layout(data) {
     surface.toggleAttribute("data-split", data.multiple);
@@ -144,7 +194,83 @@ export function mountConversation(
     refreshing = false,
     dirty = false;
   let commandUI,
-    scopeSignature = "";
+    mentionUI,
+    scopeSignature = "",
+    deliveryMode = "followUp",
+    workingSince = 0,
+    workingTicker = 0,
+    changesRequest = 0,
+    recallIndex = -1,
+    recallDraft = "",
+    recalling = false;
+  function formatElapsed(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+  function paintWorking(status = previousStatus) {
+    const workingNode = $("#working");
+    if (!isWorking(status)) {
+      workingNode.hidden = true;
+      return;
+    }
+    workingNode.hidden = false;
+    const running = [...liveTools.values()].findLast((t) => t.phase === "running");
+    let label =
+      ({ compacting: "Compacting", retrying: "Retrying", starting: "Starting", cancelling: "Cancelling" })[status] ||
+      "Working";
+    if (running) {
+      const info = activityInfo(running);
+      const toolLabel = [info.verb, info.object].filter(Boolean).join(" ");
+      if (toolLabel) label = toolLabel;
+    }
+    const elapsed = workingSince ? formatElapsed(Date.now() - workingSince) : "";
+    setText($("#working span"), elapsed ? label + " · " + elapsed : label + "…");
+  }
+  function stopWorkingTimer() {
+    clearInterval(workingTicker);
+    workingTicker = 0;
+    workingSince = 0;
+  }
+  function syncDeliveryMode() {
+    for (const b of $("#delivery-mode").querySelectorAll("button[data-mode]"))
+      b.setAttribute("aria-pressed", String(b.dataset.mode === deliveryMode));
+  }
+  for (const b of $("#delivery-mode").querySelectorAll("button[data-mode]")) {
+    b.onclick = () => {
+      deliveryMode = b.dataset.mode;
+      syncDeliveryMode();
+      input.focus();
+    };
+  }
+  async function refreshChanges(turn) {
+    const p = project;
+    const bar = $("#changes-bar");
+    if (!p?.connected || actor !== "leader") {
+      bar.hidden = true;
+      return;
+    }
+    const req = ++changesRequest;
+    try {
+      const summary = await api("/api/projects/" + p.id + "/changes");
+      if (turn !== epoch || req !== changesRequest || project !== p) return;
+      if (!summary?.git || !summary.count) {
+        bar.hidden = true;
+        return;
+      }
+      bar.replaceChildren(
+        el("span", "", summary.count + (summary.count === 1 ? " file" : " files")),
+      );
+      if (summary.added) bar.append(el("span", "diff-add", "+" + summary.added));
+      if (summary.deleted) bar.append(el("span", "diff-del", "-" + summary.deleted));
+      bar.title = "Review changed files";
+      bar.hidden = false;
+    } catch {
+      if (turn === epoch && req === changesRequest) bar.hidden = true;
+    }
+  }
+  $("#changes-bar").onclick = () => closePreview.openChangedFiles();
   function notice(message, kind = "info") {
     const element = $("#notice");
     delete element.dataset.source;
@@ -176,6 +302,33 @@ export function mountConversation(
       openHistory: (key) => historyUI.open(key),
       notice,
       setQuote,
+      forkFrom: (entryId) => {
+        if (!session?.treeNavigation) {
+          notice("Fork is unavailable in this session");
+          return;
+        }
+        if (busy || input.disabled || isWorking(previousStatus)) {
+          notice("Wait for the active task to finish before forking");
+          return;
+        }
+        void executeSlash({
+          kind: "semantic-action",
+          action: "fork",
+          args: "",
+          entryId,
+          fromToolbar: true,
+        });
+      },
+      retryTurn: () => {
+        if (input.disabled || busy || isWorking(previousStatus)) return;
+        const latest = sentMessages().at(-1);
+        if (!latest) return;
+        if (!input.value.trim()) {
+          input.value = latest;
+          input.dispatchEvent(new Event("input"));
+        }
+        void send();
+      },
     });
   const historyUI = createHistory({
     surface,
@@ -264,6 +417,8 @@ export function mountConversation(
 
     clearTimeout(timer);
     timer = null;
+    stopWorkingTimer();
+    closeSessionMenu();
     poller.cancel(paneId);
     transcriptVersion = "";
     project = p;
@@ -282,10 +437,17 @@ export function mountConversation(
     dirty = false;
     rendered = new Map();
     dialogSignature = "";
+    deliveryMode = "followUp";
+    syncDeliveryMode();
+    recallIndex = -1;
+    recallDraft = "";
     streamView.reset();
     input.disabled = true;
     input.value = "";
     $("#stop-turn").hidden = true;
+    $("#delivery-mode").hidden = true;
+    $("#changes-bar").hidden = true;
+    sessionMenuBtn.hidden = true;
     $(".send").disabled = true;
     $(".selection").hidden = true;
     $("#quote").replaceChildren();
@@ -395,6 +557,7 @@ export function mountConversation(
           liveTools.delete(liveTools.keys().next().value);
         pendingToolPaint =
           document.hidden || !render(leaderRows(session, true));
+        paintWorking();
       });
       events.addEventListener("delta", (e) => {
         if (turn !== epoch || actor !== "leader") return;
@@ -595,8 +758,19 @@ export function mountConversation(
     $(".send").disabled = input.disabled || busy || !canSend();
   }
   function showTurn(status, queue) {
-    $("#working").hidden = !isWorking(status);
-    setText($("#working span"), ({compacting:"Compacting…", retrying:"Retrying…", starting:"Starting…", cancelling:"Cancelling…"})[status] || "Working…");
+    const working = isWorking(status);
+    if (working) {
+      if (!workingSince) workingSince = Date.now();
+      if (!workingTicker)
+        workingTicker = setInterval(() => paintWorking(), 1000);
+      paintWorking(status);
+    } else {
+      stopWorkingTimer();
+      $("#working").hidden = true;
+      deliveryMode = "followUp";
+      syncDeliveryMode();
+    }
+    $("#delivery-mode").hidden = !working || input.disabled;
     stopButton.hidden = !stopTarget;
     const box = $("#turn-queue");
     box.hidden = !queue?.count;
@@ -624,7 +798,7 @@ export function mountConversation(
   };
   function interruptOnEscape(e) {
     if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || stopButton.hidden ||
-        root.querySelector("dialog[open], :popover-open") || !$("#picker").hidden ||
+        root.querySelector("dialog[open], :popover-open") || !$("#picker").hidden || !$("#mention-picker").hidden ||
         e.composedPath().some(node => node.matches?.("select, #preview, #worktree-files, #pending"))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -641,7 +815,7 @@ export function mountConversation(
     parent.replaceChildren();
     const req = items[0];
     if (req && actor !== "leader") {
-      const review = el("button", "", "Review in Leader");
+      const review = el("button", "ui-btn ui-btn-primary ui-btn-sm", "Review in Leader");
       review.title = req.title;
       review.onclick = () => notifyShell("actor", "leader");
       parent.append(review);
@@ -649,14 +823,15 @@ export function mountConversation(
     }
     if (!req) {
       if (native)
-        parent.textContent =
-          (native.title || "Native prompt") + " · Respond in the Pi terminal";
+        parent.append(
+          el("span", "pending-native", (native.title || "Native prompt") + " · Respond in the Pi terminal"),
+        );
       return;
     }
-    parent.append(
-      el("strong", "", req.title),
-      el("div", "", req.message || ""),
-    );
+    const head = el("div", "pending-head");
+    head.append(el("strong", "", req.title), el("span", "status-badge", "Needs input"));
+    parent.append(head);
+    if (req.message) parent.append(el("div", "pending-body", req.message));
     let field;
     if (req.kind === "select") {
       field = el("select");
@@ -675,8 +850,15 @@ export function mountConversation(
       field.setAttribute("aria-label", req.title);
       parent.append(field);
     }
+    const actions = el("div", "pending-actions");
+    const buttons = [];
     for (const cancel of [false, true]) {
-      const b = el("button", "", cancel ? "Cancel" : "Confirm");
+      const b = el(
+        "button",
+        cancel ? "ui-btn ui-btn-ghost ui-btn-sm" : "ui-btn ui-btn-primary ui-btn-sm",
+        cancel ? "Cancel" : "Confirm",
+      );
+      b.type = "button";
       const gen = epoch;
       b.onclick = async () => {
         for (const control of parent.querySelectorAll("button")) control.disabled = true;
@@ -695,8 +877,26 @@ export function mountConversation(
           }
         }
       };
-      parent.append(b);
+      buttons.push(b);
+      actions.append(b);
     }
+    parent.append(actions);
+    const [confirmBtn, cancelBtn] = buttons;
+    parent.onkeydown = (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelBtn.click();
+      } else if (
+        e.key === "Enter" &&
+        (field?.tagName === "TEXTAREA" ? e.metaKey || e.ctrlKey : true) &&
+        !e.target.closest?.(".pending-actions")
+      ) {
+        e.preventDefault();
+        confirmBtn.click();
+      }
+    };
   }
   async function readSessionState(turn, observation) {
     try {
@@ -783,6 +983,7 @@ export function mountConversation(
         actor === "leader" ? s.sessionId : actor,
       ]);
       const switching = currentKey && currentKey !== key;
+      const firstReady = !currentKey;
       if (switching) liveTools.clear();
       if (currentKey !== key) {
         if (draftTimer) save();
@@ -798,6 +999,7 @@ export function mountConversation(
         });
       }
       input.disabled = false;
+      sessionMenuBtn.hidden = actor !== "leader" || !project?.connected;
       const prompt = actor === "leader" && takeStarter(project.id, paneId);
       if (prompt) {
         input.value = [input.value, prompt].filter(Boolean).join("\n");
@@ -828,7 +1030,9 @@ export function mountConversation(
           status,
         )
       )
-        notifyShell("attention");
+        notifyShell("attention", status);
+      const finishedWork =
+        previousStatus && isWorking(previousStatus) && !isWorking(status);
       if (previousStatus !== status) {
         surface.dataset.activity = isWorking(status)
           ? "running"
@@ -836,8 +1040,7 @@ export function mountConversation(
             ? "failed"
             : "idle";
         if (
-          previousStatus &&
-          isWorking(previousStatus) &&
+          finishedWork &&
           ["ready", "completed"].includes(status) &&
           !matchMedia("(prefers-reduced-motion: reduce)").matches
         )
@@ -854,6 +1057,7 @@ export function mountConversation(
       previousStatus = status;
       showTurn(status, view ? view.queue : s.turn?.queue);
       showPending();
+      if (firstReady || switching || finishedWork) void refreshChanges(turn);
       const rows = view
         ? view.rows
         : unchanged && !pendingToolPaint && !idleChanged && !waitingForSelection
@@ -901,7 +1105,9 @@ export function mountConversation(
         if (connecting) delay = 1000;
         notice(connecting ? "" : e.message, connecting ? "info" : "error");
         $("#notice").dataset.source = "connection";
+        stopWorkingTimer();
         $("#working").hidden = true;
+        $("#delivery-mode").hidden = true;
         $("#turn-queue").hidden = true;
         statusLabel(
           $("#status"),
@@ -964,6 +1170,7 @@ export function mountConversation(
     commandUI.updateContextUsage(usage);
   }
   input.oninput = () => {
+    if (!recalling) recallIndex = -1;
     if (!currentKey) return;
     const d = draft();
     delete d.pending;
@@ -972,6 +1179,27 @@ export function mountConversation(
     draftTimer = setTimeout(save, 300);
     $(".send").disabled = busy || !canSend();
   };
+  function sentMessages() {
+    if (actor === "leader" && Array.isArray(session?.entries)) {
+      const list = [];
+      for (const e of session.entries) {
+        const m = e.message || e;
+        if (m.role !== "user") continue;
+        const text = typeof m.content === "string"
+          ? m.content
+          : (Array.isArray(m.content) ? m.content : [])
+              .filter((b) => b.type === "text")
+              .map((b) => b.text)
+              .join("\n");
+        const clean = text.split("\n\nAttachments (project paths)\n")[0].trim();
+        if (clean) list.push(clean);
+      }
+      if (list.length) return list;
+    }
+    return [...feed.querySelectorAll("article.mine .body")]
+      .map((n) => n.textContent?.trim())
+      .filter(Boolean);
+  }
   let selectionFrame;
   document.addEventListener(
     "selectionchange",
@@ -1115,7 +1343,9 @@ export function mountConversation(
     }
     const snapshot = JSON.stringify([d.text, d.citations, d.files]);
     const body = composeMessage(d.citations, deliveryCommand?.text ?? raw) + fileReferences(files);
-    const steer = deliveryCommand?.action === "steer";
+    const steer = deliveryCommand
+      ? deliveryCommand.action === "steer"
+      : isWorking(previousStatus) && deliveryMode === "steer";
     if (actor === "leader") {
       method = "prompt";
       params = { message: body, behavior: steer ? "steer" : "followUp" };
@@ -1177,6 +1407,71 @@ export function mountConversation(
   input.onkeydown = (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (commandUI.handleKeydown(e)) return;
+    if (mentionUI?.handleKeydown(e)) return;
+    if (
+      e.key === "Enter" &&
+      (e.metaKey || e.ctrlKey) &&
+      !e.altKey &&
+      !e.defaultPrevented &&
+      isWorking(previousStatus) &&
+      input.value.trim()
+    ) {
+      e.preventDefault();
+      send({ action: "steer", text: input.value.trim() });
+      return;
+    }
+    if (
+      e.key === "ArrowUp" &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      input.selectionStart === 0 &&
+      input.selectionEnd === 0 &&
+      (input.value === "" || recallIndex >= 0)
+    ) {
+      const history = sentMessages();
+      if (history.length) {
+        if (recallIndex < 0) {
+          recallDraft = input.value;
+          recallIndex = history.length - 1;
+        } else if (recallIndex > 0) {
+          recallIndex--;
+        }
+        recalling = true;
+        input.value = history[recallIndex];
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.setSelectionRange(input.value.length, input.value.length);
+        recalling = false;
+        e.preventDefault();
+        return;
+      }
+    }
+    if (
+      e.key === "ArrowDown" &&
+      recallIndex >= 0 &&
+      !e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      input.selectionStart === input.value.length &&
+      input.selectionEnd === input.value.length
+    ) {
+      const history = sentMessages();
+      recalling = true;
+      if (recallIndex < history.length - 1) {
+        recallIndex++;
+        input.value = history[recallIndex];
+      } else {
+        recallIndex = -1;
+        input.value = recallDraft;
+      }
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.setSelectionRange(input.value.length, input.value.length);
+      recalling = false;
+      e.preventDefault();
+      return;
+    }
     if (
       e.key === "Enter" &&
       !e.shiftKey &&
@@ -1364,8 +1659,8 @@ export function mountConversation(
           if (arg) throw Error("/" + commandName + " takes no arguments");
           if (commandName === "new" && !session.treeNavigation) return await newThroughTerminal();
           const clone = commandName === "clone";
-          let entryId;
-          if (commandName === "fork") {
+          let entryId = op.entryId;
+          if (commandName === "fork" && !entryId) {
             const choices = command("session.fork.choices").then(rows => rows.map(row => ({id:row.entryId, name:row.text})));
             entryId = await selectSession(root, choices, null, {fork:true});
             if (!entryId) return;
@@ -1452,6 +1747,13 @@ export function mountConversation(
     onUnsupported: notice,
     onError: (e) => notice(e.message, "error"),
   });
+  mentionUI = createMentionPicker({
+    input,
+    picker: $("#mention-picker"),
+    getProject: () => project,
+    api,
+    commandPicker: $("#picker"),
+  });
   async function showModels(focusWindow = false) {
     if (!session) return;
     const turn = epoch,
@@ -1524,6 +1826,7 @@ export function mountConversation(
       epoch++;
       poller.cancel(paneId);
       clearTimeout(timer);
+      stopWorkingTimer();
       cancelAnimationFrame(selectionFrame);
       observer.disconnect();
       abort.abort();

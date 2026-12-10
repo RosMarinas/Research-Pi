@@ -30,14 +30,14 @@
             ◧
           </button>
         </div>
-        <button id="jump-open" aria-haspopup="dialog"><span aria-hidden="true"></span>Quick jump<kbd></kbd></button>
+        <button id="jump-open" aria-haspopup="dialog"><span aria-hidden="true"></span>Jump<kbd></kbd></button>
         <div class="navhead">
           Projects<button id="add" title="Open project" aria-label="Open project">
             ＋
           </button>
         </div>
         <nav aria-label="Projects"></nav>
-        <button id="theme-open" aria-haspopup="dialog">◐　Appearance</button>
+        <button id="theme-open" aria-haspopup="dialog">Theme</button>
       </aside>
       <button id="shade" aria-label="Close navigation"></button>
       <main></main>
@@ -45,31 +45,38 @@
 
     <dialog id="appearance">
       <header>
-        <strong>Appearance</strong
-        ><button class="close" aria-label="Close appearance settings">×</button>
+        <strong>Theme</strong
+        ><button type="button" class="close" aria-label="Close appearance settings">×</button>
       </header>
       <section>
-        <h3>Theme</h3>
+        <h3>Mode</h3>
         <div data-options="mode"></div>
-        <h3>Palette</h3>
+        <h3>Accent</h3>
         <div data-options="palette"></div>
+        <h3>Notifications</h3>
+        <div data-options="notify"></div>
       </section>
     </dialog>
 
     <dialog id="openProject">
       <form>
-        <strong>Open project</strong
-        ><button type="button" id="browse-folder">Choose folder…</button
-        ><input
-          aria-label="Project directory"
-          placeholder="Drop a folder or enter path"
-          required
-        />
-        <div id="openError"></div>
-        <div>
-          <button type="button" id="cancelOpen">Cancel</button
-          ><button type="submit">Open</button>
+        <header>
+          <strong>Open project</strong>
+          <button type="button" class="close" aria-label="Close open project">×</button>
+        </header>
+        <div class="open-project-body">
+          <button type="button" id="browse-folder">Choose folder…</button>
+          <input
+            aria-label="Project directory"
+            placeholder="Drop a folder or enter path"
+            required
+          />
+          <div id="openError"></div>
         </div>
+        <footer>
+          <button type="button" id="cancelOpen" class="ui-btn ui-btn-ghost">Cancel</button>
+          <button type="submit" class="ui-btn ui-btn-primary">Open</button>
+        </footer>
       </form>
     </dialog>
 
@@ -85,16 +92,20 @@
               aria-label="Command history"
             >
               ↶</button
-            ><button id="open-analysis" type="button" title="打开 Analysis" aria-label="打开 Analysis"><span class="analysis-icon" aria-hidden="true"></span><span class="analysis-caption">打开 Analysis</span></button><button id="split" title="Toggle split pane" aria-label="Toggle split pane">
+            ><button id="open-analysis" type="button" title="Analysis" aria-label="Analysis"><span class="analysis-icon" aria-hidden="true"></span></button><button id="session-menu" type="button" title="Session actions" aria-label="Session actions" aria-haspopup="menu" aria-expanded="false" hidden></button><button id="split" title="Toggle split pane" aria-label="Toggle split pane">
               ◫
             </button>
           </header>
+          <div id="session-menu-list" class="session-menu-list" role="menu" hidden></div>
           <section id="scroll">
             <div class="column"><div id="feed"></div></div>
           </section>
           <footer>
             <small id="leader-dock" hidden></small>
-            <div id="working" hidden><span role="status">Working…</span></div>
+            <div class="footer-status-row">
+              <div id="working" hidden><span role="status">Working…</span></div>
+              <button type="button" id="changes-bar" class="changes-bar" hidden></button>
+            </div>
             <div id="notice" role="status"></div>
             <details id="turn-queue" hidden><summary></summary><ol></ol></details>
             <div id="pending"></div>
@@ -102,12 +113,13 @@
               type="button"
               id="composer-grip"
               aria-controls="composer"
-              title="Drag to resize, click to expand or collapse"
+              title="Drag to resize, double-click for auto-grow"
             ></button>
             <div class="box" id="composer">
               <div id="quote"></div>
               <div id="attachments"></div>
               <div id="picker"></div>
+              <div id="mention-picker" hidden></div>
               <textarea rows="2" disabled placeholder="Message…" aria-label="Message draft"></textarea>
               <div class="bar">
                 <button
@@ -119,6 +131,10 @@
                 ><input id="files" type="file" multiple hidden /><span
                   id="to"
                 ></span>
+                <div id="delivery-mode" class="delivery-mode" hidden role="group" aria-label="Delivery mode">
+                  <button type="button" data-mode="followUp" aria-pressed="true" title="Send after current turn (Enter)">Queue</button>
+                  <button type="button" data-mode="steer" aria-pressed="false" title="Guide active turn now (⌘/Ctrl+Enter)">Steer</button>
+                </div>
                 <div class="controls">
                   <button id="model" aria-haspopup="dialog"></button>
                 </div>

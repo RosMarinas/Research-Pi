@@ -1,3 +1,4 @@
+import { actionIcon } from "./icons.js";
 import { element, reconcile } from "./ui.js";
 
 export function mountQuickJump({
@@ -16,8 +17,8 @@ export function mountQuickJump({
   input.type = "search";
 
   const header = element("header");
-  const close = element("button", "×", "close");
-  close.setAttribute("aria-label", "Close quick jump");
+  const close = actionIcon(element("button", "", "close"), "close", "Close quick jump");
+  close.type = "button";
   close.onclick = () => dlg.close();
   header.append(element("strong", "Quick jump"), close);
   dlg.setAttribute("aria-label", "Quick jump");

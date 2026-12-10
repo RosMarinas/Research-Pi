@@ -181,3 +181,178 @@ export function actorNetwork(snapshot, key, api) {
   }
   return { nodes, edges: [...groups.values()] };
 }
+
+export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
+  const retired = (a) => Boolean(api.runtimeActorRetired?.(a));
+  const actors = (snapshot.actors || []).filter(
+    (a) =>
+      a.id === "research-leader" ||
+      (api.runtimeActorBackend(a) &&
+        !retired(a) &&
+        (!a.metadata?.workspaceKey || a.metadata.workspaceKey === workspaceKey)),
+  );
+  if (!actors.length) return { minAt: 0, maxAt: 0, nodes: [] };
+  if (!actors.some((a) => a.id === "research-leader")) {
+    actors.unshift({ id: "research-leader", label: "Leader", metadata: {} });
+  }
+
+  const actionByActor = new Map();
+  const owners = new Map();
+  for (const a of snapshot.actions || []) {
+    owners.set(a.id, a.actorId);
+    const prev = actionByActor.get(a.actorId);
+    if (!prev || (Date.parse(a.updatedAt) || 0) >= (Date.parse(prev.updatedAt) || 0))
+      actionByActor.set(a.actorId, a);
+  }
+
+  const asks = new Set();
+  for (const m of snapshot.messages || []) {
+    if (m.type === "ask" && m.to === "user" && ["queued", "delivered"].includes(m.status))
+      asks.add(m.from);
+  }
+
+  const eventsMap = new Map(actors.map((a) => [a.id, []]));
+  const addEvent = (id, at, label) => {
+    const ms = Date.parse(at);
+    if (Number.isFinite(ms)) eventsMap.get(id)?.push({ at, ms, label });
+  };
+  const seenActions = new Map();
+  for (const event of ledger || []) {
+    if (event.type !== "action.upsert") continue;
+    const { id, actorId, status } = event.data || {};
+    if (!status || seenActions.get(id) === status) continue;
+    seenActions.set(id, status);
+    addEvent(actorId || owners.get(id), event.at, status);
+  }
+  for (const a of snapshot.actions || []) {
+    if (seenActions.has(a.id)) continue;
+    addEvent(a.actorId, a.createdAt, "Started");
+    addEvent(a.actorId, a.updatedAt, a.status);
+  }
+
+  const msgIn = new Map();
+  const msgOut = new Map();
+  const earliestParentMsg = new Map();
+  for (const m of snapshot.messages || []) {
+    if (eventsMap.has(m.from)) {
+      msgOut.set(m.from, (msgOut.get(m.from) || 0) + 1);
+      addEvent(m.from, m.queuedAt, "Sent " + m.type);
+    }
+    if (m.to !== m.from && eventsMap.has(m.to)) {
+      msgIn.set(m.to, (msgIn.get(m.to) || 0) + 1);
+      addEvent(m.to, m.queuedAt, "Received " + m.type);
+      if (m.from !== m.to && eventsMap.has(m.from)) {
+        const ms = Date.parse(m.queuedAt) || Infinity;
+        const prev = earliestParentMsg.get(m.to);
+        if (!prev || ms < prev.ms) earliestParentMsg.set(m.to, { from: m.from, ms });
+      }
+    }
+  }
+
+  const groupRank = { user: 0, running: 1, waiting: 2, failed: 3, done: 4, idle: 5 };
+  const nodeMap = new Map();
+  const now = Date.now();
+  let minAt = Infinity;
+  let maxAt = -Infinity;
+
+  for (const a of actors) {
+    const action = actionByActor.get(a.id);
+    const evs = (eventsMap.get(a.id) || [])
+      .sort((x, y) => x.ms - y.ms)
+      .slice(-80);
+    const rawStatus = asks.has(a.id)
+      ? "user"
+      : action?.status || (a.id === "research-leader" ? "ready" : "idle");
+    const group = rawStatus === "user"
+      ? "user"
+      : ["input_required", "waiting"].includes(rawStatus)
+        ? "waiting"
+        : ["starting", "running", "cancelling"].includes(rawStatus)
+          ? "running"
+          : rawStatus === "failed"
+            ? "failed"
+            : ["completed", "cancelled", "ready"].includes(rawStatus)
+              ? "done"
+              : "idle";
+
+    const startMs = Math.min(
+      ...[Date.parse(action?.createdAt), evs[0]?.ms].filter(Number.isFinite),
+    );
+    const endMs = Math.max(
+      ...[Date.parse(action?.updatedAt), evs.at(-1)?.ms].filter(Number.isFinite),
+    );
+    const hasTimes = Number.isFinite(startMs) && startMs < Infinity;
+    const isLive = ["running", "waiting", "user"].includes(group);
+    const spanEnd = isLive && hasTimes ? Math.max(endMs || startMs, now) : endMs;
+    if (hasTimes) {
+      minAt = Math.min(minAt, startMs);
+      maxAt = Math.max(maxAt, spanEnd || startMs);
+    }
+    const durationMs = hasTimes && Number.isFinite(spanEnd) ? Math.max(0, spanEnd - startMs) : 0;
+    const rawParent = a.id === "research-leader"
+      ? null
+      : earliestParentMsg.get(a.id)?.from || "research-leader";
+    nodeMap.set(a.id, {
+      id: a.id,
+      parentId: rawParent,
+      label: a.id === "research-leader" ? "Leader" : (a.label || a.id).replace(/^(pi|codex|antigravity) · /i, ""),
+      role: a.metadata?.role || "",
+      backend: a.metadata?.backend || "",
+      status: rawStatus,
+      group,
+      active: isLive || a.id === "research-leader",
+      msgIn: msgIn.get(a.id) || 0,
+      msgOut: msgOut.get(a.id) || 0,
+      startedMs: hasTimes ? startMs : null,
+      updatedMs: Number.isFinite(spanEnd) ? spanEnd : null,
+      durationMs,
+      events: evs.map(({ at, label }) => ({ at, label })),
+    });
+  }
+
+  for (const node of nodeMap.values()) {
+    if (!node.parentId) continue;
+    const seen = new Set([node.id]);
+    let cur = node.parentId;
+    while (cur && cur !== "research-leader") {
+      if (seen.has(cur) || !nodeMap.has(cur)) {
+        node.parentId = "research-leader";
+        break;
+      }
+      seen.add(cur);
+      cur = nodeMap.get(cur).parentId;
+    }
+  }
+
+  const children = new Map();
+  for (const node of nodeMap.values()) {
+    const key = node.parentId || null;
+    if (!children.has(key)) children.set(key, []);
+    children.get(key).push(node);
+  }
+  for (const list of children.values()) {
+    list.sort(
+      (a, b) =>
+        (groupRank[a.group] ?? 9) - (groupRank[b.group] ?? 9) ||
+        (b.updatedMs || 0) - (a.updatedMs || 0) ||
+        a.label.localeCompare(b.label),
+    );
+  }
+
+  const ordered = [];
+  const visited = new Set();
+  const walk = (node, depth) => {
+    if (!node || visited.has(node.id)) return;
+    visited.add(node.id);
+    ordered.push({ ...node, depth });
+    for (const child of children.get(node.id) || []) walk(child, depth + 1);
+  };
+  for (const root of children.get(null) || []) walk(root, 0);
+  for (const node of nodeMap.values()) if (!visited.has(node.id)) walk(node, 1);
+
+  return {
+    minAt: Number.isFinite(minAt) ? minAt : 0,
+    maxAt: Number.isFinite(maxAt) ? maxAt : 0,
+    nodes: ordered,
+  };
+}

@@ -1,4 +1,4 @@
-import { timelineBar, drawNetwork } from "./runtime-graph.js";
+import { drawDelegationTree } from "./runtime-graph.js";
 import { starterCards, stageStarter } from "./starter-cards.js";
 import { createSidebar } from "./sidebar.js";
 import { subscribeWorkspace } from "./workspace-events.js";
@@ -9,7 +9,7 @@ import { createPanePoller } from "./pane-poll.js";
 import { removeLegacyEmptyPanes } from "./drafts.js";
 import { api, bridgeStarting } from "./api.js";
 import { mountExperimentHistory } from "./experiment-history.js";
-import { mountAppearance, assignTones } from "./appearance.js";
+import { mountAppearance, assignTones, notificationsEnabled } from "./appearance.js";
 import { leaf, leaves, change, insert, moveLeaf, geometry, dropSide, splitHandle, describeHandle, placeBounds as bounds } from "./tiles.js";
 import { icon, mountIcons } from "./icons.js";
 mountIcons(document);
@@ -77,7 +77,7 @@ const quickJump = mountQuickJump({
 });
 const jumpButton = $("#jump-open");
 icon(jumpButton.firstElementChild, "search");
-jumpButton.querySelector("kbd").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
+jumpButton.querySelector("kbd").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K";
 jumpButton.onclick = () => quickJump();
 const poller = createPanePoller();
 const frames = new Map(),
@@ -384,66 +384,34 @@ function makeRuntime(id) {
       },
     },
   );
-  const time = make("button", "", "Timeline"),
+  const treeTab = make("button", "", "Tree"),
     lanes = make("div", "runtime-timeline");
   lanes.hidden = true;
-  const topology = make("button", "", "Graph");
   let version = 0;
-  topology.onclick = async () => {
+  treeTab.onclick = async () => {
     const turn = ++version;
-    lanes.hidden = false;
     body.hidden = experiments.hidden = true;
-    for (const b of [history, agents, time, topology])
-      b.setAttribute("aria-pressed", String(b === topology));
+    lanes.hidden = false;
+    for (const b of [history, agents, treeTab])
+      b.setAttribute("aria-pressed", String(b === treeTab));
     skeleton(lanes);
     try {
-      const graph = await api("/api/worktrees/" + p.id + "/topology");
+      const board = await api("/api/worktrees/" + p.id + "/board");
       if (turn === version && panel.isConnected)
-        drawNetwork(lanes, graph, (id) =>
-          openTile(
-            p,
-            id === "research-leader" ? "leader" : id,
-            panel.dataset.pane,
-          ),
-        );
-    } catch (e) {
-      if (turn === version) lanes.textContent = e.message;
-    }
-  };
-  time.onclick = async () => {
-    const turn = ++version;
-    body.hidden = experiments.hidden = true;
-    lanes.hidden = false;
-    for (const b of [agents, history, time, topology])
-      b.setAttribute("aria-pressed", String(b === time));
-    skeleton(lanes);
-    try {
-      const rows = await api("/api/worktrees/" + p.id + "/timeline");
-      if (turn !== version || !panel.isConnected) return;
-      lanes.replaceChildren();
-      if (!rows.length) {
-        lanes.textContent = "No timeline events";
-        return;
-      }
-      for (const r of rows) {
-        const row = make("details", "timeline-row"),
-          head = make("summary", "", r.label),
-          bar = timelineBar(r.events);
-        head.append(bar);
-        row.append(head);
-        row.ontoggle = () => {
-          if (row.open && row.children.length === 1)
-            for (const e of r.events)
-              row.append(
-                make(
-                  "small",
-                  "",
-                  new Date(e.at).toLocaleString() + " · " + e.label,
-                ),
-              );
-        };
-        lanes.append(row);
-      }
+        drawDelegationTree(lanes, board, {
+          open: (actorId) =>
+            openTile(
+              p,
+              actorId === "research-leader" ? "leader" : actorId,
+              panel.dataset.pane,
+            ),
+          split: (actorId) =>
+            place(
+              panel.dataset.pane,
+              "right",
+              actorId === "research-leader" ? "leader" : actorId,
+            ),
+        });
     } catch (e) {
       if (turn === version) lanes.textContent = e.message;
     }
@@ -451,8 +419,7 @@ function makeRuntime(id) {
   function show(experimentTab) {
     version++;
     lanes.hidden = true;
-    time.setAttribute("aria-pressed", "false");
-    topology.setAttribute("aria-pressed", "false");
+    treeTab.setAttribute("aria-pressed", "false");
     history.setAttribute("aria-pressed", String(experimentTab));
     agents.setAttribute("aria-pressed", String(!experimentTab));
     experiments.hidden = !experimentTab;
@@ -465,7 +432,7 @@ function makeRuntime(id) {
   }
   history.onclick = () => show(true);
   agents.onclick = () => show(false);
-  tabs.append(history, agents, time, topology);
+  tabs.append(history, agents, treeTab);
   panel.append(header, tabs, experiments, body, lanes);
   show(true);
   return panel;
@@ -564,10 +531,27 @@ document.addEventListener("visibilitychange", () => {
     document.title = baseTitle;
   }
 });
-function markAttention(p, id) {
+function markAttention(p, id, status) {
   if (!document.hidden || p !== project) return;
   attention.add(p.id + ":" + id);
   document.title = "(" + attention.size + ") " + baseTitle;
+  if (
+    notificationsEnabled() &&
+    typeof Notification !== "undefined" &&
+    Notification.permission === "granted"
+  ) {
+    try {
+      const n = new Notification(contextName(p), {
+        body: title(id) + (status ? " · " + status : " needs attention"),
+        tag: p.id + ":" + id,
+      });
+      n.onclick = () => {
+        window.focus();
+        openTile(p, id === "research-leader" ? "leader" : id);
+        n.close();
+      };
+    } catch {}
+  }
 }
 function mountChat(content, node) {
   const workspace = project;
@@ -597,7 +581,7 @@ function mountChat(content, node) {
       nav();
     }
     if (action === "attention" && document.hidden) {
-      markAttention(workspace, node.actor);
+      markAttention(workspace, node.actor, actorId);
     }
     if (action === "actor") {
       const target = actorId === "research-leader" ? "leader" : actorId;
@@ -653,7 +637,7 @@ function mountChat(content, node) {
       })
       .catch((error) => {
         if (!content.isConnected) return;
-        const retry = make("button", "", analysis ? "打开 Analysis" : "Reload");
+        const retry = make("button", "ui-btn ui-btn-primary", analysis ? "Open Analysis" : "Reload");
         retry.onclick = async () => {
           if (analysis) {
             retry.disabled = true;
@@ -1211,6 +1195,7 @@ folderDialog.ondrop = async (e) => {
 };
 $("#add").onclick = () => openDialog();
 $("#cancelOpen").onclick = () => $("#openProject").close();
+$("#openProject .close").onclick = () => $("#openProject").close();
 $("#shade").onclick = () => document.body.classList.remove("open");
 $("#openProject form").onsubmit = async (e) => {
   e.preventDefault();

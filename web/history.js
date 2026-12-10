@@ -81,7 +81,7 @@ export function createHistory(options) {
   const hints = element(
     "span",
     "history-hints",
-    "↑↓ Select · ⌥←/→ Branch · Enter Open · Esc Clear/Close",
+    "↑↓ · Enter · Esc",
   );
   const actions = element("div", "history-actions");
   const quote = actionIcon(element("button"),"cite","Cite in composer");
@@ -494,14 +494,24 @@ export function createHistory(options) {
     const show = (title, buttons, field) => {
       shell.hidden = true;
       choices.hidden = false;
-      choices.replaceChildren(element("strong", "", title));
-      if (field) choices.append(field);
-      for (const [label, action] of buttons) {
-        const button = element("button", "", label);
+      const card = element("div", "history-choice-card");
+      card.append(element("strong", "", title));
+      if (field) card.append(field);
+      const bar = element("div", "history-choice-actions");
+      for (const [index, [label, action]] of buttons.entries()) {
+        const variant = label === "Back" || label === "Cancel"
+          ? "ui-btn ui-btn-ghost"
+          : index === 0
+            ? "ui-btn ui-btn-primary"
+            : "ui-btn";
+        const button = element("button", variant, label);
+        button.type = "button";
         button.onclick = action;
-        choices.append(button);
+        bar.append(button);
       }
-      (field || choices.querySelector("button") || choices).focus();
+      card.append(bar);
+      choices.replaceChildren(card);
+      (field || card.querySelector("button") || choices).focus();
     };
     const run = async (summarize, customInstructions) => {
       if (operation) return;
@@ -600,7 +610,7 @@ export function createHistory(options) {
 
   function handleShortcut(event) {
     if (active || input.disabled || event.defaultPrevented || event.isComposing || input.value.trim() ||
-        event.key !== "Escape" || options.surface.querySelector("dialog[open], :popover-open, #picker:not([hidden])") ||
+        event.key !== "Escape" || options.surface.querySelector("dialog[open], :popover-open, #picker:not([hidden]), #mention-picker:not([hidden])") ||
         event.composedPath().some(node => node !== input && node.matches?.("input, textarea, select, [contenteditable=true], #pending, #preview, #worktree-files"))) {
       escapeAt = 0;
       return;

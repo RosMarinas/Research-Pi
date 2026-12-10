@@ -1,5 +1,5 @@
 // @ts-check
-import {actionIcon} from "./icons.js";
+import { actionIcon } from "./icons.js";
 import { element, skeleton } from "./ui.js";
 import { openPaneDialog } from "./pane-dialog.js";
 
@@ -18,24 +18,32 @@ export async function showUsage(
   loadUsage,
 ) {
   const dlg = element("dialog", "", "usage-panel");
-  const close = actionIcon(element("button"),"close","Close usage"),
-    model = element("button", "Model & context");
+  const header = element("header");
+  const close = actionIcon(element("button", "", "close"), "close", "Close usage");
+  close.type = "button";
   close.onclick = () => dlg.close();
+  header.append(element("strong", "Usage"), close);
+
+  const content = element("section");
+  const footer = element("footer");
+  const model = element("button", "Model & context", "ui-btn");
+  model.type = "button";
   model.onclick = () => {
     dlg.addEventListener("close", settings, { once: true });
     dlg.close();
   };
-  dlg.append(element("strong", "Usage"), close);
+  footer.append(model);
+  dlg.append(header, content, footer);
+
   let records = (actor === "leader" ? session.entries || [] : [])
     .map((e) => (e.message || e).usage)
     .filter(Boolean);
   if (actor !== "leader" && actorUsage && typeof actorUsage === "object")
     records.push(actorUsage);
-  const content = element("section");
-  dlg.append(content, model);
   root.querySelector(".tile-client").append(dlg);
   dlg.addEventListener("close", () => dlg.remove(), { once: true });
   openPaneDialog(dlg);
+
   let scope = actor === "leader" ? "Visible messages" : "Current actor";
   if (loadUsage) {
     skeleton(content, 3);
@@ -51,6 +59,7 @@ export async function showUsage(
     if (!dlg.open) return;
     content.replaceChildren();
   }
+
   if (records.length) {
     const dimensions = [
       ["Input", "input", "inputTokens"],
@@ -58,35 +67,39 @@ export async function showUsage(
       ["Cache read", "cacheRead", "cachedInputTokens"],
       ["Cache write", "cacheWrite", "cacheWriteTokens"],
     ];
-    const amounts = dimensions.flatMap(([label, key, alias]) => {
-      const values = records
-        .map((u) => u[key] ?? u[alias])
-        .filter(Number.isFinite);
-      return values.length
-        ? [label + " " + values.reduce((a, b) => a + b, 0).toLocaleString()]
-        : [];
-    });
+    const sum = (key, alias) => {
+      const values = records.map((u) => u[key] ?? u[alias]).filter(Number.isFinite);
+      return values.length ? values.reduce((a, b) => a + b, 0) : null;
+    };
     const totals = records.map((u) => u.totalTokens).filter(Number.isFinite);
-    if (totals.length)
-      amounts.push(
-        "Total " + totals.reduce((a, b) => a + b, 0).toLocaleString(),
-      );
+    const totalSum = totals.length ? totals.reduce((a, b) => a + b, 0) : null;
     const costs = records.map((u) => u.cost?.total).filter(Number.isFinite);
+    const totalCost = costs.length ? costs.reduce((a, b) => a + b, 0) : null;
+
     content.append(
-      element("p", scope + " · " + records.length + " usage records"),
+      element("small", scope + " · " + records.length + " turns", "usage-scope"),
     );
-    if (amounts.length) content.append(element("p", amounts.join(" · ")));
-    if (costs.length)
-      content.append(
-        element(
-          "p",
-          "Recorded cost $" +
-            costs.reduce((a, b) => a + b, 0).toFixed(4) +
-            " (" +
-            costs.length +
-            " entries)",
-        ),
-      );
+
+    const kpis = [];
+    if (totalSum !== null) kpis.push(["Total", totalSum.toLocaleString()]);
+    if (totalCost !== null) kpis.push(["Cost", "$" + totalCost.toFixed(4)]);
+    for (const [label, key, alias] of dimensions) {
+      const v = sum(key, alias);
+      if (v !== null) kpis.push([label, v.toLocaleString()]);
+    }
+    if (kpis.length) {
+      const grid = element("div", "", "kpi-grid");
+      for (const [label, value] of kpis) {
+        const card = element("div", "", "kpi-card");
+        card.append(
+          element("span", label, "kpi-label"),
+          element("strong", value, "kpi-value"),
+        );
+        grid.append(card);
+      }
+      content.append(grid);
+    }
+
     const values = records.map(
       (u) =>
         u.totalTokens ??
@@ -95,25 +108,39 @@ export async function showUsage(
           (u.cacheWrite || 0) +
           (u.output || 0),
     );
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"),
-      line = document.createElementNS(svg.namespaceURI, "polyline");
-    svg.setAttribute("viewBox", "0 0 300 52");
-    svg.setAttribute("aria-label", "Tokens per record");
-    const peak = Math.max(1, ...values);
-    line.setAttribute(
-      "points",
-      values
-        .map((v, i) =>
-          [
-            2 + (296 * i) / Math.max(1, values.length - 1),
-            50 - (48 * v) / peak,
-          ].join(","),
-        )
-        .join(" "),
+    if (values.length > 1) {
+      const box = element("div", "", "usage-chart");
+      const peak = Math.max(1, ...values);
+      const head = element("div", "", "usage-chart-head");
+      head.append(
+        element("span", "Tokens / turn"),
+        element("span", "Peak " + peak.toLocaleString()),
+      );
+      const ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg"),
+        area = document.createElementNS(ns, "polygon"),
+        line = document.createElementNS(ns, "polyline");
+      svg.setAttribute("viewBox", "0 0 300 64");
+      svg.setAttribute("aria-label", "Tokens per record");
+      const coords = values.map((v, i) => [
+        2 + (296 * i) / Math.max(1, values.length - 1),
+        60 - (54 * v) / peak,
+      ]);
+      const pointsStr = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+      area.setAttribute("points", `2,62 ${pointsStr} 298,62`);
+      area.setAttribute("fill", "currentColor");
+      area.setAttribute("fill-opacity", "0.10");
+      line.setAttribute("points", pointsStr);
+      line.setAttribute("stroke", "currentColor");
+      line.setAttribute("stroke-width", "1.75");
+      line.setAttribute("fill", "none");
+      svg.append(area, line);
+      box.append(head, svg);
+      content.append(box);
+    }
+  } else {
+    content.append(
+      element("p", "No usage records reported yet.", "dialog-empty"),
     );
-    line.setAttribute("stroke", "currentColor");
-    line.setAttribute("fill", "none");
-    svg.append(line);
-    if (values.length > 1) content.append(svg);
-  } else content.append(element("p", "Host has not reported per-turn usage for this conversation"));
+  }
 }
