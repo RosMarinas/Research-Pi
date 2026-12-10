@@ -1,3 +1,4 @@
+import { createTextPreview, displayMessage } from "../.pi/lib/acp-display-message.mjs";
 import {sessionTransfer} from "./session-transfer.mjs";
 import { createShikiService } from "./highlight-server.mjs";
 import { frameTimes } from "./frame-index.mjs";
@@ -885,6 +886,7 @@ const server = http.createServer(async (req, res) => {
         Connection: "keep-alive",
       });
       res.write(": connected\n\n");
+      const previewText = createTextPreview();
       const unsubscribe = bridge.subscribe((event) => {
         try {
           if (!event) return;
@@ -931,15 +933,13 @@ const server = http.createServer(async (req, res) => {
                 }) +
                 "\n\n",
             );
-          if (
-            event.type === "agent_event" &&
-            event.event?.assistantMessageEvent?.type === "text_delta"
-          )
+          const delta = event.type === "agent_event" && previewText(event.event);
+          if (delta)
             res.write(
               "event: delta\ndata: " +
                 JSON.stringify(url.searchParams.get("stream") === "message"
-                  ? { text: event.event.assistantMessageEvent.delta, timestamp: event.event.message?.timestamp }
-                  : event.event.assistantMessageEvent.delta) +
+                  ? { text: delta, timestamp: event.event.message?.timestamp }
+                  : delta) +
                 "\n\n",
             );
           else if (event.type === "state" && event.state)
@@ -982,6 +982,10 @@ const server = http.createServer(async (req, res) => {
         return output(200, { ...data, result: actorSession(data.result) });
       data.result = {
         ...result,
+        entries: result.entries?.map(entry => {
+          const message = displayMessage(entry.message);
+          return message === entry.message ? entry : { ...entry, message };
+        }),
         stopTarget: result.idle === false || result.turn?.streaming || result.turn?.retrying || result.turn?.compacting
           ? { actorId:"leader" } : null,
       };

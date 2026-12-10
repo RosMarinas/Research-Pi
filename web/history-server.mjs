@@ -1,3 +1,4 @@
+import { displayMessage } from "../.pi/lib/acp-display-message.mjs";
 import { open, readdir, realpath } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 
@@ -12,7 +13,7 @@ function textContent(content) {
 
 function describeEntry(entry) {
   if (entry.type === "message") {
-    const message = entry.message;
+    const message = displayMessage(entry.message);
     const role = message?.role;
     if (role === "bashExecution")
       return {
