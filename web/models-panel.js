@@ -1,6 +1,6 @@
 import { actionIcon } from "./icons.js";
 import { openPaneDialog } from "./pane-dialog.js";
-import { element, reconcile, skeleton, waitFor } from "./ui.js";
+import { h, reconcile, skeleton, waitFor } from "./ui.js";
 const configs = new Map();
 const catalogs = new Map(),
   pending = new Map();
@@ -77,14 +77,8 @@ export async function openModelPanel({
     version = 0;
   const defaults = () => api("/api/projects/" + project.id + "/roles");
   const setNote = (t) => (note.textContent = t);
-  function btn(text, selected, fn) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.textContent = text;
-    b.classList.toggle("selected", selected);
-    b.onclick = fn;
-    return b;
-  }
+  const btn = (text, selected, onclick) =>
+    h("button", { type: "button", className: selected ? "selected" : "", onclick }, text);
 
   const windowBox = dlg.querySelector(".window-settings"),
     limit = dlg.querySelector("#window-limit"),
@@ -243,105 +237,96 @@ export async function openModelPanel({
     const children = [];
     visibleModels = [];
     for (const group of ordered) {
-      if (!headings.has(group))
-        headings.set(group, element("div", group, "provider-heading"));
+      if (!headings.has(group)) headings.set(group, h("div", { className: "provider-heading" }, group));
       children.push(headings.get(group));
       const items = groups.get(group);
       if (group === "Recent")
-        items.sort(
-          (a, b) => recent.indexOf(keyFor(a.id)) - recent.indexOf(keyFor(b.id)),
-        );
+        items.sort((a, b) => recent.indexOf(keyFor(a.id)) - recent.indexOf(keyFor(b.id)));
       for (const x of items) {
         const key = keyFor(x.id);
         let row = rows.get(key);
         if (!row) {
-          row = element("div", "", "model-row");
-          const pick = btn("", false, () => {
-            const previous = model;
-            model = x.id;
-            if (menuId || prefs(hiddenKey).includes(keyFor(previous))) {
+          const pick = h("button", {
+            type: "button",
+            className: "model-pick",
+            role: "option",
+            onclick: () => {
+              const previous = model;
+              model = x.id;
+              if (menuId || prefs(hiddenKey).includes(keyFor(previous))) {
+                menuId = null;
+                draw();
+                return;
+              }
+              for (const id of [previous, model]) {
+                const item = rows.get(keyFor(id));
+                if (!item) continue;
+                const [option, , menu] = item.children;
+                option.classList.toggle("selected", id === model);
+                option.setAttribute("aria-selected", String(id === model));
+                menu.lastElementChild.disabled = id === model || id === original.model;
+              }
+              paintEfforts();
+            },
+          }, h("strong", null, labelFor(x.id)), h("span", { className: "model-meta" }));
+          const more = h("button", {
+            type: "button",
+            className: "model-more",
+            "aria-label": x.id + " options",
+            onclick: () => {
+              menuId = menuId === key ? null : key;
+              draw();
+            },
+          }, "⋯");
+          const menu = h("div", { className: "model-menu" },
+            btn("", false, () => {
+              const set = new Set(prefs(favoriteKey));
+              set.has(key) ? set.delete(key) : set.add(key);
+              store(favoriteKey, [...set]);
               menuId = null;
               draw();
-              return;
-            }
-            for (const id of [previous, model]) {
-              const item = rows.get(keyFor(id));
-              if (!item) continue;
-              const [option, , menu] = item.children;
-              option.classList.toggle("selected", id === model);
-              option.setAttribute("aria-selected", String(id === model));
-              menu.lastElementChild.disabled =
-                id === model || id === original.model;
-            }
-            paintEfforts();
-          });
-          pick.className = "model-pick";
-          pick.setAttribute("role", "option");
-          pick.append(
-            element("strong", labelFor(x.id)),
-            element("span", "", "model-meta"),
+              more.focus();
+            }),
+            btn("", false, () => {
+              const set = new Set(prefs(hiddenKey));
+              set.has(key) ? set.delete(key) : set.add(key);
+              store(hiddenKey, [...set]);
+              menuId = null;
+              draw();
+              search.focus();
+            }),
           );
-          const more = btn("⋯", false, () => {
-            menuId = menuId === key ? null : key;
-            draw();
-          });
-          more.className = "model-more";
-          more.setAttribute("aria-label", x.id + " options");
-          const menu = element("div", "", "model-menu");
-          const star = btn("", false, () => {
-            const set = new Set(prefs(favoriteKey));
-            set.has(key) ? set.delete(key) : set.add(key);
-            store(favoriteKey, [...set]);
-            menuId = null;
-            draw();
-            more.focus();
-          });
-          const hide = btn("", false, () => {
-            const set = new Set(prefs(hiddenKey));
-            set.has(key) ? set.delete(key) : set.add(key);
-            store(hiddenKey, [...set]);
-            menuId = null;
-            draw();
-            search.focus();
-          });
-          menu.append(star, hide);
-          row.append(pick, more, menu);
+          row = h("div", { className: "model-row" }, pick, more, menu);
           rows.set(key, row);
         }
         const [pick, more, menu] = row.children;
         pick.classList.toggle("selected", x.id === model);
         pick.setAttribute("aria-selected", String(x.id === model));
-        const provider = x.id.includes("/")
-          ? x.id.split("/")[0]
-          : original.backend;
+        const provider = x.id.includes("/") ? x.id.split("/")[0] : original.backend;
         const tags = [
           x.contextWindow ? compactNumber.format(x.contextWindow) : "",
           x.reasoning ? "Reasoning" : "",
           x.vision ? "Vision" : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
+        ].filter(Boolean).join(" · ");
         const meta = pick.lastChild;
         if (meta.dataset.tags !== provider + "|" + tags) {
           meta.dataset.tags = provider + "|" + tags;
-          meta.replaceChildren(element("span", provider, "model-provider"));
-          for (const tag of tags.split(" · ").filter(Boolean))
-            meta.append(element("small", tag, "capability"));
+          meta.replaceChildren(
+            h("span", { className: "model-provider" }, provider),
+            ...tags.split(" · ").filter(Boolean).map((tag) => h("small", { className: "capability" }, tag)),
+          );
         }
         more.hidden = x.id === "inherit";
         more.setAttribute("aria-expanded", String(menuId === key));
         menu.hidden = menuId !== key;
-        menu.children[0].textContent = favorites.has(key)
-          ? "Unfavorite"
-          : "Favorite";
+        menu.children[0].textContent = favorites.has(key) ? "Unfavorite" : "Favorite";
         menu.children[1].textContent = hidden.has(key) ? "Show" : "Hide";
-        menu.children[1].disabled =
-          !hidden.has(key) && (x.id === model || x.id === original.model);
+        menu.children[1].disabled = !hidden.has(key) && (x.id === model || x.id === original.model);
         visibleModels.push(pick);
         children.push(row);
       }
     }
-    if (!children.length) children.push(element("p", "No matching models"));
+    if (!children.length) children.push(h("p", null, "No matching models"));
     reconcile(list, children);
     paintEfforts();
   }

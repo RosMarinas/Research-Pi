@@ -1,6 +1,5 @@
 // @ts-check
-import {actionIcon} from "./icons.js";
-import { element, skeleton } from "./ui.js";
+import { createDialogChrome, h, skeleton } from "./ui.js";
 import { openPaneDialog } from "./pane-dialog.js";
 
 /** @typedef {{input?:number,inputTokens?:number,output?:number,outputTokens?:number,
@@ -9,33 +8,31 @@ import { openPaneDialog } from "./pane-dialog.js";
 /** @param {ShadowRoot} root @param {{entries?:{usage?:TokenUsage,message?:{usage?:TokenUsage}}[]}} session
  * @param {string} actor @param {()=>void} settings @param {TokenUsage|undefined} actorUsage
  * @param {null|(()=>Promise<TokenUsage[]>)} loadUsage */
-export async function showUsage(
-  root,
-  session,
-  actor,
-  settings,
-  actorUsage,
-  loadUsage,
-) {
-  const dlg = element("dialog", "", "usage-panel");
-  const close = actionIcon(element("button"),"close","Close usage"),
-    model = element("button", "Model & context");
-  close.onclick = () => dlg.close();
-  model.onclick = () => {
-    dlg.addEventListener("close", settings, { once: true });
-    dlg.close();
-  };
-  dlg.append(element("strong", "Usage"), close);
+export async function showUsage(root, session, actor, settings, actorUsage, loadUsage) {
+  const { dlg, body: content, footer } = createDialogChrome({
+    className: "usage-panel",
+    title: "Usage",
+    closeLabel: "Close usage",
+  });
+  footer.append(
+    h("button", {
+      type: "button",
+      className: "ui-btn",
+      onclick: () => {
+        dlg.addEventListener("close", settings, { once: true });
+        dlg.close();
+      },
+    }, "Model & context"),
+  );
+
   let records = (actor === "leader" ? session.entries || [] : [])
     .map((e) => (e.message || e).usage)
     .filter(Boolean);
-  if (actor !== "leader" && actorUsage && typeof actorUsage === "object")
-    records.push(actorUsage);
-  const content = element("section");
-  dlg.append(content, model);
+  if (actor !== "leader" && actorUsage && typeof actorUsage === "object") records.push(actorUsage);
   root.querySelector(".tile-client").append(dlg);
   dlg.addEventListener("close", () => dlg.remove(), { once: true });
   openPaneDialog(dlg);
+
   let scope = actor === "leader" ? "Visible messages" : "Current actor";
   if (loadUsage) {
     skeleton(content, 3);
@@ -51,69 +48,66 @@ export async function showUsage(
     if (!dlg.open) return;
     content.replaceChildren();
   }
-  if (records.length) {
-    const dimensions = [
-      ["Input", "input", "inputTokens"],
-      ["Output", "output", "outputTokens"],
-      ["Cache read", "cacheRead", "cachedInputTokens"],
-      ["Cache write", "cacheWrite", "cacheWriteTokens"],
-    ];
-    const amounts = dimensions.flatMap(([label, key, alias]) => {
-      const values = records
-        .map((u) => u[key] ?? u[alias])
-        .filter(Number.isFinite);
-      return values.length
-        ? [label + " " + values.reduce((a, b) => a + b, 0).toLocaleString()]
-        : [];
-    });
-    const totals = records.map((u) => u.totalTokens).filter(Number.isFinite);
-    if (totals.length)
-      amounts.push(
-        "Total " + totals.reduce((a, b) => a + b, 0).toLocaleString(),
-      );
-    const costs = records.map((u) => u.cost?.total).filter(Number.isFinite);
-    content.append(
-      element("p", scope + " · " + records.length + " usage records"),
-    );
-    if (amounts.length) content.append(element("p", amounts.join(" · ")));
-    if (costs.length)
-      content.append(
-        element(
-          "p",
-          "Recorded cost $" +
-            costs.reduce((a, b) => a + b, 0).toFixed(4) +
-            " (" +
-            costs.length +
-            " entries)",
-        ),
-      );
-    const values = records.map(
-      (u) =>
-        u.totalTokens ??
-        (u.input || 0) +
-          (u.cacheRead || 0) +
-          (u.cacheWrite || 0) +
-          (u.output || 0),
-    );
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"),
-      line = document.createElementNS(svg.namespaceURI, "polyline");
-    svg.setAttribute("viewBox", "0 0 300 52");
-    svg.setAttribute("aria-label", "Tokens per record");
+
+  if (!records.length) {
+    content.append(h("p", { className: "dialog-empty" }, "No usage records reported yet."));
+    return;
+  }
+
+  const sum = (key, alias) => {
+    const vals = records.map((u) => u[key] ?? u[alias]).filter(Number.isFinite);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+  };
+  const totals = records.map((u) => u.totalTokens).filter(Number.isFinite);
+  const totalSum = totals.length ? totals.reduce((a, b) => a + b, 0) : null;
+  const costs = records.map((u) => u.cost?.total).filter(Number.isFinite);
+  const totalCost = costs.length ? costs.reduce((a, b) => a + b, 0) : null;
+
+  const kpis = [];
+  if (totalSum !== null) kpis.push(["Total", totalSum.toLocaleString()]);
+  if (totalCost !== null) kpis.push(["Cost", "$" + totalCost.toFixed(4)]);
+  for (const [label, key, alias] of [
+    ["Input", "input", "inputTokens"],
+    ["Output", "output", "outputTokens"],
+    ["Cache read", "cacheRead", "cachedInputTokens"],
+    ["Cache write", "cacheWrite", "cacheWriteTokens"],
+  ]) {
+    const v = sum(key, alias);
+    if (v !== null) kpis.push([label, v.toLocaleString()]);
+  }
+
+  content.append(
+    h("small", { className: "usage-scope" }, scope + " · " + records.length + " turns"),
+    kpis.length
+      ? h("div", { className: "kpi-grid" }, kpis.map(([l, v]) =>
+          h("div", { className: "kpi-card" }, h("span", { className: "kpi-label" }, l), h("strong", { className: "kpi-value" }, v))))
+      : null,
+  );
+
+  const values = records.map(
+    (u) => u.totalTokens ?? (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0) + (u.output || 0),
+  );
+  if (values.length > 1) {
     const peak = Math.max(1, ...values);
-    line.setAttribute(
-      "points",
-      values
-        .map((v, i) =>
-          [
-            2 + (296 * i) / Math.max(1, values.length - 1),
-            50 - (48 * v) / peak,
-          ].join(","),
-        )
-        .join(" "),
-    );
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 300 64");
+    svg.setAttribute("aria-label", "Tokens per record");
+    const pts = values.map((v, i) => `${(2 + (296 * i) / (values.length - 1)).toFixed(1)},${(60 - (54 * v) / peak).toFixed(1)}`).join(" ");
+    const area = document.createElementNS(ns, "polygon");
+    area.setAttribute("points", `2,62 ${pts} 298,62`);
+    area.setAttribute("fill", "currentColor");
+    area.setAttribute("fill-opacity", "0.10");
+    const line = document.createElementNS(ns, "polyline");
+    line.setAttribute("points", pts);
     line.setAttribute("stroke", "currentColor");
+    line.setAttribute("stroke-width", "1.75");
     line.setAttribute("fill", "none");
-    svg.append(line);
-    if (values.length > 1) content.append(svg);
-  } else content.append(element("p", "Host has not reported per-turn usage for this conversation"));
+    svg.append(area, line);
+    content.append(
+      h("div", { className: "usage-chart" },
+        h("div", { className: "usage-chart-head" }, h("span", null, "Tokens / turn"), h("span", null, "Peak " + peak.toLocaleString())),
+        svg),
+    );
+  }
 }

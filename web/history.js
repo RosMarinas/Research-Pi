@@ -1,5 +1,5 @@
 import {actionIcon} from "./icons.js";
-import {skeleton} from "./ui.js";
+import {h, skeleton} from "./ui.js";
 import { openPaneDialog } from "./pane-dialog.js";
 import { releaseImages } from "./image-data.js";
 const hiddenByDefault = new Set([
@@ -12,12 +12,7 @@ const hiddenByDefault = new Set([
   "usage",
 ]);
 
-function element(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
+const element = (tag, className, text) => h(tag, { className }, text);
 
 export function createHistory(options) {
   const { input, loadHistory, onQuote, onReuse, onNavigate, renderContent } =
@@ -32,68 +27,31 @@ export function createHistory(options) {
   let visible = [];
   let selectedId = null;
   let currentLeafId = null, navigation = null, operation = null;
-  const choices = element("section", "history-choice");
+  const choices = h("section", { className: "history-choice", hidden: true, tabIndex: -1 });
   let filterMode = "default";
   let searchQuery = "";
   let folded = new Set();
   let visibleParents = new Map();
   let visibleChildren = new Map();
 
-  const dialog = element("dialog", "history-dialog");
-  const shell = element("div", "history-shell");
-  const header = element("header", "history-header");
-  const title = element("strong", "", "History");
-  const close = element("button", "history-close", "×");
-  close.type = "button";
-  actionIcon(close,"close","Close history");
-  header.append(title, close);
-
-  const controls = element("div", "history-controls");
-  const search = element("input", "history-search");
-  search.type = "search";
-  search.placeholder = "Search history";
-  search.setAttribute("aria-label", "Search history");
-  const filter = element("select", "history-filter");
-  filter.setAttribute("aria-label", "History filter");
-  for (const [value, label] of [
-    ["default", "Default"],
-    ["no-tools", "Hide tools"],
-    ["user-only", "My messages"],
-    ["labeled-only", "Labeled"],
-    ["all", "All entries"],
-  ]) {
-    const option = element("option", "", label);
-    option.value = value;
-    filter.append(option);
-  }
-  controls.append(search, filter);
-
-  const body = element("div", "history-body");
-  const list = element("nav", "history-list");
-  list.setAttribute("aria-label", "History entries");
-  const preview = element("section", "history-preview");
-  preview.tabIndex = 0;
-  preview.setAttribute("aria-label", "Selected history entry");
-  body.append(list, preview);
-
-  const footer = element("footer", "history-footer");
-  const status = element("span", "history-status");
-  const hints = element(
-    "span",
-    "history-hints",
-    "↑↓ Select · ⌥←/→ Branch · Enter Open · Esc Clear/Close",
+  const close = actionIcon(h("button", { type: "button", className: "history-close" }, "×"), "close", "Close history");
+  const search = h("input", { type: "search", className: "history-search", placeholder: "Search history", "aria-label": "Search history" });
+  const filter = h("select", { className: "history-filter", "aria-label": "History filter" },
+    [["default", "Default"], ["no-tools", "Hide tools"], ["user-only", "My messages"], ["labeled-only", "Labeled"], ["all", "All entries"]]
+      .map(([value, label]) => new Option(label, value)));
+  const list = h("nav", { className: "history-list", "aria-label": "History entries" });
+  const preview = h("section", { className: "history-preview", tabIndex: 0, "aria-label": "Selected history entry" });
+  const status = h("span", { className: "history-status" });
+  const quote = actionIcon(h("button", { type: "button" }), "cite", "Cite in composer");
+  const reuse = actionIcon(h("button", { type: "button" }), "edit", "Edit in composer");
+  const navigate = actionIcon(h("button", { type: "button" }), "next", "Continue from here");
+  const shell = h("div", { className: "history-shell" },
+    h("header", { className: "history-header" }, h("strong", null, "History"), close),
+    h("div", { className: "history-controls" }, search, filter),
+    h("div", { className: "history-body" }, list, preview),
+    h("footer", { className: "history-footer" }, status, h("span", { className: "history-hints" }, "↑↓ · Enter · Esc"), h("div", { className: "history-actions" }, quote, reuse, navigate)),
   );
-  const actions = element("div", "history-actions");
-  const quote = actionIcon(element("button"),"cite","Cite in composer");
-  const reuse = actionIcon(element("button"),"edit","Edit in composer");
-  const navigate = actionIcon(element("button"),"next","Continue from here");
-  quote.type = reuse.type = navigate.type = "button";
-  actions.append(quote, reuse, navigate);
-  footer.append(status, hints, actions);
-  shell.append(header, controls, body, footer);
-  dialog.append(shell, choices);
-  choices.hidden = true;
-  choices.tabIndex = -1;
+  const dialog = h("dialog", { className: "history-dialog" }, shell, choices);
   options.surface.append(dialog);
 
   const rowById = () => new Map(rows.map((row) => [row.id, row]));
@@ -494,14 +452,18 @@ export function createHistory(options) {
     const show = (title, buttons, field) => {
       shell.hidden = true;
       choices.hidden = false;
-      choices.replaceChildren(element("strong", "", title));
-      if (field) choices.append(field);
-      for (const [label, action] of buttons) {
-        const button = element("button", "", label);
-        button.onclick = action;
-        choices.append(button);
-      }
-      (field || choices.querySelector("button") || choices).focus();
+      const card = h("div", { className: "history-choice-card" },
+        h("strong", null, title),
+        field,
+        h("div", { className: "history-choice-actions" }, buttons.map(([label, action], index) =>
+          h("button", {
+            type: "button",
+            className: label === "Back" || label === "Cancel" ? "ui-btn ui-btn-ghost" : index === 0 ? "ui-btn ui-btn-primary" : "ui-btn",
+            onclick: action,
+          }, label))),
+      );
+      choices.replaceChildren(card);
+      (field || card.querySelector("button") || choices).focus();
     };
     const run = async (summarize, customInstructions) => {
       if (operation) return;
@@ -600,7 +562,7 @@ export function createHistory(options) {
 
   function handleShortcut(event) {
     if (active || input.disabled || event.defaultPrevented || event.isComposing || input.value.trim() ||
-        event.key !== "Escape" || options.surface.querySelector("dialog[open], :popover-open, #picker:not([hidden])") ||
+        event.key !== "Escape" || options.surface.querySelector("dialog[open], :popover-open, #picker:not([hidden]), #mention-picker:not([hidden])") ||
         event.composedPath().some(node => node !== input && node.matches?.("input, textarea, select, [contenteditable=true], #pending, #preview, #worktree-files"))) {
       escapeAt = 0;
       return;

@@ -1,3 +1,4 @@
+import { actionIcon } from "./icons.js";
 import { openPaneDialog } from "./pane-dialog.js";
 import { element } from "./ui.js";
 
@@ -18,8 +19,8 @@ export function mountFeedNav(scroll, feed, signal) {
   const dialog = element("dialog", "", "turn-index-dialog");
   dialog.setAttribute("aria-label", "Conversation turns");
   const header = element("header");
-  const close = element("button", "×", "close");
-  close.setAttribute("aria-label", "Close conversation turns");
+  const close = actionIcon(element("button", "", "close"), "close", "Close conversation turns");
+  close.type = "button";
   close.onclick = () => dialog.close();
   header.append(element("strong", "Conversation turns"), close);
   const turnList = element("div", "", "turn-index-list");
@@ -121,11 +122,11 @@ export function mountFeedNav(scroll, feed, signal) {
     nav.style.height = clientHeight + "px";
     const mailCount = feed.querySelectorAll(":scope > [data-communication]").length;
     mailButton.hidden = !mailCount;
-    const mailLabel = "Communications (" + mailCount + ")";
+    const mailLabel = mailCount + " messages";
     if (mailButton.textContent !== mailLabel) mailButton.textContent = mailLabel;
     const count = feed.querySelectorAll(":scope > article.mine").length;
     turnsButton.hidden = count < 2;
-    const label = "Conversation turns (" + count + ")";
+    const label = count + " turns";
     if (turnsButton.textContent !== label) turnsButton.textContent = label;
     if (height <= clientHeight + 32) {
       nav.hidden = true;

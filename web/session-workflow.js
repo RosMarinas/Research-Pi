@@ -1,57 +1,46 @@
+import { createDialogChrome, h } from "./ui.js";
 import { openPaneDialog } from "./pane-dialog.js";
 import { bridgeStarting } from "./api.js";
 
-export async function runSessionWorkflow(
-  surface,
-  command,
-  name,
-  params,
-  valid,
-) {
-  const dlg = document.createElement("dialog"),
-    heading = document.createElement("strong"),
-    message = document.createElement("p"),
-    events = document.createElement("section"),
-    question = document.createElement("section"),
-    close = document.createElement("button");
-  dlg.className = "session-controls-dialog";
-  heading.textContent = "/" + name;
-  close.textContent = "Cancel";
-  dlg.append(heading, message, events, question, close);
+export async function runSessionWorkflow(surface, command, name, params, valid) {
+  const { dlg, closeBtn, body, footer } = createDialogChrome({
+    className: "session-controls-dialog",
+    title: "/" + name,
+  });
+  const spinner = h("span", { className: "workflow-spinner", "aria-hidden": "true" });
+  const message = h("p");
+  const events = h("div", { className: "workflow-events" });
+  const question = h("div", { className: "workflow-question" });
+  const cancel = h("button", { type: "button", className: "ui-btn ui-btn-ghost", onclick: () => dlg.close() }, "Cancel");
+  body.className = "workflow-body";
+  body.append(h("div", { className: "workflow-status" }, spinner, message), events, question);
+  footer.append(cancel);
+  closeBtn.onclick = () => dlg.close();
   surface.append(dlg);
+
   const id = crypto.randomUUID();
-  let ended = false,
-    error,
-    previousEvents,
-    previousQuestion;
-  const action = (type, extra = {}) =>
-    command("workflow.action", { id, action: type, ...extra });
+  let ended = false, error, previousEvents, previousQuestion;
+  const action = (type, extra = {}) => command("workflow.action", { id, action: type, ...extra });
+
   function addLink(url, label) {
     try {
       const target = new URL(url);
-      if (!["https:", "http:"].includes(target.protocol)) return;
-      const a = document.createElement("a");
-      a.href = target.href;
-      a.textContent = label || target.host;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      events.append(a);
+      if (target.protocol === "https:" || target.protocol === "http:")
+        events.append(h("a", { className: "ui-btn ui-btn-sm", href: target.href, target: "_blank", rel: "noopener noreferrer" }, label || target.host));
     } catch {}
   }
+
   function draw(state) {
-    message.textContent = state.error || state.message || "";
+    message.textContent = state.error || state.message || "Running…";
     const serial = JSON.stringify(state.events);
     if (previousEvents !== serial) {
       previousEvents = serial;
       events.replaceChildren();
       for (const event of state.events || []) {
-        const p = document.createElement("p");
-        p.textContent =
-          event.message || event.instructions || event.userCode || "";
-        events.append(p);
+        const text = event.message || event.instructions || event.userCode || "";
+        if (text) events.append(h("p", null, text));
         if (event.url) addLink(event.url, "Open sign-in page");
-        if (event.verificationUri)
-          addLink(event.verificationUri, "Verify device");
+        if (event.verificationUri) addLink(event.verificationUri, "Verify device");
         for (const link of event.links || []) addLink(link.url, link.label);
       }
     }
@@ -60,41 +49,34 @@ export async function runSessionWorkflow(
     previousQuestion = q?.id;
     question.replaceChildren();
     if (!q) return;
-    const label = document.createElement("label");
-    label.textContent = q.message;
-    question.append(label);
-    const select = q.type === "select",
-      field = document.createElement(
-        select ? "select" : q.type === "editor" ? "textarea" : "input",
-      );
-    if (select) for (const o of q.options) field.add(new Option(o.label, o.id));
-    else {
-      if (field.tagName === "INPUT")
-        field.type = ["manual_code", "secret"].includes(q.type)
-          ? "password"
-          : "text";
-      field.autocomplete = "off";
-      field.placeholder = q.placeholder || "";
-      field.value = q.prefill || "";
-    }
-    label.append(field);
-    const submit = document.createElement("button");
-    submit.textContent = "Continue";
-    question.append(submit);
-    submit.onclick = async () => {
-      submit.disabled = true;
-      const value = field.value;
-      try {
-        await action("answer", { questionId: q.id, value });
-        if (previousQuestion === q.id) question.replaceChildren();
-      } catch (e) {
-        message.textContent = e.message;
-        submit.disabled = false;
-      }
-    };
+    const isSelect = q.type === "select";
+    const field = isSelect
+      ? h("select", null, q.options.map((o) => new Option(o.label, o.id)))
+      : h(q.type === "editor" ? "textarea" : "input", {
+          type: q.type === "editor" ? undefined : ["manual_code", "secret"].includes(q.type) ? "password" : "text",
+          rows: q.type === "editor" ? 4 : undefined,
+          autocomplete: "off",
+          placeholder: q.placeholder || "",
+          value: q.prefill || "",
+        });
+    const submit = h("button", {
+      type: "button",
+      className: "ui-btn ui-btn-primary",
+      onclick: async () => {
+        submit.disabled = true;
+        try {
+          await action("answer", { questionId: q.id, value: field.value });
+          if (previousQuestion === q.id) question.replaceChildren();
+        } catch (e) {
+          message.textContent = e.message;
+          submit.disabled = false;
+        }
+      },
+    }, "Continue");
+    question.append(h("label", null, q.message, field), submit);
     field.focus();
   }
-  close.onclick = () => dlg.close();
+
   openPaneDialog(dlg);
   try {
     try {
@@ -115,6 +97,7 @@ export async function runSessionWorkflow(
         draw(state);
         if (state.done) {
           ended = true;
+          spinner.hidden = true;
           error = state.error;
           message.textContent = error || state.message || "Done";
           break;
@@ -127,7 +110,6 @@ export async function runSessionWorkflow(
   } finally {
     if (!ended && valid()) await action("cancel").catch(() => {});
     if (dlg.open) dlg.close();
-    // openPaneDialog restores the owning pane when the queued close event fires.
     dlg.remove();
   }
 }
