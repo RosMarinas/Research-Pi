@@ -7,7 +7,7 @@ import { mountIcons, actionIcon, icon } from "./icons.js";
 import { showUsage } from "./usage.js";
 import { mountComposerSize } from "./composer-size.js";
 import { disposeCodeBlocks } from "./code-blocks.js";
-import { waitFor } from "./ui.js";
+import { setText, waitFor } from "./ui.js";
 import { messages } from "./feed-rows.js";
 import { adoptPaneStyles } from "./pane-styles.js";
 import { createFeedRenderer } from "./feed-render.js";
@@ -398,7 +398,9 @@ export function mountConversation(
       });
       events.addEventListener("delta", (e) => {
         if (turn !== epoch || actor !== "leader") return;
-        streamView.append(JSON.parse(e.data));
+        const delta = JSON.parse(e.data);
+        if (typeof delta === "string") streamView.append(delta);
+        else streamView.append(delta.text, delta.timestamp);
       });
       await refresh(turn);
     } catch (e) {
@@ -525,7 +527,9 @@ export function mountConversation(
       }
       if (node !== cursor) feed.insertBefore(node, cursor);
       cursor = node.nextElementSibling;
-      if (!old && rendered.size && start >= renderedCount)
+      const replacesPreview = m.kind === "assistant" && Number.isFinite(m.timestamp) &&
+        m.timestamp === streamView.messageTimestamp;
+      if (!old && rendered.size && start >= renderedCount && !replacesPreview)
         node.classList.add("new-message");
       next.set(identity, { version, node });
     }
@@ -535,6 +539,7 @@ export function mountConversation(
         releaseImages(old.node);
         old.node.remove();
       }
+    if (actor === "leader") streamView.committed(session.entries);
     if (!atBottom) unread += Math.max(0, rows.length - renderedCount);
     rendered = next;
     setObservations(rows);
@@ -591,7 +596,7 @@ export function mountConversation(
   }
   function showTurn(status, queue) {
     $("#working").hidden = !isWorking(status);
-    $("#working span").textContent = ({compacting:"Compacting…", retrying:"Retrying…", starting:"Starting…", cancelling:"Cancelling…"})[status] || "Working…";
+    setText($("#working span"), ({compacting:"Compacting…", retrying:"Retrying…", starting:"Starting…", cancelling:"Cancelling…"})[status] || "Working…");
     stopButton.hidden = !stopTarget;
     const box = $("#turn-queue");
     box.hidden = !queue?.count;
@@ -724,6 +729,7 @@ export function mountConversation(
       return;
     }
     refreshing = true;
+    const streamRevision = streamView.revision;
     let delay = actor === "leader" ? 12000 : 4500;
     try {
       const reuseState =
@@ -802,13 +808,15 @@ export function mountConversation(
       $("#attach").disabled = false;
       $(".send").disabled = busy || !canSend();
       const fullName = name();
-      $("#crumb").textContent = actor === "leader" ? fullName : fullName.replace(/^(pi|codex|antigravity) · /i, "");
+      setText($("#crumb"), actor === "leader" ? fullName : fullName.replace(/^(pi|codex|antigravity) · /i, ""));
       $("#crumb").title = fullName + " · Switch agent";
       $("#crumb").setAttribute("aria-label", "Switch agent · " + fullName);
-      $("#projectName").textContent = [host.layout?.contextName || workspace.name, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · ");
-      $("#to").textContent = "→ " + name();
-      input.dataset.destination = "Message " + name();
-      fitComposer();
+      setText($("#projectName"), [host.layout?.contextName || workspace.name, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · "));
+      setText($("#to"), "→ " + name());
+      if (input.dataset.destination !== "Message " + fullName) {
+        input.dataset.destination = "Message " + fullName;
+        fitComposer();
+      }
       const status = view?.needsUser && !["cancelling","cancelled"].includes(view.job?.status) ? "user" : view?.job?.status || leaderStatus(s);
       statusLabel($("#status"), status);
       if (actor === "leader") notifyShell("leader-status", sidebarLeaderStatus(s));
@@ -883,9 +891,9 @@ export function mountConversation(
           rows?.some((r) => r.error === banner.textContent))
       )
         notice("");
-      if (s.idle && !waitingForSelection) {
-        streamView.reset();
-      } else streamView.resume();
+      if (!view && !waitingForSelection && s.idle && streamRevision === streamView.revision)
+        streamView.clearPreview();
+      streamView.resume();
       updateCommands(view);
     } catch (e) {
       if (turn === epoch) {
@@ -948,9 +956,8 @@ export function mountConversation(
       actor === "leader"
         ? session.thinking
         : view?.job?.thinking || actorInfo?.thinking;
-    $("#model").textContent =
-      [shown?.split("/").at(-1) || "Model", effort].filter(Boolean).join(" · ") +
-      " ⌄";
+    setText($("#model"), [shown?.split("/").at(-1) || "Model", effort].filter(Boolean).join(" · ") +
+      " ⌄");
     $("#model").disabled = false;
     $("#model").title = "Model & thinking level";
     const usage = actor === "leader" ? session?.usage : view?.job?.contextUsage;

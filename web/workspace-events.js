@@ -1,5 +1,5 @@
 export function subscribeWorkspace(p, frames, current, roster, notify, onReconnect) {
-  const stream = new EventSource("/api/projects/" + p.id + "/events");
+  const stream = new EventSource("/api/projects/" + p.id + "/events?stream=message");
   for (const event of ["changed", "notice", "model-error", "delta", "tool"])
     stream.addEventListener(event, (e) => {
       if (current()?.id === p.id)

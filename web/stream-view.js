@@ -4,7 +4,9 @@ import {releaseImages} from "./image-data.js";
 // Keep the unfinished block as a text node. Marked sees complete blocks once;
 // the committed Host entry resolves document-wide links and final GFM semantics.
 export function createStreamView(feed, bottom, render) {
-  let article,
+  let revision = 0,
+    timestamp,
+    article,
     tail,
     text,
     source = "",
@@ -14,6 +16,7 @@ export function createStreamView(feed, bottom, render) {
     math = "",
     blank = false,
     frame = 0;
+  const committedTimes = new Set();
   const blocks = [],
     deltas = [];
   let following = true;
@@ -90,10 +93,15 @@ export function createStreamView(feed, bottom, render) {
     if (following)
       bottom.parentElement.scrollTop = bottom.parentElement.scrollHeight;
   }
-  function reset() {
+  function clearPreview() {
     cancelAnimationFrame(frame);
     frame = 0;
-    if(article){disposeCodeBlocks(article);releaseImages(article);article.remove()}
+    if (article) {
+      disposeCodeBlocks(article);
+      releaseImages(article);
+      article.remove();
+    }
+    timestamp = undefined;
     article = null;
     source = pending = partial = fence = math = "";
     blank = false;
@@ -103,7 +111,11 @@ export function createStreamView(feed, bottom, render) {
     if (!document.hidden && !frame) frame = requestAnimationFrame(paint);
   }
   return {
-    append(delta) {
+    append(delta, messageTimestamp) {
+      if (committedTimes.has(messageTimestamp)) return;
+      revision++;
+      if (timestamp !== messageTimestamp) clearPreview();
+      timestamp = messageTimestamp;
       source += delta;
       deltas.push(delta);
       const lines = delta.split("\n");
@@ -120,13 +132,25 @@ export function createStreamView(feed, bottom, render) {
       }
       schedule();
     },
+    get revision() { return revision; },
+    get messageTimestamp() { return timestamp; },
+    // Pi assigns the request start timestamp before the first text delta and
+    // preserves it in the committed AssistantMessage.
+    committed(entries) {
+      committedTimes.clear();
+      for (const { message } of entries || [])
+        if (message?.role === "assistant" && Number.isFinite(message.timestamp))
+          committedTimes.add(message.timestamp);
+      if (committedTimes.has(timestamp)) clearPreview();
+    },
     resume() {
       if (deltas.length || blocks.length || (article && !article.isConnected))
         schedule();
     },
-    reset,
+    clearPreview,
+    reset() { committedTimes.clear(); clearPreview(); },
     dispose() {
-      reset();
+      clearPreview();
       observer.disconnect();
     },
   };

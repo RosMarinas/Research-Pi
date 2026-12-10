@@ -937,7 +937,9 @@ const server = http.createServer(async (req, res) => {
           )
             res.write(
               "event: delta\ndata: " +
-                JSON.stringify(event.event.assistantMessageEvent.delta) +
+                JSON.stringify(url.searchParams.get("stream") === "message"
+                  ? { text: event.event.assistantMessageEvent.delta, timestamp: event.event.message?.timestamp }
+                  : event.event.assistantMessageEvent.delta) +
                 "\n\n",
             );
           else if (event.type === "state" && event.state)

@@ -636,7 +636,7 @@ function mountChat(content, node) {
           canReveal: sessionInfo?.localCapabilities?.revealInFinder !== false,
         });
         if (analysis) {
-          const stream = new EventSource("/api/projects/" + paneHost.id + "/events");
+          const stream = new EventSource("/api/projects/" + paneHost.id + "/events?stream=message");
           content.analysisEvents = stream;
           for (const type of ["changed", "notice", "delta", "model-error", "tool"])
             stream.addEventListener(type, e => content.client.event(type, e.data));

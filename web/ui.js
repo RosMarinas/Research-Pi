@@ -9,6 +9,10 @@ export function element(tag, text = "", cls = "") {
   if (cls) node.className = cls;
   return node;
 }
+/** @param {Element} node @param {string} value */
+export function setText(node, value) {
+  if (node.textContent !== value) node.textContent = value;
+}
 /** @param {Element} parent @param {Element[]} nodes */
 export function reconcile(parent, nodes) {
   let cursor = parent.firstElementChild;

@@ -1,4 +1,5 @@
 // @ts-check
+import { setText } from "./ui.js";
 const states = {
   connecting: ["neutral", "Connecting…"],
   disconnected: ["neutral", "Disconnected"],
@@ -20,8 +21,8 @@ const states = {
 /** @param {HTMLElement} node @param {string} status */
 export function statusLabel(node, status) {
   const [kind, label] = states[status] || ["neutral", status || ""];
-  node.dataset.state = kind;
-  node.textContent = label;
+  if (node.dataset.state !== kind) node.dataset.state = kind;
+  setText(node, label);
 }
 
 /** @param {{idle?:boolean,turn?:{retrying?:boolean,compacting?:boolean},dialogs?:unknown[],nativePrompt?:unknown,entries?:{message?:{stopReason?:string}}[]}} session */
