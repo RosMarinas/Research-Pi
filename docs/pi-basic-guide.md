@@ -294,7 +294,7 @@ Pi 的即时引导会中止正在生成的模型回复，下一次模型请求�
 | 查看最近结构化科研状态 | `/research-state` |
 | 查看 Project Runtime/ProjectView | `/runtime`、`/runtime health`、`/runtime view` |
 | 用 Project State 交接到空白 Session | `/runtime rotate [reason]` |
-| 启动并行只读讨论 | 新终端运行 `pi --analysis` |
+| 启动并行只读讨论 | Web 的 Leader 窗格点击「打开 Analysis」，或在新终端运行 `pi --analysis` |
 | 将分析交给 Leader / 转为执行 | `/analysis send <message>` / `/runtime promote <reason>` |
 | 新建不带 Project 记忆的 Session | `/runtime new clean [reason]` |
 | 让 clean Session 恢复 Project 继承 | `/runtime inherit [reason]` |

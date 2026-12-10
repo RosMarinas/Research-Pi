@@ -1,3 +1,4 @@
+import { messageCopyButton } from "./clipboard.js";
 import {disposeCodeBlocks} from "./code-blocks.js";
 import {releaseImages} from "./image-data.js";
 // Keep the unfinished block as a text node. Marked sees complete blocks once;
@@ -6,6 +7,7 @@ export function createStreamView(feed, bottom, render) {
   let article,
     tail,
     text,
+    source = "",
     pending = "",
     partial = "",
     fence = "",
@@ -64,7 +66,7 @@ export function createStreamView(feed, bottom, render) {
       tail.className = "stream-tail";
       text = document.createTextNode("");
       tail.append(text);
-      article.append(tail);
+      article.append(tail, messageCopyButton(() => source));
     }
     if (!article.isConnected) feed.append(article);
     const selection =
@@ -93,7 +95,7 @@ export function createStreamView(feed, bottom, render) {
     frame = 0;
     if(article){disposeCodeBlocks(article);releaseImages(article);article.remove()}
     article = null;
-    pending = partial = fence = math = "";
+    source = pending = partial = fence = math = "";
     blank = false;
     blocks.length = deltas.length = 0;
   }
@@ -102,6 +104,7 @@ export function createStreamView(feed, bottom, render) {
   }
   return {
     append(delta) {
+      source += delta;
       deltas.push(delta);
       const lines = delta.split("\n");
       if (lines.length === 1) partial += delta;

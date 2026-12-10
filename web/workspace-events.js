@@ -4,6 +4,7 @@ export function subscribeWorkspace(p, frames, current, roster, notify, onReconne
     stream.addEventListener(event, (e) => {
       if (current()?.id === p.id)
         for (const f of frames.values()) {
+          if (f.dataset.actor === "@analysis") continue;
           if (
             (event === "notice" ||
               event === "delta" ||
@@ -22,7 +23,7 @@ export function subscribeWorkspace(p, frames, current, roster, notify, onReconne
   const reconnect = () => {
     if (!interrupted || current()?.id !== p.id) return;
     interrupted = false;
-    for (const frame of frames.values()) frame.client?.event("changed", "{}");
+    for (const frame of frames.values()) if (frame.dataset.actor !== "@analysis") frame.client?.event("changed", "{}");
     onReconnect?.();
   };
   stream.addEventListener("error", interrupt);

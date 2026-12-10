@@ -23,6 +23,7 @@ const make = (tag, cls, text) => {
   }
   return node;
 };
+const analysisPane = "@analysis";
 const runtimePane = "@runtime";
 const runtimeCache = new Map();
 const runtimeReads = new Set();
@@ -192,6 +193,7 @@ $("main").replaceWith(board);
 const title = (id) =>
   id === runtimePane
     ? "Runtime"
+    : id === analysisPane ? "Analysis"
     : id === "leader"
       ? "Leader"
       : actors.find((a) => a.id === id)?.label || id;
@@ -268,9 +270,10 @@ function place(id, side, actor) {
 }
 function closePane(id) {
   if (!state.tree.axis) return;
+  const hostId = frames.get(id)?.dataset.actor === analysisPane ? project.id + "-analysis" : project.id;
   state.tree = change(state.tree, id, () => null);
   if (id !== "main")
-    localStorage.removeItem("rpi-live-pane-" + id + ":composer:" + project.id);
+    localStorage.removeItem("rpi-live-pane-" + id + ":composer:" + hostId);
   if (state.active === id) state.active = leaves(state.tree)[0].id;
   write();
   animateLayout(draw);
@@ -549,6 +552,7 @@ function mountPane(id, content) {
   frames.set(id, content);
 }
 function removePane(content) {
+  content.analysisEvents?.close();
   content.client?.dispose();
   content.parentElement.remove();
 }
@@ -567,13 +571,28 @@ function markAttention(p, id) {
 }
 function mountChat(content, node) {
   const workspace = project;
+  const analysis = node.actor === analysisPane;
+  const analysisPath = "/api/projects/" + workspace.id + "/analysis";
   const notifyShell = (action, actorId) => {
     if (!content.isConnected || workspace !== project) return;
+    if (action === "analysis") {
+      const focusExisting = () => {
+        const existing = leaves(state.tree).find(n => n.actor === analysisPane);
+        if (!existing) return false;
+        activate(existing.id);
+        frames.get(existing.id)?.focus();
+        return true;
+      };
+      if (focusExisting()) return;
+      return api(analysisPath, {}).then(() => {
+        if (workspace === project && content.isConnected && !focusExisting()) place(node.id, "right", analysisPane);
+      });
+    }
     if (action === "actor-status") {
       actorListState(workspace.id).checked = 0;
       void refreshActors();
     }
-    if (action === "leader-status" && workspace.leaderStatus !== actorId) {
+    if (!analysis && action === "leader-status" && workspace.leaderStatus !== actorId) {
       workspace.leaderStatus = actorId;
       nav();
     }
@@ -604,18 +623,25 @@ function mountChat(content, node) {
       );
   };
   const load = () =>
-    import("./live.js")
-      .then(({ mountConversation }) => {
+    Promise.all([import("./live.js"), analysis ? api(analysisPath) : workspace])
+      .then(([{ mountConversation }, paneHost]) => {
         if (!content.isConnected) return;
         content.client = mountConversation(content, {
-          workspace,
-          actorId: node.actor,
+          workspace: paneHost,
+          actorId: analysis ? "leader" : node.actor,
           paneId: node.id,
           actorLabel: id => actors.find(a => a.id === id)?.label,
           notifyShell,
           poller,
           canReveal: sessionInfo?.localCapabilities?.revealInFinder !== false,
         });
+        if (analysis) {
+          const stream = new EventSource("/api/projects/" + paneHost.id + "/events");
+          content.analysisEvents = stream;
+          for (const type of ["changed", "notice", "delta", "model-error", "tool"])
+            stream.addEventListener(type, e => content.client.event(type, e.data));
+          stream.onopen = () => content.client.event("changed", "{}");
+        }
         bindDrag(content.shadowRoot.querySelector("main > header"), node.actor, workspace, node.id);
         content.client.layout(content.layout);
         runtimeBadge(content.shadowRoot.querySelector("#runtime-count"), workspace);
@@ -627,8 +653,14 @@ function mountChat(content, node) {
       })
       .catch((error) => {
         if (!content.isConnected) return;
-        const retry = make("button", "", "Reload");
-        retry.onclick = () => {
+        const retry = make("button", "", analysis ? "打开 Analysis" : "Reload");
+        retry.onclick = async () => {
+          if (analysis) {
+            retry.disabled = true;
+            try { await api(analysisPath, {}); }
+            catch (err) { retry.previousElementSibling.textContent = err.message; retry.disabled = false; return; }
+            if (!content.isConnected) return;
+          }
           removePane(content);
           frames.delete(node.id);
           draw();

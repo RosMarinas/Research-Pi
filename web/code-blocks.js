@@ -1,3 +1,5 @@
+import { copyToClipboard } from "./clipboard.js";
+export { copyToClipboard } from "./clipboard.js";
 import { actionIcon } from "./icons.js";
 
 const aliases = new Map([
@@ -191,24 +193,6 @@ function scheduleHighlight(wrapper, code, language) {
     }
     visibleObserver.observe(wrapper);
   });
-}
-
-export async function copyToClipboard(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const fallback = document.createElement("textarea");
-    fallback.value = text;
-    fallback.setAttribute("readonly", "");
-    fallback.style.position = "fixed";
-    fallback.style.opacity = "0";
-    document.body.append(fallback);
-    fallback.select();
-    const copied = document.execCommand("copy");
-    fallback.remove();
-    return copied;
-  }
 }
 
 function indexedAnsiColor(value) {

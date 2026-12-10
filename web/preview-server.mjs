@@ -50,7 +50,7 @@ function documentCsp(resourcePrefix) {
   const url = new URL(resourcePrefix);
   if (
     !/^https?:$/.test(url.protocol) ||
-    !/^\/api\/projects\/[a-f0-9]{24}\/document\/$/.test(url.pathname) ||
+    !/^\/api\/projects\/[a-f0-9]{24}(?:-analysis)?\/document\/$/.test(url.pathname) ||
     url.search ||
     url.hash
   )

@@ -269,6 +269,19 @@
     min-width: 30px;
     line-height: 1;
   }
+  .tile-client #open-analysis:not([hidden]) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding-inline: 7px;
+    border-radius: 6px;
+    white-space: nowrap;
+    font-size: 12px;
+  }
+  .analysis-icon { display: inline-flex; }
+  @container (max-width: 560px) {
+    #open-analysis .analysis-caption { display: none; }
+  }
   .tile-client header button:hover,
   .navhead button:hover,
   #split:hover,
@@ -2829,4 +2842,23 @@
     #feed details[data-communication] > summary { column-gap: 6px; padding-inline: 3px; }
     #feed details[data-communication] .event-title { flex-wrap: wrap; gap: 2px 6px; }
   }
+}
+
+@layer utilities {
+  #feed .message-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px;
+    min-height: 28px;
+    border-radius: 5px;
+    color: var(--muted);
+    font: 500 12px/1.2 var(--font-sans, sans-serif);
+  }
+  #feed article > .message-copy { display: flex; margin: 4px 0 0 auto; }
+  #feed .message-copy:hover, #feed .message-copy:focus-visible {
+    background: var(--surface-container);
+    color: var(--ink);
+  }
+  #feed .message-copy .ui-icon { display: block; width: 14px; height: 14px; }
 }

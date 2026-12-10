@@ -89,8 +89,14 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			case "session.resume":
 			case "session.import":
 			case "session.fork": {
-				if (!sessionHost || nativePrompt || dialogs?.list().length || ctx.ui.getEditorText().trim())
-					throw Error("Finish the current dialog or terminal draft first");
+				if (!sessionHost) throw Error("Session switching is unavailable in this Host. Open the project in a native Runtime Host.");
+				const dialog = dialogs?.list()[0];
+				if (dialog) throw Error(`Answer the pending dialog in the chat first: ${dialog.title}`);
+				if (nativePrompt) throw Error(`Finish the prompt in the Pi terminal first: ${nativePrompt.title || nativePrompt.kind}`);
+				// Native newSession keeps the terminal composer. The Web command never
+				// enters it, so an unsent terminal draft can stay there during /new.
+				if (method !== "session.new" && ctx.ui.getEditorText().trim())
+					throw Error("The Pi terminal has an unsent draft. Send or clear it there before switching sessions.");
 				const change = method === "session.import" ? {importFile:params.file}
 					: method === "session.resume" ? {resumeFile:params.file}
 					: method === "session.new" ? {newSession:true} : {entryId:params.entryId,clone:params.clone};

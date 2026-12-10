@@ -121,7 +121,7 @@ async function readJsonBody(req) {
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
 const hostsDir = join(root, "native-hosts");
 async function projectById(id) {
-  if (!/^[a-f0-9]{24}$/.test(id)) return null;
+  if (!/^[a-f0-9]{24}(?:-analysis)?$/.test(id)) return null;
   try {
     const directory = join(hostsDir, id);
     const host = await json(join(directory, "access.json"));
@@ -142,7 +142,7 @@ async function projectById(id) {
   }
 }
 async function projectForRead(id) {
-  if (!/^[a-f0-9]{24}$/.test(id)) return null;
+  if (!/^[a-f0-9]{24}(?:-analysis)?$/.test(id)) return null;
   return (
     (await projectById(id)) ||
     (await workspaceIndex(install, root, await projects())).find((p) => p.id === id) ||
@@ -159,7 +159,7 @@ async function projects() {
     .sort((a, b) => a.name.localeCompare(b.name));
   await bridges.prune(new Set(live.map((h) => h.id))).catch(() => {});
   await Promise.all(live.map((h) => bridges.ensure(h).catch(() => {})));
-  return live;
+  return live.filter(host => !host.id.endsWith("-analysis"));
 }
 // Actor panes render their own transcript. Keep only the Leader session metadata.
 function actorSession({ entries, turn, ...state }) {
@@ -234,6 +234,7 @@ const files = new Map([
     "entry",
     "api",
     "drafts",
+    "clipboard",
     "session-files",
     "session-controls",
     "session-workflow",
@@ -457,7 +458,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
     const artifact =
-      /^\/api\/projects\/([a-f0-9]{24})\/(image|upload|download)$/.exec(path);
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/(image|upload|download)$/.exec(path);
     if (artifact) {
       const project =
         artifact[2] === "image" && req.method === "GET"
@@ -473,7 +474,7 @@ const server = http.createServer(async (req, res) => {
         return output(200, await upload(project.cwd, args.get("name"), req));
       return output(405, { error: "Method not allowed" });
     }
-    const transfer = /^\/api\/projects\/([a-f0-9]{24})\/session-(export|import)$/.exec(path);
+    const transfer = /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/session-(export|import)$/.exec(path);
     if (transfer && req.method === "POST") {
       const project = await projectById(transfer[1]);
       if (!project) throw Error("Project is not connected");
@@ -523,6 +524,23 @@ const server = http.createServer(async (req, res) => {
       await bridges.ensure(found);
       return output(200, { id: found.id });
     }
+    const analysisRoute = /^\/api\/projects\/([a-f0-9]{24})\/analysis$/.exec(path);
+    if (analysisRoute && ["POST", "GET"].includes(req.method)) {
+      const leader = await projectById(analysisRoute[1]);
+      if (!leader) return output(404, { error: "Leader Host is offline" });
+      const id = leader.id + "-analysis";
+      let host = await projectById(id);
+      if (!host && req.method === "POST") {
+        // The terminal launcher serializes startup and reuses a concurrent launch.
+        await run(process.execPath, [join(install, "bin", "pi.mjs"), "runtime", "start", "--analysis", "--workspace", leader.cwd], {
+          cwd: install, env: { ...process.env, RESEARCH_PI_STATE_DIR: root, RESEARCH_PI_DEV_MODE: root === join(install, ".pi") ? "1" : "0" }, timeout: 90000,
+        });
+        host = await projectById(id);
+      }
+      if (!host || host.cwd !== leader.cwd) return output(404, { error: "Analysis Host is offline" });
+      await bridges.ensure(host);
+      return output(200, { id, worktreeId: leader.id, cwd: host.cwd, name: host.name, connected: true, instance: host.instance });
+    }
     const lifecycleRoute = /^\/api\/projects\/([a-f0-9]{24})\/(stop|restart)$/.exec(
       path,
     );
@@ -556,7 +574,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
     const runtimeRoute =
-      /^\/api\/worktrees\/([a-f0-9]{24})\/(runtime|timeline|experiments|topology|memory-entry|watch-job)$/.exec(
+      /^\/api\/worktrees\/([a-f0-9]{24}(?:-analysis)?)\/(runtime|timeline|experiments|topology|memory-entry|watch-job)$/.exec(
         path,
       );
     if (req.method === "GET" && runtimeRoute) {
@@ -673,7 +691,7 @@ const server = http.createServer(async (req, res) => {
         })),
       );
     const sessionRoute =
-      /^\/api\/projects\/([a-f0-9]{24})\/(sessions|resume)$/.exec(path);
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/(sessions|resume)$/.exec(path);
     if (sessionRoute) {
       const project = await projectById(sessionRoute[1]);
       if (!project) throw Error("Project is not connected");
@@ -724,7 +742,7 @@ const server = http.createServer(async (req, res) => {
     }
     const transcriptDir = url.searchParams.get("source") === "pi-actor" ? join(root,"subagents","pi-sessions") : join(root,"sessions");
     const artifactRoute =
-      /^\/api\/projects\/([a-f0-9]{24})\/(session-artifacts|session-image)$/.exec(
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/(session-artifacts|session-image)$/.exec(
         path,
       );
     if (artifactRoute && req.method === "GET") {
@@ -739,7 +757,7 @@ const server = http.createServer(async (req, res) => {
       );
     }
     const historyRoute =
-      /^\/api\/projects\/([a-f0-9]{24})\/(history|usage)$/.exec(path);
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/(history|usage)$/.exec(path);
     if (historyRoute && req.method === "GET") {
       const p = await projectById(historyRoute[1]);
       if (!p) throw Error("Project is not connected");
@@ -755,7 +773,7 @@ const server = http.createServer(async (req, res) => {
         }),
       );
     }
-    const roleRoute = /^\/api\/projects\/([a-f0-9]{24})\/roles$/.exec(path);
+    const roleRoute = /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/roles$/.exec(path);
     if (roleRoute && req.method === "GET") {
       const p = await projectById(roleRoute[1]);
       if (!p) throw Error("Project is not connected");
@@ -768,7 +786,7 @@ const server = http.createServer(async (req, res) => {
         ),
       );
     }
-    const frameRoute = /^\/api\/projects\/([a-f0-9]{24})\/frame-times$/.exec(
+    const frameRoute = /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/frame-times$/.exec(
       path,
     );
     if (frameRoute && req.method === "GET") {
@@ -783,7 +801,7 @@ const server = http.createServer(async (req, res) => {
         ),
       );
     }
-    const mediaRoute = /^\/api\/projects\/([a-f0-9]{24})\/media$/.exec(path);
+    const mediaRoute = /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/media$/.exec(path);
     if (mediaRoute && ["GET", "HEAD"].includes(req.method)) {
       const project = await projectForRead(mediaRoute[1]);
       if (!project) throw Error("Project is not connected");
@@ -795,7 +813,7 @@ const server = http.createServer(async (req, res) => {
       );
     }
     const revealRoute =
-      /^\/api\/projects\/([a-f0-9]{24})\/reveal$/.exec(path);
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/reveal$/.exec(path);
     if (revealRoute) {
       if (req.method !== "POST") return output(405, { error: "Method not allowed" });
       if (!ctx.isLocal)
@@ -805,7 +823,7 @@ const server = http.createServer(async (req, res) => {
       return output(200, await revealInFinder(project.cwd, input.path));
     }
     const documentRoute =
-      /^\/api\/projects\/([a-f0-9]{24})\/document\/(.+)$/.exec(path);
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/document\/(.+)$/.exec(path);
     if (documentRoute && ["GET", "HEAD"].includes(req.method)) {
       const project = await projectForRead(documentRoute[1]);
       if (!project) return output(404, { error: "Worktree not found" });
@@ -824,7 +842,7 @@ const server = http.createServer(async (req, res) => {
       );
     }
     const fileTreeRoute =
-      /^\/api\/projects\/([a-f0-9]{24})\/file-tree$/.exec(path);
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/file-tree$/.exec(path);
     if (fileTreeRoute) {
       if (req.method !== "GET") return output(405, { error: "Method not allowed" });
       const project = await projectForRead(fileTreeRoute[1]);
@@ -838,14 +856,14 @@ const server = http.createServer(async (req, res) => {
       );
     }
     const resolveFilesRoute =
-      /^\/api\/projects\/([a-f0-9]{24})\/files\/resolve$/.exec(path);
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/files\/resolve$/.exec(path);
     if (resolveFilesRoute) {
       if (req.method !== "POST") return output(405, { error: "Method not allowed" });
       const p = await projectForRead(resolveFilesRoute[1]);
       if (!p) throw Error("Project is not connected");
       return output(200, await resolveProjectFiles(p.cwd, input.items));
     }
-    const fileRoute = /^\/api\/projects\/([a-f0-9]{24})\/file$/.exec(path);
+    const fileRoute = /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/file$/.exec(path);
     if (fileRoute && ["GET", "HEAD"].includes(req.method)) {
       const query = url.searchParams;
       if (req.method === "HEAD" && query.get("inline") !== "1")
@@ -854,7 +872,7 @@ const server = http.createServer(async (req, res) => {
       if (!p) throw Error("Project is not connected");
       return await projectFile(p.cwd, query, res, req);
     }
-    const events = /^\/api\/projects\/([a-f0-9]{24})\/events$/.exec(path);
+    const events = /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/events$/.exec(path);
     if (events && req.method === "GET") {
       const project = await projectById(events[1]);
       // A worktree switch can close the EventSource while host discovery awaits I/O.
@@ -935,7 +953,7 @@ const server = http.createServer(async (req, res) => {
       res.on("close", unsubscribe);
       return;
     }
-    const match = /^\/api\/projects\/([a-f0-9]{24})\/command$/.exec(path);
+    const match = /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/command$/.exec(path);
     if (!match || req.method !== "POST")
       return output(404, { error: "Endpoint not found" });
     const project = await projectById(match[1]);

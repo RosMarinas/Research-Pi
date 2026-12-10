@@ -1,8 +1,9 @@
+import { copyToClipboard } from "./clipboard.js";
 import { mountResearchCards } from "./research-cards.js";
 import { mountFeedNav } from "./feed-nav.js";
 import { starterCards, takeStarter } from "./starter-cards.js";
 import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./status.js";
-import { mountIcons, actionIcon } from "./icons.js";
+import { mountIcons, actionIcon, icon } from "./icons.js";
 import { showUsage } from "./usage.js";
 import { mountComposerSize } from "./composer-size.js";
 import { disposeCodeBlocks } from "./code-blocks.js";
@@ -28,6 +29,7 @@ export function mountConversation(
   host,
   { workspace, actorId, paneId, notifyShell, poller, actorLabel, canReveal = true },
 ) {
+  const analysis = workspace.id.endsWith("-analysis");
   const root = host.attachShadow({ mode: "open" });
   adoptPaneStyles(root);
   root.append(
@@ -76,6 +78,21 @@ export function mountConversation(
   root.addEventListener("focusin", () => notifyShell("focus"), true);
   $("#runtime-count").onclick = () => notifyShell("runtime");
   $("#crumb").onclick = () => notifyShell("watch");
+  const analysisButton = $("#open-analysis");
+  icon(analysisButton.querySelector(".analysis-icon"), "layers");
+  analysisButton.hidden = analysis || actorId !== "leader" || !workspace.connected;
+  analysisButton.onclick = async () => {
+    analysisButton.disabled = true;
+    analysisButton.setAttribute("aria-busy", "true");
+    analysisButton.querySelector(".analysis-caption").textContent = "正在打开…";
+    try { await notifyShell("analysis"); }
+    catch (error) { notice(error.message, "error"); }
+    finally {
+      analysisButton.disabled = false;
+      analysisButton.removeAttribute("aria-busy");
+      analysisButton.querySelector(".analysis-caption").textContent = "打开 Analysis";
+    }
+  };
   $("#split").onclick = () => notifyShell("split");
   $(".mobile").onclick = () => notifyShell("menu");
   const liveEvents = new EventTarget();
@@ -136,7 +153,7 @@ export function mountConversation(
   }
   const draft = () => (memory.drafts[currentKey] ??= { text: "" });
   const name = () =>
-    actor === "leader"
+    analysis ? "Analysis" : actor === "leader"
       ? session?.name && !["Research Pi", "Leader"].includes(session.name)
         ? session.name
         : "Leader"
@@ -284,7 +301,7 @@ export function mountConversation(
     commandUI?.updateContextUsage(null);
 
     if (!$("#projectName").title) $("#projectName").textContent = p.name;
-    $("#crumb").textContent = id === "leader" ? "Leader" : id;
+    $("#crumb").textContent = analysis ? "Analysis" : id === "leader" ? "Leader" : id;
     $("#to").textContent = "";
     statusLabel($("#status"), "connecting");
     disposeCodeBlocks(feed);
@@ -452,7 +469,7 @@ export function mountConversation(
   }
   function render(rows) {
     lastReply = rows.findLast(r => r.kind === "assistant" && r.text)?.text || "";
-    rows = researchEventRows(rows, actor === "leader" ? "Leader" : actorInfo?.label || actor);
+    rows = researchEventRows(rows, analysis ? "Analysis" : actor === "leader" ? "Leader" : actorInfo?.label || actor);
     starters.hidden = rows.length > 0;
     if (
       !getSelection().isCollapsed &&
@@ -682,7 +699,7 @@ export function mountConversation(
     } catch (error) {
       if (error.message !== "Project connection changed, please refresh" || turn !== epoch)
         throw error;
-      const current = (await api("/api/projects")).find(
+      const current = analysis ? await api("/api/projects/" + workspace.worktreeId + "/analysis") : (await api("/api/projects")).find(
         (item) => item.id === project.id,
       );
       if (
@@ -1205,6 +1222,22 @@ export function mountConversation(
         notice(message);
       }
     }
+    async function newThroughTerminal() {
+      await command("terminal.command", {command:"/new"});
+      const switched = await waitFor(async () => {
+        if (turn !== epoch) return true;
+        try {
+          const current = await command("state", {view:"actor"});
+          return current?.ready && current.sessionId && current.sessionId !== owner;
+        } catch (error) {
+          if (!bridgeStarting(error)) throw error;
+          return false;
+        }
+      }, {signal, events:liveEvents, interval:400, timeout:30000});
+      if (turn !== epoch) return;
+      if (!switched) throw Error("The Host did not confirm a new session. Check the Pi terminal.");
+      await finishSwitch("New session started");
+    }
     busy = true;
     notice("");
     $(".send").disabled = true;
@@ -1221,7 +1254,7 @@ export function mountConversation(
             ["settings","login","logout","share","bug","reload","trust","scoped-models","hotkeys","changelog","export","import"].includes(commandName)) {
           throw Error("Restart this worktree’s Host to use /"+commandName);
         }
-        if (!session.webCatalogId && ["new","compact"].includes(commandName)) {
+        if (!session.webCatalogId && commandName === "compact") {
           await command("terminal.command",{command:op.command});
           await finishSwitch("Command sent");return;
         }
@@ -1262,7 +1295,7 @@ export function mountConversation(
           await openUsage();
         } else if (commandName === "copy") {
           if (!lastReply) throw Error("No reply to copy");
-          await navigator.clipboard.writeText(lastReply);
+          if (!(await copyToClipboard(lastReply))) throw Error("Copy failed");
           notice("Copied");
         } else if (commandName === "tree") {
           if (arg) throw Error("/tree takes no arguments");
@@ -1322,6 +1355,7 @@ export function mountConversation(
           notice("Session exported");
         } else if (["fork","clone","new"].includes(commandName)) {
           if (arg) throw Error("/" + commandName + " takes no arguments");
+          if (commandName === "new" && !session.treeNavigation) return await newThroughTerminal();
           const clone = commandName === "clone";
           let entryId;
           if (commandName === "fork") {
@@ -1332,7 +1366,13 @@ export function mountConversation(
           if (turn !== epoch || owner !== session.sessionId) throw Error("Active session changed");
           const id = crypto.randomUUID();
           try { await command(commandName === "new" ? "session.new" : "session.fork", {entryId, clone}, id); }
-          catch (error) { if (error.message !== "Native bridge disconnected") throw error; }
+          catch (error) {
+            // Older Hosts reuse this rejection for several pre-dispatch checks.
+            // Their terminal endpoint independently checks dialogs and drafts.
+            if (commandName === "new" && error.message === "Finish the current dialog or terminal draft first")
+              return await newThroughTerminal();
+            if (error.message !== "Native bridge disconnected") throw error;
+          }
           let result;
           const confirmed = await waitFor(async () => {
             if (turn !== epoch) return true;

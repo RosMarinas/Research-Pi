@@ -533,7 +533,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     if (!path) {
       try {
         const url = new URL(image.currentSrc || image.src, documentRoot.location?.href);
-        if (/\/api\/projects\/[a-f0-9]{24}\/image$/.test(url.pathname)) {
+        if (/\/api\/projects\/[a-f0-9]{24}(?:-analysis)?\/image$/.test(url.pathname)) {
           path = url.searchParams.get("path");
         }
       } catch {}

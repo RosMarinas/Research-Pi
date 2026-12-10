@@ -1,3 +1,4 @@
+import { messageCopyButton } from "./clipboard.js";
 import { parseMessage } from "./drafts.js";
 import { addFileChip } from "./file-links.js";
 import { actionIcon } from "./icons.js";
@@ -342,7 +343,7 @@ export function createFeedRenderer({
         const actions = el("div", "event-actions");
         const cite = actionIcon(el("button"), "cite", "Cite");
         cite.onclick = () => setQuote({key, text:card.body || card.summary});
-        actions.append(cite);
+        actions.append(messageCopyButton(() => card.body || card.summary), cite);
         const current = currentActor?.() === "leader" ? "research-leader" : currentActor?.();
         const peer = m.eventActor || (card.from === current ? card.to : card.from);
         if (peer && peer !== "user" && peer !== current && (peer === "research-leader" || actorLabel?.(peer))) {
@@ -373,6 +374,8 @@ export function createFeedRenderer({
       for (const block of m.blocks || []) {
         if (block.type === "image") article.append(nativeImage(block));
       }
+      const errorText = article.querySelector(".turn-error").textContent;
+      article.append(messageCopyButton(() => errorText));
       return article;
     }
     {
@@ -420,15 +423,7 @@ export function createFeedRenderer({
         const ref = actionIcon(el("button"), "cite", "Cite reply");
         ref.onclick = () => setQuote({ key, text: original });
         const actions = el("div", "message-actions");
-        const copy = actionIcon(el("button"), "copy", "Copy message"),
-          edit = actionIcon(el("button"), "edit", "Edit in composer");
-        copy.onclick = async () => {
-          try {
-            await navigator.clipboard.writeText(original);
-          } catch (err) {
-            notice(err.message, "error");
-          }
-        };
+        const edit = actionIcon(el("button"), "edit", "Edit in composer");
         edit.onclick = () => {
           input.setRangeText(
             original,
@@ -439,8 +434,9 @@ export function createFeedRenderer({
           input.dispatchEvent(new Event("input", { bubbles: true }));
           input.focus();
         };
-        actions.append(ref, copy, edit);
+        actions.append(ref, edit);
         (article.querySelector(":scope > .who") || article).append(actions);
+        article.append(messageCopyButton(() => original));
         if (m.timestamp) article.title = new Date(m.timestamp).toLocaleString();
       }
     }
