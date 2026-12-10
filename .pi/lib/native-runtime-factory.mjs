@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { parseArgs } from "../../node_modules/@earendil-works/pi-coding-agent/dist/cli/args.js";
 import { builtInExtensions } from "../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/index.js";
-import { resolveCliModel, resolveModelScope } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/model-resolver.js";
+import { resolveCliModel, resolveModelScopeWithDiagnostics } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/model-resolver.js";
 import { initTheme, setThemeJsonValidator } from "../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 import { validateThemeJson } from "../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme-schema.js";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../node_modules/@earendil-works/pi-coding-agent/dist/core/trust-manager.js";
@@ -29,10 +29,11 @@ export async function createResearchSessionRuntime({ args, cwd, agentDir, sessio
 				extensionFactories: [...builtInExtensions, pi => runtimeMemoryExtension(pi, memoryControl), ...extensionFactories] } });
 		const errors = [...services.diagnostics.filter((x) => x.type === "error"), ...services.resourceLoader.getExtensions().errors];
 		if (errors.length) throw new Error(errors.map((x) => x.message ?? `${x.path}: ${x.error}`).join("\n"));
-		const resolved = resolveCliModel({ cliProvider: parsed.provider, cliModel: parsed.model, cliThinking: parsed.thinking, modelRuntime: services.modelRuntime });
+		const resolved = resolveCliModel({ cliProvider: parsed.provider, cliModel: parsed.model, cliThinking: parsed.thinking, inlineApiKey: Boolean(parsed.apiKey), modelRuntime: services.modelRuntime });
 		if (resolved.error) throw new Error(resolved.error);
 		const patterns = parsed.models ?? services.settingsManager.getEnabledModels();
-		const scopedModels = patterns ? await resolveModelScope(patterns, services.modelRuntime) : undefined;
+		const scope = patterns?.length ? await resolveModelScopeWithDiagnostics(patterns, services.modelRuntime) : undefined;
+		const scopedModels = scope?.scopedModels;
 		if (parsed.apiKey) { const selected = model ?? resolved.model ?? scopedModels?.[0]?.model; if (!selected) throw new Error("--api-key requires an explicit model"); await services.modelRuntime.setRuntimeApiKey(selected.provider, parsed.apiKey); }
 		const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent,
 			model: sessionStartEvent ? undefined : model ?? resolved.model, thinkingLevel: sessionStartEvent ? undefined : parsed.thinking ?? resolved.thinkingLevel,
@@ -40,7 +41,7 @@ export async function createResearchSessionRuntime({ args, cwd, agentDir, sessio
 		created.session.agent.researchPiInstantSteer = true;
 		installAcpContextUsage(created.session);
 		initTheme(services.settingsManager.getTheme(), false);
-		return { ...created, services, diagnostics: services.diagnostics };
+		return { ...created, services, diagnostics: [...services.diagnostics, ...(scope?.diagnostics ?? [])] };
 	};
 	let sessionManager;
 	// Discovery needs IDs/headers, not every historical message and search text.

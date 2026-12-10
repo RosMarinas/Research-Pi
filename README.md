@@ -3,7 +3,7 @@
 English · [简体中文](README.zh-CN.md)
 
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.19-339933)](docs/installation.md)
-[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.4.0-0f766e)](#)
+[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.9.0-0f766e)](#)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL2-475569)](docs/installation.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 

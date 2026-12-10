@@ -3,13 +3,13 @@
 [English](README.md) · 简体中文
 
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.19-339933)](docs/installation.md)
-[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.4.0-0f766e)](#)
+[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.9.0-0f766e)](#)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL2-475569)](docs/installation.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > **Session is not enough for research. Project is.**
 
-面向科研的多 Agent 工作台（基于 **Pi Core 1.4.0**，支持 macOS、Linux 与 WSL2）。它关心的不只是“代码跑没跑通”，而是：**实验是否检验了预期假设、证据支持什么结论、下一步做什么最有信息量**。
+面向科研的多 Agent 工作台（基于 **Pi Core 1.9.0**，支持 macOS、Linux 与 WSL2）。它关心的不只是“代码跑没跑通”，而是：**实验是否检验了预期假设、证据支持什么结论、下一步做什么最有信息量**。
 
 ![Research Pi Web Hub](docs/assets/web-hub.png)
 
