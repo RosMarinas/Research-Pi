@@ -28,14 +28,25 @@ export function normalizeCodexAnalysisHandoff(value) {
 	return text;
 }
 
-export async function readCodexAnalysisContext(cwd, options = {}) {
+async function readAnalysisProjectView(cwd, options = {}) {
 	const runtime = await resolveResearchRuntime(cwd, options);
 	const [snapshot, git, experiments] = await Promise.all([
 		readRuntimeSnapshot(runtime),
 		getGitSnapshot(cwd),
 		readRecentExperiments(join(cwd, ".pi", "research", "experiments.jsonl")),
 	]);
-	const view = buildProjectView({ runtime, snapshot, git, experiments });
+	return buildProjectView({ runtime, snapshot, git, experiments });
+}
+
+export async function readMcpAnalysisContext(cwd) {
+	const view = await readAnalysisProjectView(cwd);
+	return { projectKey: view.projectKey, branchId: view.branchId, git: view.git,
+		experiments: view.experiments.map(({ id, question, observation, conclusion, validityJudgment }) => ({ id, question, observation, conclusion, validityJudgment })),
+		context: renderProjectView(view, { includeDirectedMessages: false }) };
+}
+
+export async function readCodexAnalysisContext(cwd, options = {}) {
+	const view = await readAnalysisProjectView(cwd, options);
 	return [
 		"<research_pi_codex_analysis>",
 		"Independent discussion context. Discuss and inspect without taking over the Research Pi Leader or treating new interpretations as evidence.",
@@ -48,18 +59,20 @@ export async function readCodexAnalysisContext(cwd, options = {}) {
 export async function queueCodexAnalysisHandoff(cwd, value, options = {}) {
 	const body = normalizeCodexAnalysisHandoff(value);
 	const runtime = await resolveResearchRuntime(cwd, options);
+	const mcp = options.source === "mcp";
+	const actorId = mcp ? "analysis:mcp" : CODEX_ANALYSIS_ACTOR_ID;
 	await ensureRuntimeActor(runtime, {
-		id: CODEX_ANALYSIS_ACTOR_ID,
+		id: actorId,
 		kind: "analysis",
-		label: "Codex Discussion",
-		provider: "codex",
-		metadata: { interface: "pi-analysis" },
+		label: mcp ? "MCP Discussion" : "Codex Discussion",
+		provider: mcp ? "mcp" : "codex",
+		metadata: { interface: mcp ? "pi-mcp" : "pi-analysis" },
 	});
 	return await createRuntimeMessage(runtime, {
 		type: "notify",
-		from: CODEX_ANALYSIS_ACTOR_ID,
+		from: actorId,
 		to: RESEARCH_LEADER_ACTOR_ID,
 		body,
-		metadata: { kind: "analysis_handoff", source: "codex_discussion" },
+		metadata: { kind: "analysis_handoff", source: mcp ? "mcp_discussion" : "codex_discussion" },
 	});
 }

@@ -21,6 +21,27 @@ pi config show
 
 API keys, passwords, private keys and other credentials do not belong in `config.json`; credential-like field names are rejected. Safety boundaries and recovery invariants are code policy rather than convenience toggles.
 
+## Launch permissions
+
+Outside native Windows, `pi` and `pi restart` enable full access by default for the Leader and newly started execution subagents. Analysis and advisors retain their read-only role. This launch policy is separate from `config.json`.
+
+To use the project sandbox for a launch:
+
+```sh
+pi --no-full-access
+pi restart --no-full-access
+```
+
+The shell environment variable `RESEARCH_PI_FULL_ACCESS=0` also selects the sandbox; `--full-access` overrides it. When both access flags occur, the last one wins. Flags are consumed by the launcher and are not forwarded to Pi Core.
+
+Reattaching to an existing resident Host retains that Host's launch permissions. Run `pi restart` after updating or changing access policy; use `/boundary` in the Session to verify effective access (`🔓 full access` in the TUI for a full-access Leader). Existing running subagents retain their own launch permissions.
+
+## Optional remote-workspace skill
+
+The default skill paths include `~/.codex/skills/remote-workspace`. It provides optional source synchronization and remote workspace mapping; direct SSH, SCP, rsync and existing project scripts remain valid ways to work remotely. A remote task alone does not require bootstrapping its runtime or moving an existing project into a mapped workspace. Each method uses the current task authorization and execution permissions.
+
+Reload the skill list with `/reload` or start a new Host after installing or editing a skill. Use `pi restart` when applying launcher permission changes at the same time.
+
 ## API keys: one file for all three providers
 
 For DeepSeek, OpenCode Go, and Z.AI, use the same sequence:
@@ -95,7 +116,9 @@ For GPT subscription use, `/login openai-codex` keeps the existing Codex route. 
       },
       "retry": {
         "enabled": true,
-        "maxRetries": 2,
+        "maxRetries": 6,
+        "baseDelayMs": 2000,
+        "maxAgentDelayMs": 30000,
         "provider": {
           "maxRetries": 0,
           "maxRetryDelayMs": 30000
@@ -117,7 +140,11 @@ Research Pi bundles and explicitly loads `pi-token-speed` 0.11.0 by default. The
 
 In the terminal UI, TPS and TTFT occupy a separate performance row below the editor. Narrow terminals wrap the measurements instead of clipping TTFT. This row does not share the native extension-status line with task descriptions. Runtime status omits the project ID, and worker status shows counts, waiting/cancelling state, heartbeat and the latest failure or incomplete outcome. Job IDs, task names, models and activity details remain in the Runtime Dock and `/watch`. Local tool status keeps the tool name, count, duration and failure state; the tool card retains its arguments and result.
 
-Research Pi explicitly loads `builtin:codemode` and `builtin:tool-search` because Pi 1.0's `--no-extensions` disables built-ins too. Codemode is enabled by default; the `on` mode retains direct tool calls as well. MCP and llama.cpp remain opt-in (`-e builtin:mcp` or `-e builtin:llama.cpp`). Analysis Sessions keep their read-only tool allowlist and do not expose codemode's model operations.
+Research Pi explicitly loads `builtin:codemode` `builtin:tool-search`, and `builtin:mcp`. The Leader and Pi child runners keep installed extensions enabled, including provider packages such as `pi-antigravity-acp-provider`; neither adds `--no-extensions` by default. Codemode is enabled by default; the `on` mode retains direct tool calls as well. MCP connects servers configured in `<agentDir>/mcp.json` and trusted project `.pi/mcp.json`; use `--no-mcp` to disable it for one run. See [Oracle browser consultations](oracle-mcp.md) for GPT-6 Pro through ChatGPT. llama.cpp remains opt-in (`-e builtin:llama.cpp`). Analysis Sessions keep their read-only tool allowlist and do not expose codemode's model operations.
+
+Retryable failures such as `fetch failed` use Pi Core's existing capped exponential backoff: up to six retries after the initial attempt, waiting 2, 4, 8, 16, 30 and 30 seconds (90 seconds total). Request execution time is additional, so this is not a 90-second overall deadline. Provider-level retries remain disabled to avoid multiplying attempts. This policy applies to Pi Core sessions, not the separate Codex or Antigravity backends. Restart the Runtime after changing it.
+
+With Antigravity ACP provider 0.1.22, a one-shot timer can keep a prompt open while the ACP stream is quiet. At the 10-minute idle deadline Research Pi checks the current ACP session's native timer logs. Each recorded countdown or firing gives the prompt up to 10 minutes from that event to make further progress. Run `pi restart` in the project when it is safe to interrupt the resident Host to load this change.
 
 ## Subagent runners
 
@@ -144,7 +171,7 @@ The defaults deliberately make Codex advisor/executor the main design, implement
 
 `systems-optimizer` (Systems Optimizer) is a peer role for experiment performance, with independent backend/model/thinking/speed settings. It uses executor permissions, write ownership, external-run tools and the same Codex executor concurrency pool; it does not gain new host or resource authority. Existing v3 configs acquire its bundled defaults on load without changing executor settings. Its packaged optimization skill is included in the role prompt for Codex (including resume), Pi and Antigravity, so a bounded worker need not read the harness installation. The skill starts with available resources and whole-system analysis and encourages searching primary sources; Codex native Web Search remains enabled. Other backends use their available search capabilities.
 
-The Pi runner launches Pi Core in a separate RPC Session. It reuses the same Pi provider catalog and authentication directory as the Leader, while retaining an independent model, thinking level, conversation, and Runtime Actor. It loads the project boundary; any approval dialog that cannot be represented in the isolated RPC channel is declined and reported rather than hanging or silently widening authority. The Antigravity runner uses its documented [bidirectional streaming JSON protocol](https://antigravity.google/docs/cli/headless/) and keeps the same process for follow-up messages; launch `agy` interactively once for [first-time authentication](https://antigravity.google/docs/cli/install/). Because headless mode cannot display permission prompts, non-advisor Antigravity Actions auto-approve tools inside the CLI's explicit `--sandbox`; advisor remains plan mode without that override. Neither runner creates a handoff file; task context and later steering travel through their live message stream and the Runtime mailbox.
+The Pi runner launches Pi Core in a separate RPC Session. It reuses the same Pi provider catalog and authentication directory as the Leader, while retaining an independent model, thinking level, conversation, and Runtime Actor. Installed provider extensions remain enabled, and the runner explicitly loads the project boundary and research identity. Startup failures include the redacted stderr cause rather than only an exit code. Any approval dialog that cannot be represented in the isolated RPC channel is declined and reported rather than hanging or silently widening authority. The Antigravity runner uses its documented [bidirectional streaming JSON protocol](https://antigravity.google/docs/cli/headless/) and keeps the same process for follow-up messages; launch `agy` interactively once for [first-time authentication](https://antigravity.google/docs/cli/install/). Because headless mode cannot display permission prompts, non-advisor Antigravity Actions auto-approve tools inside the CLI's explicit `--sandbox`; advisor remains plan mode without that override. Neither runner creates a handoff file; task context and later steering travel through their live message stream and the Runtime mailbox.
 
 ### Unified model settings
 
@@ -197,7 +224,7 @@ Runtime owns continuation for every backend. For `start`, the same mission, back
 
 Only participant communication is unified: User ↔ Leader / Analysis / Subagent, Leader ↔ Subagent, and supported peer messages. Questions, replies, results, and steering use Runtime envelopes. Lifecycle calls, status inspection, tools, resource bookkeeping, and host-capability execution remain their own APIs. Backend protocols carry the messages; they are not replaced by mailbox-driven tool execution. Analysis retains its read-only restrictions and cannot use a message to acquire operational authority.
 
-`/watch` offers a full-terminal view in the current terminal or a new terminal (tmux window, macOS Terminal, or a Linux terminal launcher). The manual entry point is `pi watch [@actor] --workspace /path/to/project`. It uses Pi's message renderer/editor and queues input as User. Enter sends a message; `/ask`, `/reply`, `/steer`, Tab agent switching, PgUp/PgDn scrolling, and Esc/Ctrl+D return are supported. It shows bounded recent public events, not every native transcript detail. The viewer does not start models, take over the Leader, or write heartbeats. The owning Leader process drains messages without requiring a Leader model turn; if disconnected, messages remain queued. Antigravity also leaves messages queued while its current turn runs.
+`/watch` offers a full-terminal view in the current terminal or a new terminal (tmux window, macOS Terminal, or a Linux terminal launcher). The manual entry point is `pi watch [@actor] --workspace /path/to/project`. It uses Pi's message renderer/editor and queues input as User. Enter sends when idle, queues when busy, and answers a pending question. Use `/squeue <message>` to explicitly queue and `/steer <message>` to guide the active task. Tab switches agents, PgUp/PgDn scroll, and Esc/Ctrl+D returns. It shows bounded recent public events, not every native transcript detail. The viewer does not start models, take over the Leader, or write heartbeats. The owning Leader process drains messages without requiring a Leader model turn; if disconnected, messages remain queued. Busy Antigravity actors accept queued messages and reject immediate steering with an explanation.
 
 The display journal is distinct from the canonical mailbox: Pi/Antigravity display fragments are batched, and only lifecycle/configuration changes update the Runtime Actor/Action projection. The viewer caches unchanged projections and tails new journal bytes. This avoids per-token ledger writes and repeated full-log reads.
 
@@ -233,7 +260,7 @@ Ordinary questions, fixes, probes, and successful commands need no permanent mem
 
 ## Research compact and ProjectView
 
-GPT-6 Sol, GPT-5.6 Sol, GPT-6.1 Sol and GPT-6 Astra on Pi's OpenAI providers use soft/hard thresholds of **480k/512k** (491,520/524,288 tokens, following the existing 1024-token unit). These are `research.compaction.modelOverrides` entries keyed by model ID; other models retain the global defaults below. A smaller model window still caps both thresholds before the window is exhausted. `/reload` loads edited threshold settings for an idle Leader. This Research Pi scheduling policy does not change the independently managed Codex CLI compaction policy or Pi RPC runners that load only the boundary extension.
+Gemini model IDs beginning with `gemini-` use soft/hard thresholds of **480k/540k** (491,520/552,960 tokens, using 1k = 1,024). GPT-6 Sol, GPT-5.6 Sol, GPT-6.1 Sol and GPT-6 Astra use **480k/512k** (491,520/524,288 tokens). These are `research.compaction.modelOverrides` entries. An exact model ID takes precedence over a family prefix ending in `*`; otherwise the longest matching prefix wins. Other models retain the global defaults below. A smaller model window still caps both thresholds before the window is exhausted. Runtime health and automatic scheduling use the same resolved thresholds. `/reload` loads edited threshold settings for an idle Leader. This scheduling policy does not change the independently managed Codex CLI policy or Pi RPC runners that do not load the research compaction extension.
 
 ```json
 {
@@ -242,7 +269,10 @@ GPT-6 Sol, GPT-5.6 Sol, GPT-6.1 Sol and GPT-6 Astra on Pi's OpenAI providers use
       "softTokens": 368640,
       "hardTokens": 393216,
       "summaryTargetTokens": 8192,
-      "summaryMaxTokens": 16384
+      "summaryMaxTokens": 16384,
+      "modelOverrides": {
+        "gemini-*": { "softTokens": 491520, "hardTokens": 552960 }
+      }
     }
   }
 }
@@ -284,7 +314,9 @@ Research Pi does not use a generic post-processing truncator for these channels.
 
 There is deliberately no global ProjectView-clear command. `/runtime new clean` creates a clean Session without deleting Project data; `/runtime context off` pauses injection for an Analysis Session. Removing `RESEARCH.md` removes only the Anchor. Canonical Project State changes remain explicit amendments, transitions, or compaction rather than hidden context deletion.
 
-Defaults are 360k soft / 384k hard (368,640 / 393,216 tokens, using 1k = 1,024). Automatic research compaction runs when the current agent run settles, without interrupting tool calls; crossing the hard threshold upgrades a pending soft request. For a short-context Leader, both thresholds scale down with the same configured ratio to stay within its window. `pi.settings.compaction` remains the Pi Core fallback policy; it is not the structured research-state schema or ProjectView policy.
+Global defaults are 360k soft / 384k hard (368,640 / 393,216 tokens, using 1k = 1,024); model overrides above take precedence. Automatic research compaction runs when the current agent run settles, without interrupting tool calls. It rechecks current usage and model settings at that boundary, discarding a pending request if context pressure has fallen. For a short-context Leader, both thresholds scale down with the same configured ratio to stay within its window. `pi.settings.compaction` remains the Pi Core fallback policy; it is not the structured research-state schema or ProjectView policy.
+
+ACP reports current context separately from cumulative input/output/cache usage across internal inferences. Research Pi retains those process statistics. For pinned Pi AI 1.9.0, `scripts/prepare-pi.mjs` corrects the native silent-overflow and zero-output length-overflow checks to bound cumulative input by a positive, finite `totalTokens`, matching Core's context accounting. Explicit overflow errors retain native recovery. Installation and `npm run check` apply this idempotent correction and reject unexpected dependency versions or source changes. Restart Research Pi after installing it; `/reload` alone cannot replace Core modules already loaded in a running Host.
 
 On Pi 1.0, Core also owns the retained history boundary through `pi.settings.compaction.keepRecentTokens`. Research Pi uses the native preparation so context edits and nested tool operations survive correctly. The unused v2 `research.compaction.recentTailTokens` schedule is removed from resolved and persisted configuration during migration. Historical compaction records remain readable; no raw history is re-sliced.
 
@@ -316,7 +348,11 @@ The DeepSeek V4 Pro anchor is no longer in the default extension loadout. Its ex
 
 ## Skills, UI and diagnostics
 
+`resources.providerExtensions` lists trusted provider extension files loaded by both the Leader and new Pi subagents. The default is an empty list. To opt in, add the installed extension path, for example `~/.local/share/research-pi/acp-provider/npm/node_modules/pi-antigravity-acp-provider/extensions/index.ts`; missing paths are skipped, and an empty list disables them. Install the provider separately, restart the project Runtime with `pi restart`, then use `/login` and select Google Antigravity (ACP). Choose backend `pi` for a subagent using an `antigravity-acp/` model. Provider-native tools follow the provider's own permission policy; `/antigravity-acp permissions default` enables prompts.
+
 Research Pi uses Pi's `--no-skills`, loads the packaged `research-briefing`, `research-project-management`, `experiment-systems-optimization`, and `research-html` skills, and then loads the external allowlist in `resources.skills`. Missing external paths are skipped. One-off `--skill` and explicitly trusted `--extension` paths remain available.
+
+To add a skill to an existing session, install its directory containing `SKILL.md`, add that directory to `resources.skills` in the effective Research Pi config, then run `/reload` while the Leader is idle. The configuration extension re-reads this allowlist during resource discovery, so newly added paths do not require a Host restart. Skills already passed as startup `--skill` arguments remain in that Host's loadout; restart the Host to remove those paths. Invoke a loaded skill with `/skill:<name>` or ask for it by name, for example `/skill:humanizer-zh` followed by the Chinese text to edit.
 
 Three Research Pi palettes are bundled:
 
@@ -332,7 +368,7 @@ Pi Core's `dark` and `light` remain available. Persist a Research Pi theme with 
     "density": "balanced",
     "runtimeStrip": "auto",
     "configPanelRows": 8,
-    "web": { "mode": "off", "persistent": true, "port": 0, "httpsPort": 8443 }
+    "web": { "mode": "local", "persistent": true, "port": 0, "httpsPort": 8443 }
   },
   "diagnostics": {
     "trace": false,
@@ -345,7 +381,9 @@ Pi Core's `dark` and `light` remain available. Persist a Research Pi theme with 
 
 The Runtime Dock updates only when its semantic state changes. A separate one-line footer pulse updates once per second while a worker can run. The pulse uses the worker lease, not elapsed wall time. `live` means the lease is fresh; `stale` means no fresh heartbeat was observed. An `input_required` job stops the pulse and shows a waiting state. Heartbeat samples are UI-only. They are not written to the Runtime ledger or model context.
 
-`pi config web tailscale` opts into automatic private Web access on interactive launches; `local` limits it to this computer and `off` disables automatic access. With `persistent=true`, each workspace has one background Pi and desktop terminals attach to it. Closing a terminal leaves it running; `pi web status` prints the private pairing URL and `pi web stop` stops it. Port 0 lets the OS choose a local port; HTTPS starts at `httpsPort` and skips occupied Serve/Funnel ports unless explicitly pinned on the command line. See [mobile access](mobile-web.md).
+Outside native Windows, ordinary `pi` launches default to full access, a resident Native Runtime and local Web access. Running `pi` again attaches to the existing Runtime without changing its permissions. `pi restart` stops the workspace's Runtime, waits for it to exit, then starts the updated code and restores its current Session. It interrupts current model/subagent work; it does not replay unfinished tasks automatically. `pi restart --background` restarts without attaching a terminal. `pi stop` stops the selected workspace Runtime; the shared Web Hub and other workspaces continue running. Closing a terminal only detaches it.
+
+Use `--no-full-access` for project-bound permissions, `--no-web` to disable Web for a launch, or `--no-resident-runtime --no-web` for a standalone terminal. Analysis remains read-only. Print/RPC, help and version invocations do not start a resident host by default. Existing explicit Web configuration is respected; `pi config web local` enables the new local default on an older installation. `pi config web tailscale` enables private mobile access; no Tailscale exposure is enabled by default. `pi web stop` stops the shared Hub. Use `pi stop --workspace "/path/to/project"` to stop a workspace Host. The default local Hub port is 8174; HTTPS starts at `httpsPort` and skips occupied Serve/Funnel ports unless explicitly pinned. See [mobile access](mobile-web.md).
 
 `diagnostics.trace` enables sensitive prompt/tool tracing. `diagnostics.codexSqliteLogs` restores Codex App Server TRACE/DEBUG SQLite logging. Both default to false because they can cause substantial disk writes and should only be enabled briefly for diagnosis.
 
@@ -383,6 +421,8 @@ This is sufficient for an ordinary route check. Long-context continuation, compa
 
 ### Ending Actor participation
 
+Codex worker heartbeat freshness is separate from process liveness. A stale heartbeat with a live local process retains the active job and its write claims; mailbox delivery waits for the heartbeat to recover. A confirmed exit without a final record still requires reconciliation if execution may have produced side effects. Only disappearance outcomes can recover automatically, and only when a newer heartbeat carries the same worker-instance identity; explicit cancellation, reconciled outcomes and completed results are not reopened. This does not restart a worker or replay an experiment. Network reconnection remains the backend's responsibility.
+
 A completed turn leaves its Actor available for follow-up. `cancel` stops execution; `release_resources` manages Codex resource claims. Neither retires an Actor.
 
 Use `subagent` with `action: "retire"` and the current `jobId`, or `/actors retire <actor-id-or-job-id>`, to retire a settled participant. The attached Leader owns this operation. Outstanding actions, unresolved outcomes and live registered external runs must be settled first. Pi and Antigravity close their idle processes; Codex retains its completed thread as history. Retirement does not erase results, messages or session records.
@@ -396,3 +436,67 @@ Retired Actors cannot receive new messages, resume or be selected for mission re
 The packaged resources include Inter, a renamed Source Han Sans CN derivative, JetBrains Mono, and KaTeX with their licenses. Ordinary builds require only Node. The packer embeds only Chinese font shards used by the source document; maintaining or regenerating those shards is separate from authoring. The result is a standalone HTML file, opened in a browser; there is no additional viewer service or automatic feedback transport.
 
 When delegating HTML creation, provide the skill path and the required resources within the worker's existing filesystem permissions. Leader skill discovery does not automatically inject the full instructions into every worker.
+
+### Host memory and idle subagents
+
+New Native Hosts capture these optional environment overrides at startup. Updating source files does not activate them in an already running Host. Deploy at a suitable checkpoint; do not restart a busy Host merely to reclaim memory.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RESEARCH_PI_SUBAGENT_IDLE_MS` | `900000` | Hibernate eligible Pi child processes after 15 minutes idle; `0` disables automatic hibernation. |
+| `RESEARCH_PI_WARM_SUBAGENTS` | `4` | Target four eligible settled Pi children in the warm pool; overflow becomes eligible after a one-minute grace period. Active, observed and protected children can exceed this target. |
+| `RESEARCH_PI_PROVIDER_IDLE_MS` | `60000` | Release an idle, unobserved Session's ACP connection through the installed provider's `closeSession` API; `0` disables this. |
+| `RESEARCH_PI_EVENT_CACHE_BYTES` | `262144` | Serialized-byte budget for each job's recent owner-event ring. Full tool output stays in its Session/journal. |
+| `RESEARCH_PI_LEDGER_CACHE_BYTES` | `16777216` | Aggregate estimated-byte budget for each process's Runtime ledger cache, alongside its existing entry limit. |
+| `RESEARCH_PI_SESSION_CACHE_BYTES` | `8388608` | Byte budget for lazily loaded historical Session bodies. Active model context remains materialized. |
+| `RESEARCH_PI_HISTORY_WINDOW` | `200` | Recent entries shown in Native TUI history; `0` shows all history. |
+
+Hibernation preserves the Actor, job identity, Pi Session ID, original transcript and latest full result. It changes process residency (`warm`/`cold`), not the recorded task outcome. A later explicit task, mission continuation or participant message restores the saved Pi Session. It does not replay the original task or start a model merely to load history. A cold Actor's journal remains readable in `/watch`; send a message or resume its job to restore the live conversation.
+
+Only settled Pi children are eligible. Running, cancelling, input-required or approval-blocked jobs, queued participant messages and registered unsettled external work are excluded. The child rechecks idle state, compaction, dialogs and connected observers before preparation and again before committing to exit. The owner validates the saved Session and persists its result between those checks. A newly attached observer or new task can refuse hibernation. Direct Antigravity CLI jobs are not automatically hibernated because that backend does not currently offer the same verified Session restore path; ACP used as a Pi provider is covered.
+
+ACP release is feature-detected against the installed provider and closes only the current Pi Session's connection. It retains saved ACP conversation/account records, and a new model run waits for any in-flight release. Providers without that session-close API continue normally. Closing/hibernating a child also executes its provider shutdown path, which releases remaining child-owned bindings.
+
+Current-version Session history uses an on-disk body index and a bounded cache while Core retains ownership of compaction, context edits, branching and append-only writes. Older formats and unterminated files use Core's normal loader. Historical bodies are loaded for explicit inspection/export; model-facing messages remain ordinary cloneable objects. The optimization targets the pinned Core API and is covered by projection, export, clone and native-resume regression tests. Re-run those checks when upgrading Core.
+
+`/memory` inspects the current Host's RSS, JavaScript heap and cache policy without forcing collection. `/history-window <count>` changes the display window; `/history-window all` loads the full display. Neither changes the model context or removes research records. Memory limits bound retained cache payloads, not the entire JavaScript heap or active task concurrency. Disk retention is a separate policy.
+
+### Research branch identity and history
+
+Use a separate Session ID for Analysis while a Leader Session is running. Reopening the same Session ID as Analysis can still replace its role policy and detach its Leader; branch isolation does not yet prevent this within-branch Session collision.
+
+A new workspace receives an immutable research branch binding on Runtime initialization. Linked worktrees share a Project while keeping separate Leaders, state, evidence, mailboxes and task ownership. Use `pi branch init <name> --workspace <path>` before startup to choose a name; `pi branch status`, `pi branch list` and TUI `/runtime branches` inspect existing bindings without taking over a Leader. CLI commands support `--json`.
+
+Bindings live under `runtime/projects/workspaces/<workspaceKey>.json`; branch ledgers live under `runtime/projects/<projectKey>/branches/<branchId>/events.jsonl`. `RESEARCH_PI_RUNTIME_DIR` overrides the `runtime/projects` root. Branch IDs persist independently of Git branch names and repaired Git metadata. Existing workspaces with legacy Runtime history keep their original ledger and running jobs; live migration and branch switching are not part of this phase.
+
+Memory defaults to the current research branch. Explicit `current_project` or `all_projects` scopes broaden retrieval without changing ownership. The generation-aware derived index is `memory/memory-v5.sqlite`, separate from indexes used by older running versions.
+
+### Checkpoints, forks, archive and maintenance
+
+`pi branch checkpoint <label>` freezes a research event boundary and tracked code. `history` and `inspect <checkpoint>` read it; `fork <name> --at <checkpoint> --to <new-worktree>` creates an independent research branch and Git worktree without inheriting live tasks or Leader leases. `rewind <checkpoint>` restores only research state after work is settled and Sessions are detached; code and actual execution outcomes stay intact.
+
+`pi branch import <source-branch> <evidence-id> --reason <reason>` explicitly adopts evidence with provenance, without replacing current claims. The Leader tool is `import_research_evidence`; `research_branch_history` is read-only and available to Analysis Sessions.
+
+`archive [branch]` compresses an inactive branch's history and makes every Runtime write entry read-only. `restore [branch]` expands it; archived evidence and checkpoints remain readable and usable by forks. `doctor` diagnoses stale bindings and locks. `prune` previews repairs; `prune --apply` rechecks and repairs only confirmed stale indexes and dead-owner Runtime locks, retaining research history and Git worktrees. It also prunes shared Memory cache rows whose original backing files disappeared, never the shared SQLite database itself.
+
+Generation-aware Memory now uses `memory/memory-v5.sqlite`, separate from v4 indexes used by older processes. Default retrieval is limited to the current branch generation; explicit project/history retrieval preserves access to older material. Permanent history deletion, automatic research-state merging, workspace relocation and live legacy migration remain outside these commands.
+
+### Offline legacy handoff
+
+`pi branch migrate --keep <name> --fresh-workspace <path> --fresh-name <name> --session <id>` previews adoption of legacy research history by the current workspace and a clean start for its sibling. Add `--apply` only after the relevant Native Hosts have stopped and all Runtime work and ownership have settled. The migration records immutable backups and a source checksum, preserves the retained Session ID, seals the old ledger, and gives each workspace its own branch. Other historical/Analysis transcripts are admitted lazily rather than rewritten while open. See the Runtime guide for recovery and provenance details.
+
+### Antigravity ACP context accounting
+
+ACP prompt token usage may aggregate several internal model calls. Research Pi preserves that usage for accounting but uses the retained Pi transcript estimate for the context footer, native automatic threshold checks and Research compaction scheduling. `ACP context: estimated` identifies this source; it is not a server-measured context occupancy and does not include hidden ACP state. Cache-read tokens remain part of usage accounting; they are not simply subtracted to estimate context.
+
+Below the context threshold, native automatic compaction is filtered before `compaction_start`, rather than cancelled in `session_before_compact`. Above the threshold, automatic compaction remains enabled. Explicit overflow/length recovery with retry and manual `/compact` remain available. ACP compaction `tokensBefore` uses the same retained-transcript estimate. Other providers keep the native accounting behavior.
+
+The adapter uses the compaction entry points when available in the pinned Pi Core. Server-measured occupancy remains unavailable until the ACP provider exposes an independent, current context measurement; cumulative prompt usage must not be substituted for it.
+
+## Expose Research Pi to a local MCP client
+
+For a source checkout, register the absolute path to `run-pi.sh` as the command with one argument, `mcp`. The launcher uses the checkout’s `.pi/` state. For an installed package, use the installed `pi` executable with the same argument to query the installed state. Both commands use stdio. Node must be on the client process’s PATH.
+
+In the Gemini desktop app, open **Connectors → Custom → Local MCP**. Enter a name and the full command on one line, for example `/Users/polaris/Documents/Utils/Pi/run-pi.sh mcp`. The connector needs access to its launcher, state directory and the workspace it queries. Gemini’s **View logs** shows startup errors.
+
+Every tool requires an absolute `workspace`. Use `research_memory_search` followed by `research_memory_read` with the returned identifiers. Use `research_leader_sessions` and `research_leader_session_tail` for recent messages, or `research_analysis_context` for the current project view. Only call `research_analysis_send` when the user explicitly requests delivery to the Leader mailbox.

@@ -133,6 +133,9 @@ export function validateResearchPiConfig(config) {
 	if (!Array.isArray(config.resources?.skills) || config.resources.skills.some((item) => typeof item !== "string" || !item.trim())) {
 		throw new Error("resources.skills must be an array of non-empty paths");
 	}
+	if (!Array.isArray(config.resources?.providerExtensions) || config.resources.providerExtensions.some((item) => typeof item !== "string" || !item.trim())) {
+		throw new Error("resources.providerExtensions must be an array of non-empty paths");
+	}
 	if (!plainObject(config.pi?.settings)) throw new Error("pi.settings must be an object");
 	if (!plainObject(config.pi.modelServiceTiers) || Object.values(config.pi.modelServiceTiers).some((tier) => !SERVICE_TIERS.has(tier))) {
 		throw new Error("pi.modelServiceTiers must map provider/model IDs to inherit, standard, or fast");

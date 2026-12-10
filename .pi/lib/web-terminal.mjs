@@ -35,7 +35,7 @@ export async function createDesktopTerminal({ path, instance, terminal, state, s
 		});
 	});
 	await new Promise((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-	await chmod(path, 0o600);
+	if (process.platform !== "win32") await chmod(path, 0o600);
 	return {
 		broadcast(event) {
 			if (!["terminal", "terminal_resize", "link", "navigate"].includes(event.type)) return;

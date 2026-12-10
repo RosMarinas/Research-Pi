@@ -1,6 +1,47 @@
 import { redactSensitiveText } from "./sensitive-text.mjs";
 
-export const SUBAGENT_WORKSPACE_POLICY = "Use the Leader-assigned branch, workspace, directory layout and write scope. Do not create, switch, merge or delete branches or worktrees. Ordinary files within scope need no approval. Preserve others' work and active runs. Commit only assigned changes. Remove only paths this task clearly supersedes or disposable files it created; preserve meaningful evidence.";
+export const SUBAGENT_WORKSPACE_POLICY = "Follow the current User-authorized scope; Leader assignments provide the initial branch, workspace, directory layout and write scope. Direct User instructions in this conversation can authorize work or revise that scope without a second Leader approval. Do not create, switch, merge or delete branches or worktrees unless explicitly authorized by the User. This does not bypass host capability checks. Ordinary files within scope need no approval. Preserve others' work and active runs. Commit only assigned changes. Remove only paths this task clearly supersedes or disposable files it created; preserve meaningful evidence. Report a concise final result once; do not also send the same result as a progress message. Routine progress uses notify, and ask is reserved for a blocking question or decision. Do not acknowledge acknowledgements or send a message merely to confirm receipt.";
+
+export const SUBAGENT_OUTPUT_POLICY = "Explain the result and decision-changing limitations in the summary. Only secondary, non-blocking caveats belong in optional details; do not enumerate hypothetical risks to fill fields. Existing logs hold execution detail. Do not create unrequested reports, audits, SHA tables, lockfiles, or compliance wrappers. Suggestions are not new requirements.";
+
+export const SUBAGENT_EXECUTION_DISCIPLINE = "Execute authorized tasks directly on the happy path rather than halting over speculative secondary risks. Distinguish real blockers (missing external credentials or host grants, destructive conflict with external jobs or shared data, or a root-cause bug invalidating the experiment) from handleable friction (non-conflicting shared-host usage, stale local guard checks, non-blocking warnings). If a check blocks progress, determine whether it protects present validity or safety, or encodes an obsolete assumption; apply and log the minimal workaround for minor non-validity friction within scope without silently expanding budgets or masking validity failures. Do not add unrequested defensive guards or wrappers that obscure real errors, and do not chase out-of-scope side issues (note the exact path and fact once for the Leader). Never kill unrelated processes or delete shared datasets or weights.";
+
+export const SUBAGENT_TEXT_CLOSING_FORMAT = "Keep your final answer concise (aim for under 1,000 characters when possible; rely on existing logs/files for raw detail). When stopping with partial progress or a blocker, or offering a next step, include compact lines at the end: `Outcome: completed|partial|blocked` and optionally `Next: <one-line non-binding suggestion>`.";
+
+export function formatSubagentScopeConstraints({ role = "executor", writeScope, experiment, resourceClaims } = {}) {
+	const parts = [];
+	const normalizedRole = String(role ?? "executor").toLowerCase();
+	if (normalizedRole !== "advisor" && Array.isArray(writeScope) && writeScope.length > 0) {
+		const ownsWorkspace = writeScope.includes(".");
+		parts.push(
+			`<write_ownership>\nWrite only: ${JSON.stringify(writeScope)}. Preserve others' edits. Ask Pi before expanding scope. ${ownsWorkspace ? "This job owns the workspace." : "Outside this scope, do not stage, commit, reset, switch branches, install shared dependencies, or change shared run state. Pi integrates."} This is coordination, not OS permission.\n</write_ownership>`,
+		);
+	}
+	if (Array.isArray(resourceClaims) && resourceClaims.length > 0) {
+		parts.push(`Reserved resource keys: ${JSON.stringify(resourceClaims)}. Register external runs when applicable; worker completion cannot release a live run.`);
+	}
+	if (experiment && typeof experiment === "object") {
+		parts.push(`Experiment brief: ${JSON.stringify(experiment)}. Perform only the minimum validity checks needed to interpret the intervention. Stop expanding work at the agreed budget/stop condition; cancelling an external run requires task authority.`);
+	}
+	return parts.join("\n");
+}
+
+const EXPLICIT_OUTCOME_RE = /^\s*(?:\*\*|__)?(?:outcome|status)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(completed|partial|blocked|failed)\b/im;
+const EXPLICIT_NEXT_RE = /^\s*(?:\*\*|__)?(?:next|recommended next step|suggested next step|suggested next decision)(?:\*\*|__)?\s*[:：]\s*(.+)$/im;
+
+export function parseTextSubagentResult(rawText, extra = {}) {
+	const summary = String(rawText ?? "").trim();
+	const parsed = { summary, ...extra };
+	if (!parsed.outcome && summary) {
+		const match = summary.match(EXPLICIT_OUTCOME_RE);
+		if (match) parsed.outcome = match[1].toLowerCase();
+	}
+	if (!parsed.recommended_next_step && summary) {
+		const match = summary.match(EXPLICIT_NEXT_RE);
+		if (match?.[1]) parsed.recommended_next_step = match[1].replace(/^\*\*|\*\*$/g, "").trim();
+	}
+	return parsed;
+}
 
 export const SUBAGENT_RESULT_SECTIONS = [
 	"summary",
@@ -69,23 +110,36 @@ function detailSections(result, job) {
 	return sections;
 }
 
+function previewSummary(text, limit = 900) {
+	if (text.length <= limit) return text;
+	const slice = text.slice(0, limit);
+	const boundary = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
+	const cut = boundary > Math.floor(limit * 0.6) ? slice.slice(0, boundary) : slice;
+	return `${cut.trimEnd()}... [truncated; ${text.length} chars total — read resultSection=summary for full text]`;
+}
+
 function resultCard(job, messageId) {
 	const result = job?.result && typeof job.result === "object" ? job.result : {};
 	const fullSummary = block(result.summary ?? result.working_synthesis ?? result.shared_understanding);
-	const summary = fullSummary.length <= 1_200 ? fullSummary : "";
+	const summaryFits = fullSummary.length <= 1_200;
+	const summary = summaryFits ? fullSummary : (fullSummary ? previewSummary(fullSummary, 900) : "");
 	const next = block(result.recommended_next_step ?? result.suggested_next_exchange);
+	const outcome = line(result.outcome);
+	const normalizedOutcome = outcome.toLowerCase();
 	const lines = [
 		"RUNTIME RESULT",
 		...traceLines(job, messageId),
 		`State: ${line(job?.status) || "terminal"}.`,
-		result.outcome ? `Outcome: ${line(result.outcome)}.` : undefined,
+		outcome ? `Outcome: ${outcome}.` : undefined,
 		typeof result.goal_satisfied === "boolean" ? `Goal satisfied: ${result.goal_satisfied ? "yes" : "no"}.` : undefined,
 		summary ? `Result: ${summary}` : undefined,
-		fullSummary && !summary ? "Result: The full summary is in Runtime. It was not copied because it does not satisfy the concise-message contract." : undefined,
 	].filter(Boolean);
 	addSelected(lines, "Decision evidence", result.evidence, 3, "Read resultSection=evidence for the remaining items.");
 	addSelected(lines, "Remaining work", result.remaining_work ?? result.questions_to_resolve, 2, "Read resultSection=remaining for the remaining items.");
-	if (next) lines.push(`Suggested next decision: ${next}`);
+	if (next) lines.push(`Worker suggestion (non-binding): ${next}`);
+	if (normalizedOutcome === "blocked" || normalizedOutcome === "partial") {
+		lines.push("Leader check: Verify whether this block or gap hits a real safety/validity redline or minor friction before accepting, steering a bypass, or stopping.");
+	}
 	const error = block(job?.error);
 	if (error && !summary) {
 		lines.push(error.length <= 1_200
@@ -96,11 +150,13 @@ function resultCard(job, messageId) {
 		lines.push(`External runs: ${job.externalRuns.length}. External runs are independent of worker completion and scientific validity.`);
 	}
 	const sections = detailSections(result, job);
-	if (fullSummary && !summary) sections.unshift("summary");
+	if (fullSummary && !summaryFits) sections.unshift("summary");
 	if (sections.length) {
 		lines.push(`Available detail: ${sections.join(", ")}.`);
 		lines.push(`To read one detail section, call subagent with action=result, jobId=${line(job.id)}, and resultSection=<section>.`);
 	}
+	if (job?.resultPath && !sections.length) lines.push(`Full result is saved. Call subagent with action=result and jobId=${line(job.id)} for the original result.`);
+	lines.push("No acknowledgement is required. Use this result for the current task; contact the sender only for a decision, correction, or further work.");
 	return lines.join("\n");
 }
 
@@ -168,8 +224,13 @@ function statusCard(job, messageId) {
 		...traceLines(job, messageId),
 		`State: ${line(job?.status) || "unknown"}.`,
 		job?.progress ? `Progress: ${line(job.progress)}.` : undefined,
-		"Runtime will deliver the next blocking or terminal event.",
-		"Continue other useful work. Do not poll the job.",
+		job?.stalled
+			? `Warning: ${line(job.stallReason || "Subagent appears stalled with no model or tool activity; consider inspecting, cancelling, or retrying.")}`
+			: undefined,
+		job?.stalled
+			? "Inspect logs or cancel/retry if the runner remains unresponsive."
+			: "Runtime will deliver the next blocking or terminal event.",
+		job?.stalled ? undefined : "Continue other useful work. Do not poll the job.",
 	].filter(Boolean).join("\n");
 }
 
@@ -202,7 +263,7 @@ export function subagentResultSection(job, section = "summary") {
 		const summary = block(result.summary ?? result.working_synthesis ?? result.shared_understanding);
 		lines.push(summary ? `Result: ${summary}` : "No result summary was recorded.");
 		const next = block(result.recommended_next_step ?? result.suggested_next_exchange);
-		if (next) lines.push(`Suggested next decision: ${next}`);
+		if (next) lines.push(`Worker suggestion (non-binding): ${next}`);
 	}
 	if (section === "request") {
 		const pending = job?.pendingRequest && typeof job.pendingRequest === "object" ? job.pendingRequest : null;
@@ -281,7 +342,10 @@ export function runtimeDirectedMessageCard(message, actors = []) {
 		metadata.jobId ? `Job: ${line(metadata.jobId)}.` : undefined,
 		metadata.requestId ? `Request: ${line(metadata.requestId)}.` : undefined,
 		metadata.kind ? `Purpose: ${line(metadata.kind)}.` : undefined,
-		metadata.kind === "research_discussion" ? `Audience: ${line(metadata.audience) || "leader"}. Reply to ${line(message.from)} through the subagent mailbox; the sender may still be working.` : undefined,
+		metadata.kind === "research_discussion" ? `Audience: ${line(metadata.audience) || "leader"}. Reply through the subagent mailbox only if an answer or change of direction is needed. No acknowledgement is required; the sender may still be working.` : undefined,
+		message?.type === "ask"
+			? "Reply to the sender only if a decision or answer is needed. This participant message is not a structured subagent approval request."
+			: "No acknowledgement or status lookup is required. Act only on information relevant to the current task.",
 		message?.payloadRef ? `Payload: ${line(message.payloadRef)}.` : undefined,
 		"Content:",
 		block(message?.body),
@@ -289,15 +353,22 @@ export function runtimeDirectedMessageCard(message, actors = []) {
 }
 
 export function legacyRuntimeMessageCard(message) {
-	const jobId = line(message?.metadata?.jobId) || "unknown";
+	if (message?.metadata?.kind === "research_discussion") return runtimeDirectedMessageCard(message);
+	const jobId = line(message?.metadata?.jobId);
 	const messageId = line(message?.id) || "unknown";
-	if (message?.type === "ask") {
+	// Participant messages have always been valid without backend request IDs.
+	// Only actual backend lifecycle records need the legacy retrieval fallback.
+	// In particular, never replace an ordinary ask's body with jobId=unknown.
+	if (!jobId || jobId === "unknown") return runtimeDirectedMessageCard(message);
+	const requestId = line(message?.metadata?.requestId);
+	if (message?.type === "ask" && requestId) {
 		return [
 			"RUNTIME REQUEST",
 			`Message: ${messageId}.`,
 			`Job: ${jobId}.`,
-			`Request: ${line(message?.metadata?.requestId ?? message?.relatesTo) || "unknown"}.`,
+			`Request: ${requestId}.`,
 			"This legacy request has no structured model card.",
+			`Content: ${block(message?.body)}`,
 			`Required action: Call subagent with action=status and jobId=${jobId}. Read the current request before you respond.`,
 		].join("\n");
 	}
@@ -307,18 +378,87 @@ export function legacyRuntimeMessageCard(message) {
 			`Message: ${messageId}.`,
 			`Job: ${jobId}.`,
 			"State: outcome_unknown.",
+			`Content: ${block(message?.body)}`,
 			"Required action: Inspect external state. Then reconcile this job with evidence.",
 			"Do not start overlapping work before reconciliation.",
 		].join("\n");
 	}
-	if (message?.type === "result") {
+	if (message?.type === "result" && message?.metadata?.status) {
 		return [
 			"RUNTIME RESULT",
 			`Message: ${messageId}.`,
 			`Job: ${jobId}.`,
 			`State: ${line(message?.metadata?.status) || "terminal"}.`,
+			`Content: ${block(message?.body)}`,
 			`Required action: Call subagent with action=result and jobId=${jobId} to read the structured result.`,
+			"No acknowledgement is required.",
 		].join("\n");
 	}
 	return runtimeDirectedMessageCard(message);
+}
+
+function fullRuntimeMessageCard(message) {
+	if (message?.metadata?.modelCardVersion === 1) return block(message?.body);
+	return legacyRuntimeMessageCard(message);
+}
+
+function summarizeMailboxMessageBody(message, limit = 240) {
+	const raw = block(message?.body);
+	if (!raw) return "No content.";
+	const extracted = raw.match(/(?:^|\n)(?:Result|Question|Summary|Error):\s*([^\n]+)/)?.[1]
+		?? raw.match(/(?:^|\n)Content:\s*\n?([^\n]+)/)?.[1]
+		?? raw.match(/(?:^|\n)Outcome:\s*([^\n]+)/)?.[1]
+		?? raw;
+	const concise = line(extracted);
+	return concise.length <= limit ? concise : `${concise.slice(0, limit - 3)}...`;
+}
+
+export function formatLeaderMailboxDigest(messages = [], options = {}) {
+	const list = Array.isArray(messages) ? messages : [];
+	const actors = Array.isArray(options?.actors) ? options.actors : [];
+	const currentSessionId = line(options?.currentSessionId ?? options?.sessionId);
+	const lines = [`RUNTIME MAILBOX DIGEST (${list.length} update${list.length === 1 ? "" : "s"})`];
+	let hasBlockingOrReconcile = false;
+	for (const [index, message] of list.entries()) {
+		const metadata = message?.metadata && typeof message.metadata === "object" ? message.metadata : {};
+		const actor = actors.find((candidate) => candidate?.id === message?.from);
+		const fromId = line(message?.from) || "unknown";
+		const actorName = actor?.label && line(actor.label) !== fromId ? `${line(actor.label)} (${fromId})` : fromId;
+		const type = line(message?.type) || "notify";
+		const kind = line(metadata.kind);
+		const typeLabel = kind && type === "notify" ? `${type}/${kind}` : type;
+		const jobId = line(metadata.jobId);
+		const requestId = line(metadata.requestId);
+		const status = line(metadata.status);
+		const originSessionId = line(metadata.originSessionId ?? metadata.sourceSessionId);
+		const researchTrackRef = line(metadata.researchTrackRef ?? message?.researchTrackRef);
+		const tags = [
+			typeLabel,
+			status ? `state=${status}` : undefined,
+			jobId ? `job=${jobId}` : undefined,
+			requestId ? `request=${requestId}` : undefined,
+			`msg=${line(message?.id) || "unknown"}`,
+		].filter(Boolean);
+		const provenance = [
+			originSessionId && currentSessionId && originSessionId !== currentSessionId
+				? `originSession=${originSessionId}`
+				: undefined,
+			researchTrackRef ? `track=${researchTrackRef}` : undefined,
+		].filter(Boolean);
+		const provenanceSuffix = provenance.length ? ` [${provenance.join(", ")}]` : "";
+		lines.push(`${index + 1}. [${tags.join(" | ")}] ${actorName}${provenanceSuffix}`);
+		if (type === "ask" || status === "outcome_unknown") {
+			hasBlockingOrReconcile = true;
+			const cardText = fullRuntimeMessageCard(message) || "No content.";
+			for (const cardLine of cardText.split("\n")) {
+				lines.push(cardLine ? `   ${cardLine}` : "");
+			}
+		} else {
+			lines.push(`   ${summarizeMailboxMessageBody(message)}`);
+		}
+	}
+	lines.push(hasBlockingOrReconcile
+		? "No acknowledgement is required for results or notifications. Follow the exact required action on each open request or reconciliation card above."
+		: "No acknowledgement is required. Act only on information relevant to the current task.");
+	return lines.join("\n");
 }

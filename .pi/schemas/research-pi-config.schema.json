@@ -69,6 +69,7 @@
           "properties": {
             "modelOverrides": {
               "type": "object",
+              "description": "Compaction thresholds by exact model ID or family prefix ending in *. Exact IDs take precedence; otherwise the longest prefix wins.",
               "additionalProperties": {
                 "type": "object",
                 "required": ["softTokens", "hardTokens"],

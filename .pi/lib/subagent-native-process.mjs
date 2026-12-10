@@ -5,14 +5,17 @@ import { runtimePerformance } from "./runtime-performance.mjs";
 import { createOwnerEventWriter } from "./subagent-owner-events.mjs";
 import { createInterface } from "node:readline";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getAgentDir } from "../../node_modules/@earendil-works/pi-coding-agent/dist/config.js";
 import { createResearchSessionRuntime } from "./native-runtime-factory.mjs";
 import { createNativeRuntimeHost } from "./native-runtime-host.mjs";
 import { subagentConversationExtension } from "./subagent-conversation-extension.mjs";
+import { registerHostCapabilityRequestAdapter } from "./research-runtime-adapters.mjs";
+import { SYSTEM_TMPDIR } from "./project-boundary.mjs";
 
+// Project extensions may load in this runtime too. Only the Leader owns the Web bridge.
+delete process.env.RESEARCH_PI_WEB_SOCKET;
 process.umask(0o077);
 const options = JSON.parse(process.env.RESEARCH_PI_SUBAGENT);
 const output = event => {
@@ -22,16 +25,36 @@ const output = event => {
  process.stdout.write(line);
 };
 const ownerEvents = createOwnerEventWriter(output);
-let host, runtime, directory, unsubscribe, closing = false, turnSource = null;
+const approvals = new Map();
+registerHostCapabilityRequestAdapter({ preferLocalUi: () => host?.observed === true, request: (pendingRequest, { signal } = {}) => {
+ signal?.throwIfAborted();
+ return new Promise((resolve, reject) => {
+  const id = randomUUID();
+  const finish = (decision, error) => {
+   approvals.delete(id); signal?.removeEventListener("abort", abort);
+   error ? reject(error) : resolve(decision);
+  };
+  const abort = () => { output({ type: "extension_ui_cancel", id }); finish(undefined, new Error("Capability request cancelled")); };
+  approvals.set(id, { finish, abort });
+  signal?.addEventListener("abort", abort, { once: true });
+  output({ type: "extension_ui_request", id, method: "host_capability", pendingRequest: { ...pendingRequest, id } });
+ });
+} });
+let host, runtime, directory, unsubscribe, closing = false, turnSource = null, preparedSleep, pendingPrompt;
 const controls = createInterface({ input: process.stdin });
 const queued = [];
 controls.on("line", line => { if (runtime && host) void dispatch(line); else queued.push(line); });
 controls.on("close", () => void close());
 async function close() {
  if (closing) return; closing = true;
+ for (const request of approvals.values()) request.finish(undefined, new Error("Owning Leader disconnected"));
  unsubscribe?.(); ownerEvents.flush(); await host?.close();
  if (directory) await rm(directory, { recursive: true, force: true });
+ await new Promise(resolve => process.stdout.write("", () => resolve()));
  process.exit(0);
+}
+function sessionState(session) {
+ return { model: session.model, thinkingLevel: session.thinkingLevel, contextUsage: session.getContextUsage() };
 }
 async function dispatch(line) {
  let command;
@@ -40,12 +63,38 @@ async function dispatch(line) {
   const session = runtime.session;
   let data;
   switch (command.type) {
+   case "extension_ui_response": approvals.get(command.id)?.finish(command.decision, command.error ? new Error(command.error) : undefined); return;
    case "performance": runtimePerformance.setEnabled(command.enabled); output({ type: "performance_sample", sample: runtimePerformance.snapshot() }); return;
-   case "prompt": turnSource = command.source ?? "research-leader"; await session.prompt(command.message, { source: "rpc" }); break;
-   case "steer": if (command.source && command.source !== "user") turnSource = command.source; await session.steer(command.message, undefined, { source: "rpc" }); break;
+   case "prompt": {
+    preparedSleep = null;
+    turnSource = command.source ?? "research-leader";
+    const prompt = { stopRequested: false };
+    pendingPrompt = prompt;
+    try { await session.prompt(command.message, { source: "rpc", images: command.images }); }
+    finally { if (pendingPrompt === prompt) pendingPrompt = undefined; }
+    break;
+   }
+   case "steer": preparedSleep = null; if (command.source && command.source !== "user") turnSource = command.source; await session.steer(command.message, command.images, { source: "rpc" }); break;
    case "follow_up": await session.followUp(command.message, undefined, { source: "rpc" }); break;
-   case "abort": await session.abort(); break;
-   case "get_state": data = { model: session.model, thinkingLevel: session.thinkingLevel }; break;
+   case "abort":
+    if (pendingPrompt) pendingPrompt.stopRequested = true;
+    for (const request of approvals.values()) request.abort();
+    await session.abort();
+    break;
+   case "get_state": data = sessionState(session); break;
+   case "hibernate": {
+    const accepted = host.canHibernate() && approvals.size === 0 && command.sessionId === session.sessionId && Boolean(session.sessionFile);
+    preparedSleep = accepted ? command.id : null;
+    output({ type: "hibernate_response", id: command.id, accepted, sessionFile: accepted ? session.sessionFile : null });
+    return;
+   }
+   case "hibernate_commit": {
+    const accepted = preparedSleep === command.id && host.canHibernate() && approvals.size === 0 && command.sessionId === session.sessionId;
+    preparedSleep = null;
+    output({ type: "hibernate_committed", id: command.id, accepted });
+    if (accepted) await close();
+    return;
+   }
    case "set_model": {
     const model = session.modelRuntime.getAvailableSnapshot().find(m => m.provider === command.provider && m.id === command.modelId);
     if (!model) throw new Error("Model not found");
@@ -58,8 +107,9 @@ async function dispatch(line) {
  } catch (error) { output({ type: "response", command: command?.type, id: command?.id, success: false, error: error.message }); }
 }
 try {
- directory = await mkdtemp(join(tmpdir(), "pi-agent-"));
- const terminalSocket = join(directory, "terminal.sock"), instance = randomUUID();
+ directory = await mkdtemp(join(SYSTEM_TMPDIR, "pi-agent-"));
+ const terminalSocket = process.platform === "win32" ? `\\\\.\\pipe\\research-pi-${randomUUID()}` : join(directory, "terminal.sock");
+ const instance = randomUUID();
  let navigate;
  runtime = await createResearchSessionRuntime({ args: process.argv.slice(2), cwd: process.cwd(), agentDir: getAgentDir(),
   extensionFactories: [pi => subagentConversationExtension(pi, { ...options, navigate: target => navigate?.(target), output, isObserved: () => host?.observed === true, isUserDiscussion: () => !turnSource || turnSource === "user" })] });
@@ -70,9 +120,12 @@ try {
    navigate = route;
    const subscribe = mode.subscribeToAgent.bind(mode);
    mode.subscribeToAgent = () => { subscribe(); unsubscribe?.(); unsubscribe = runtime.session.subscribe(event => {
+    if (["agent_start", "agent_settled"].includes(event.type)) output({ type: "response", command: "get_state", success: true, data: sessionState(runtime.session) });
     ownerEvents.append(event);
+    // An owner may stop the turn during prompt preparation, before Core has
+    // created its model-run abort controller. Apply that stop at agent_start.
+    if (event.type === "agent_start" && pendingPrompt?.stopRequested) void runtime.session.abort();
     if (event.type === "agent_settled") turnSource = null;
-    if (["agent_start", "agent_settled"].includes(event.type)) output({ type: "response", command: "get_state", success: true, data: { model: runtime.session.model, thinkingLevel: runtime.session.thinkingLevel } });
    }); };
   }, onShutdown: async () => { if (!closing) await close(); } });
  output({ type: "subagent_ready", nativeTerminal: { terminalSocket, instance } });

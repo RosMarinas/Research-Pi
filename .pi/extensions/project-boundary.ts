@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
 import type { ExtensionAPI, BashOperations } from "@earendil-works/pi-coding-agent";
 import { createBashTool, createPowerShellTool } from "@earendil-works/pi-coding-agent";
+import { getShellConfig } from "../../node_modules/@earendil-works/pi-coding-agent/dist/utils/shell.js";
 import { Type } from "typebox";
 import {
 	authorizeCapabilityRequest,
@@ -22,7 +23,7 @@ import {
 	resolveCapabilityContext,
 	revokeCapabilityGrant,
 } from "../lib/host-capabilities.mjs";
-import { registerHostCapabilityUiAdapter } from "../lib/research-runtime-adapters.mjs";
+import { getHostCapabilityRequestAdapter, registerHostCapabilityUiAdapter } from "../lib/research-runtime-adapters.mjs";
 import {
 	boundaryWarning,
 	analysisSshCommandPolicy,
@@ -31,14 +32,19 @@ import {
 	ensureProjectLocalStateExcluded,
 	isProtectedProjectMutation,
 	likelySandboxDenial,
+	LINUX_SANDBOX_INSTALL_HINT,
 	prepareBoundaryRuntime,
+	projectTemporaryEnvironment,
+	projectSandboxSpawn,
+	SYSTEM_TMPDIR,
 	readGitIdentity,
 	researchPiFullAccessEnabled,
 	resolveBoundaryPath,
-	runCodexSandboxPreflight,
+	resolveSandboxDependencies,
 	sanitizeBoundaryEnvironment,
 } from "../lib/project-boundary.mjs";
 import { runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
+import { formatBoundaryDoctor, runBoundaryDoctorProcess } from "../lib/boundary-doctor.mjs";
 import { resolveSystemRuntimePolicy } from "../lib/security-policy.mjs";
 import { mapProviderSystemPrompt } from "../lib/provider-system-prompt.mjs";
 
@@ -192,9 +198,13 @@ function createProjectBashOperations(
 			}
 
 			const commandId = `research-pi-${randomUUID()}`;
-			const wrapped = await SandboxManager.wrapWithSandboxArgv(process.platform === "win32" ? POWERSHELL_PREAMBLE + command : command, process.platform === "win32" ? await windowsPowerShell() : "/bin/zsh", undefined, signal, cwd, {
+			const shell = process.platform === "win32" ? await windowsPowerShell() : process.platform === "darwin" ? "/bin/zsh" : getShellConfig().shell;
+			const generated = await SandboxManager.wrapWithSandboxArgv(process.platform === "win32" ? POWERSHELL_PREAMBLE + command : command, shell, undefined, signal, cwd, {
 				commandId,
 				commandText: command,
+			});
+			const wrapped = projectSandboxSpawn(generated, runtime, {
+				networkSockets: [SandboxManager.getLinuxHttpSocketPath(), SandboxManager.getLinuxSocksSocketPath()],
 			});
 			const childEnv = sanitizeBoundaryEnvironment({ ...env, ...wrapped.env });
 			Object.assign(childEnv, systemRuntime.environment);
@@ -282,7 +292,8 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 	let userOverrideNoticeShown = false;
 	let sandboxAccess: "read" | "write" | "full" | undefined;
 	let sandboxUpdate = Promise.resolve();
-	const inheritedSandboxTmp = process.env.CLAUDE_CODE_TMPDIR;
+	const temporaryVariables = ["TMPDIR", "TMP", "TEMP", "RESEARCH_PI_SYSTEM_TMPDIR", "CLAUDE_CODE_TMPDIR"];
+	const inheritedTemporaryEnvironment = Object.fromEntries(temporaryVariables.map(name => [name, process.env[name]]));
 	const createShellTool = process.platform === "win32" ? createPowerShellTool : createBashTool;
 	const baseBash = createShellTool(process.cwd());
 	const launchFullAccess = researchPiFullAccessEnabled();
@@ -308,14 +319,33 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 			// A write-to-read transition must fail closed if the previous sandbox
 			// grants cannot be revoked, especially on Windows where ACLs persist.
 			await SandboxManager.reset();
-			await SandboxManager.initialize(
-				buildSandboxRuntimeConfig(runtime!.root, process.env, systemRuntime, {
-					access,
-					runtimeTmp: runtime!.runtimeTmp,
-				}),
-				async () => true,
-				process.platform === "darwin",
-			);
+			const dependencies = await resolveSandboxDependencies({
+				onStatus: (status: { message: string; type: "info" | "warning" }) => {
+					if (ctx.hasUI) ctx.ui.notify(status.message, status.type);
+				},
+			});
+			// Sandbox control sockets need a short OS path; they are not model
+			// scratch files. Initialization finishes before tools can produce output.
+			const savedTemp = Object.fromEntries(["TMPDIR", "TMP", "TEMP"].map(name => [name, process.env[name]]));
+			Object.assign(process.env, { TMPDIR: SYSTEM_TMPDIR, TMP: SYSTEM_TMPDIR, TEMP: SYSTEM_TMPDIR });
+			try {
+				await SandboxManager.initialize(
+					{ ...buildSandboxRuntimeConfig(runtime!.root, process.env, systemRuntime, {
+						access, runtimeTmp: runtime!.runtimeTmp,
+					}), ...dependencies },
+					async () => true,
+					process.platform === "darwin",
+				);
+			} catch (error) {
+				if (process.platform === "linux" && error instanceof Error && error.message.includes("Sandbox dependencies not available")) {
+					throw new Error(`${error.message}\n${LINUX_SANDBOX_INSTALL_HINT}`, { cause: error });
+				}
+				throw error;
+			} finally {
+				for (const [name, value] of Object.entries(savedTemp)) {
+					if (value === undefined) delete process.env[name]; else process.env[name] = value;
+				}
+			}
 			sandboxAccess = access;
 		});
 		sandboxUpdate = update;
@@ -345,8 +375,20 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		approvalContext: CapabilityContext = requireCapabilityContext(),
 		announce = true,
 		allowProjectScope = true,
+		signal?: AbortSignal,
 	) => {
+		signal?.throwIfAborted();
 		if (leaderHasFullAccess(ctx)) return await createCapabilityGrant(approvalContext, request, "once");
+		const owner = getHostCapabilityRequestAdapter();
+		if (owner && !(ctx.hasUI && owner.preferLocalUi?.())) {
+			const decision = await owner.request({ kind: "host_capability", capability: {
+				context: approvalContext,
+				input: operation ?? { kind: "external-read", path: request.target },
+				allowProjectScope,
+			} }, { signal });
+			signal?.throwIfAborted();
+			return decision?.status === "approved" ? decision.grant : undefined;
+		}
 		if (!ctx.hasUI) return undefined;
 		const projectTrustLabel = !allowProjectScope
 			? undefined
@@ -362,7 +404,9 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		const choice = await ctx.ui.select(
 			`⚠️ Research Pi requests a host capability\n\n${describeCapabilityRequest(request, operation)}\n\n${footer}`,
 			choices,
+			signal ? { signal } : undefined,
 		);
+		signal?.throwIfAborted();
 		if (choice !== "Approve once" && choice !== "Approve this Pi session (24h)" && choice !== projectTrustLabel) return undefined;
 		const grant = await createCapabilityGrant(
 			approvalContext,
@@ -377,7 +421,8 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 	};
 
 	registerHostCapabilityUiAdapter({
-		review: async ({ pendingRequest, ctx }: { pendingRequest: any; ctx: any }) => {
+		review: async ({ pendingRequest, ctx, signal }: { pendingRequest: any; ctx: any; signal?: AbortSignal }) => {
+			signal?.throwIfAborted();
 			const capability = pendingRequest?.capability;
 			if (pendingRequest?.kind !== "host_capability" || !capability?.input || !capability?.context) {
 				return { status: "unsupported" as const };
@@ -385,14 +430,14 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 			const activeContext = requireCapabilityContext();
 			const sourceContext = capability.context as CapabilityContext;
 			if (!sameCapabilityProject(activeContext, sourceContext)) {
-				throw new Error("Codex host-capability request belongs to another project capability ledger");
+				throw new Error("Subagent host-capability request belongs to another project capability ledger");
 			}
 			const inspected = await inspectCapabilityAuthorization(sourceContext, capability.input);
 			if (inspected.grant) {
 				return { status: "approved" as const, grant: inspected.grant, existing: true };
 			}
 			if (!ctx.hasUI && !leaderHasFullAccess(ctx)) return { status: "unavailable" as const };
-			const grant = await requestInteractiveGrant(inspected.request, ctx, capability.input, sourceContext, false);
+			const grant = await requestInteractiveGrant(inspected.request, ctx, capability.input, sourceContext, false, capability.allowProjectScope !== false, signal);
 			if (grant) await refreshBoundaryStatus(ctx).catch(() => undefined);
 			return grant
 				? { status: "approved" as const, grant, existing: false }
@@ -447,7 +492,7 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 				const inspected = await inspectCapabilityAuthorization(context, input);
 				const request = inspected.request;
 				if (!inspected.grant) {
-					const grant = await requestInteractiveGrant(request, ctx, input, context, true, !commandScopedSsh);
+					const grant = await requestInteractiveGrant(request, ctx, input, context, true, !commandScopedSsh, signal);
 					if (!grant) throw new Error("Host capability was not approved by the user");
 				}
 				let outputBytes = 0;
@@ -476,15 +521,15 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		label: `${baseBash.name} (${launchFullAccess ? "full access for Leader" : "project boundary"})`,
 		promptSnippet: launchFullAccess
 			? "Execute host commands with explicit full access in the Leader Session; Analysis remains project-read-only"
-			: "Execute shell commands inside the current project boundary with role-scoped write and network authority",
+			: "Execute shell commands inside the current project boundary with role-scoped write authority and public network access",
 		promptGuidelines: launchFullAccess
 			? [
 					"This Leader Session has explicit host-user filesystem, command, network, and Unix-socket access. Keep operations within the user's task, protect credentials, and verify exact destructive targets.",
-					"Analysis Sessions still use an OS-enforced read-only project profile with no local shell network; full access does not widen the Analysis role.",
+					"Analysis Sessions use an OS-enforced read-only project profile with public network access; full access does not widen their filesystem or execution role.",
 				]
 			: [
 					"Leader shell may read/write the current project, including Git metadata. Analysis shell uses an OS-enforced read-only project profile with only project-local runtime temp writable. Neither role can access other user directories or write system temp paths.",
-					"Leader project shell has public network access. Analysis local shell has no network; use web_search for public evidence and host_capability for approved SSH inspection. Command syntax is not a policy boundary.",
+					"Leader and Analysis project shells have public network access. Use host_capability for SSH inspection that needs host credentials. Command syntax is not a policy boundary.",
 					"Unix sockets and host credential files remain outside the project sandbox. If a justified operation needs them, use host_capability command or a project-trusted SSH target instead of asking the user to copy a terminal command.",
 				],
 		async execute(id, params, signal, onUpdate, ctx) {
@@ -525,6 +570,13 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		const protectedMutation =
 			(event.toolName === "write" || event.toolName === "edit") &&
 			isProtectedProjectMutation(info.root, info.resolvedPath);
+		if (currentSessionPolicy(ctx) === "analysis" && (event.toolName === "write" || event.toolName === "edit")) {
+			const scratch = runtime && await resolveBoundaryPath(runtime.runtimeTmp, info.resolvedPath);
+			if (!scratch?.inside || info.sensitive || protectedMutation) return {
+				block: true, terminate: false,
+				reason: "Analysis and advisor sessions may write disposable scratch only under $TMPDIR; project source remains read-only.",
+			};
+		}
 		if (info.inside && !info.sensitive && !protectedMutation) return undefined;
 		const readLike = event.toolName === "read" || event.toolName === "grep" || event.toolName === "find" || event.toolName === "ls";
 		if (!info.inside && readLike) {
@@ -541,7 +593,7 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 					return { block: true, reason: "Recursive grep cannot use an external directory grant; approve and read exact files instead.", terminate: false };
 				}
 				let grant = await findCapabilityGrant(requireCapabilityContext(), request);
-				if (!grant) grant = await requestInteractiveGrant(request, ctx);
+				if (!grant) grant = await requestInteractiveGrant(request, ctx, undefined, requireCapabilityContext(), true, true, ctx.signal);
 				if (!grant) return { block: true, reason: "External read was not approved by the user.", terminate: false };
 				const authorized = await authorizeCapabilityRequest(requireCapabilityContext(), { kind: "external-read", path: requestedPath });
 				if (!authorized.grant) return { block: true, reason: "External-read grant disappeared before use.", terminate: false };
@@ -589,13 +641,14 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 			// sandbox-runtime bakes TMPDIR into its wrapped command from this
 			// harness variable, so set it before initialization and wrapping.
 			process.env.CLAUDE_CODE_TMPDIR = runtime.runtimeTmp;
+			Object.assign(process.env, projectTemporaryEnvironment(runtime.runtimeTmp));
 			systemRuntime = await resolveSystemRuntimePolicy();
 			capabilityContext = await resolveCapabilityContext(runtime.root, process.env.RESEARCH_PI_CAPABILITY_SESSION_ID ?? ctx.sessionManager.getSessionId());
 			gitIdentity = await readGitIdentity(runtime.root);
 			await ensureProjectSandbox(ctx);
 			initializationError = undefined;
 			await refreshBoundaryStatus(ctx);
-			if (localExclude.changed) ctx.ui.notify("Research Pi local .pi state is now hidden through Git info/exclude; no project file was modified.", "info");
+			if (localExclude.changed) ctx.ui.notify("Research Pi local state and tmp/pi scratch are now hidden through Git info/exclude; no project file was modified.", "info");
 			else if (localExclude.status === "failed") ctx.ui.notify(`Could not add the local .pi Git exclusion: ${localExclude.error}`, "warning");
 		} catch (error) {
 			runtime = undefined;
@@ -613,8 +666,8 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		};
 	});
 	pi.on("before_provider_request", (event, ctx) => {
-		// Custom-message wakes bypass before_agent_start. Keep this explanatory
-		// suffix stable too, using the current policy rather than a saved grant.
+		// Enforce the current policy at the provider boundary too, including
+		// restored history and explicit role changes; never replay a saved grant.
 		return leaderHasFullAccess(ctx)
 			? mapProviderSystemPrompt(event.payload, appendFullAccessPrompt, { lastTextOnly: true })
 			: mapProviderSystemPrompt(event.payload, (prompt: string) => prompt.replace(FULL_ACCESS_PROMPT_SUFFIX, ""));
@@ -624,8 +677,10 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		await sandboxUpdate.catch(() => undefined);
 		await SandboxManager.reset().catch(() => undefined);
 		sandboxAccess = undefined;
-		if (inheritedSandboxTmp === undefined) delete process.env.CLAUDE_CODE_TMPDIR;
-		else process.env.CLAUDE_CODE_TMPDIR = inheritedSandboxTmp;
+		for (const [name, value] of Object.entries(inheritedTemporaryEnvironment)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
 		runtime = undefined;
 		capabilityContext = undefined;
 		systemRuntime = undefined;
@@ -637,53 +692,10 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 			const words = parseCommandWords(args ?? "");
 			const action = words.shift();
 			if (action === "doctor") {
-				if (!runtime || !systemRuntime) {
-					ctx.ui.notify(`Boundary unavailable: ${initializationError ?? "not initialized"}`, "error");
-					return;
-				}
 				ctx.ui.setWorkingMessage("Validating Pi and Codex permission boundaries...");
 				try {
-					let piOutput = "";
-					const piProbe = await createProjectBashOperations(runtime, gitIdentity, systemRuntime).exec(
-						"set -e\ngit --version >/dev/null\ngit status --porcelain=v1 --untracked-files=no >/dev/null\nif command -v python3 >/dev/null 2>&1; then python3 --version >/dev/null; fi\nprintf 'research-pi-shell-preflight=ok\\n'",
-						runtime.root,
-						{
-							onData: (chunk) => {
-								piOutput = `${piOutput}${chunk.toString()}`.slice(-8000);
-							},
-							timeout: 20,
-							env: process.env,
-						},
-					);
-					if (piProbe.exitCode !== 0) throw new Error(`Pi shell preflight exited ${piProbe.exitCode}: ${piOutput}`);
-					const [advisorProbe, executorProbe] = await Promise.all([
-						runCodexSandboxPreflight({
-							codexBin: process.env.PI_CODEX_BIN ?? "codex",
-							mode: "advisor",
-							cwd: runtime.root,
-							gitIdentity,
-							runtimePolicy: systemRuntime,
-						}),
-						runCodexSandboxPreflight({
-							codexBin: process.env.PI_CODEX_BIN ?? "codex",
-							mode: "executor",
-							cwd: runtime.root,
-							runtimeTmp: runtime.runtimeTmp,
-							gitIdentity,
-							runtimePolicy: systemRuntime,
-							fullAccess: leaderHasFullAccess(ctx),
-						}),
-					]);
-					ctx.ui.notify(
-						[
-							"Research Pi boundary doctor passed.",
-							leaderHasFullAccess(ctx) ? "Pi shell: explicit full host access active." : "Pi shell: project/Git/runtime OK.",
-							`Codex advisor: ${advisorProbe.codexVersion || "version unknown"} · ${advisorProbe.codexBin} · project/Git/runtime OK.`,
-							`Codex executor: ${executorProbe.codexVersion || "version unknown"} · ${executorProbe.codexBin} · ${leaderHasFullAccess(ctx) ? "full host access/runtime OK" : "project/Git/runtime OK"}.`,
-							...systemRuntime.diagnostics,
-						].join("\n"),
-						"info",
-					);
+					const result = await runBoundaryDoctorProcess({ cwd: ctx.cwd, environment: process.env });
+					ctx.ui.notify(formatBoundaryDoctor(result), result.ok ? "info" : "error");
 				} catch (error) {
 					ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 				} finally {

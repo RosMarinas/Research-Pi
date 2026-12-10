@@ -1,0 +1,300 @@
+import {annotateRollouts} from "./rollout-links.js";
+import { setImageData } from "./image-data.js";
+import { diagrams } from "./diagrams.js";
+import { decorateCodeBlocks } from "./code-blocks.js";
+import { decorateProjectFiles } from "./file-links.js";
+import { marked } from "./marked.js";
+import markedCjkFriendly from "./vendor/marked-cjk-friendly.mjs";
+import "./purify.js";
+
+let mathEngine;
+function typeset(nodes, root) {
+  if (!nodes.length) return;
+  if (!mathEngine) {
+    const css = document.createElement("link");
+    css.dataset.mathStyle = "";
+    css.rel = "stylesheet";
+    css.href = new URL("./vendor/katex.min.css", import.meta.url);
+    document.head.append(css);
+    mathEngine = import("./vendor/katex.mjs");
+  }
+  if (root instanceof ShadowRoot && !root.querySelector("[data-math-style]"))
+    root.prepend(document.querySelector("link[data-math-style]").cloneNode());
+  mathEngine
+    .then(({ default: katex }) => {
+      for (const node of nodes) {
+        katex.render(node.textContent, node, {
+          displayMode: node.classList.contains("pi-display-math"),
+          throwOnError: false,
+          trust: false,
+        });
+      }
+    })
+    .catch(() => {}); // The TeX source stays readable if the engine cannot load.
+}
+function mathPlaceholder(text, display) {
+  const safe = text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return display
+    ? '<div class="pi-display-math">' + safe + "</div>"
+    : '<span class="pi-inline-math">' + safe + "</span>";
+}
+
+marked.use(markedCjkFriendly());
+
+const mathExtensions = [
+  {
+    name: "displayMath",
+    level: "block",
+    start(source) {
+      const dollar = source.indexOf("$$");
+      const bracket = source.indexOf("\\[");
+      if (dollar < 0) return bracket < 0 ? undefined : bracket;
+      return bracket < 0 ? dollar : Math.min(dollar, bracket);
+    },
+    tokenizer(source) {
+      let match = source.match(/^\$\$[ \t]*\n([\s\S]*?)\n\$\$[ \t]*(?:\n|$)/);
+      if (!match) match = source.match(/^\$\$([^\n]+?)\$\$[ \t]*(?:\n|$)/);
+      if (!match) match = source.match(/^\\\[([\s\S]*?)\\\][ \t]*(?:\n|$)/);
+      if (!match) return undefined;
+      return { type: "displayMath", raw: match[0], text: match[1] };
+    },
+    renderer(token) {
+      return mathPlaceholder(token.text, true);
+    },
+  },
+  {
+    name: "inlineMath",
+    level: "inline",
+    start(source) {
+      const dollar = source.indexOf("$");
+      const paren = source.indexOf("\\(");
+      if (dollar < 0) return paren < 0 ? undefined : paren;
+      return paren < 0 ? dollar : Math.min(dollar, paren);
+    },
+    tokenizer(source) {
+      let match;
+      if (!source.startsWith("\\")) {
+        match = source.match(/^\$(?!\s)([^$\n]*?\S)\$(?!\d)/);
+      }
+      if (!match) match = source.match(/^\\\((.+?)\\\)/);
+      if (!match || match[0].startsWith("\\$")) return undefined;
+      return { type: "inlineMath", raw: match[0], text: match[1] };
+    },
+    renderer(token) {
+      return mathPlaceholder(token.text, false);
+    },
+  },
+];
+
+marked.use({
+  extensions: mathExtensions,
+  renderer: {
+    html(token) {
+      // Preserve just the source of an authored rollout. Never copy arbitrary
+      // HTML attributes or media elements from the message into the page.
+      if(/^\s*<video(?:\s|>)/i.test(token.text)){
+        const template=document.createElement("template");template.innerHTML=token.text;
+        const video=template.content.firstElementChild;
+        const src=video?.getAttribute("src")||video?.querySelector("source[src]")?.getAttribute("src");
+        if(video?.localName==="video" && src && !/^(?:[a-z][\w+.-]*:|\/\/)/i.test(src) &&
+          /\.(mp4|m4v|webm|mov)(?:#.*)?$/i.test(src)){
+          const safe=document.createElement("video");safe.setAttribute("src",src);return safe.outerHTML;
+        }
+        return "";
+      }
+      return token.text.replace(
+        /[&<>"']/g,
+        (character) =>
+          ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;",
+          })[character],
+      );
+    },
+  },
+});
+
+const allowedImageTypes = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+const imageDimensionsRequests = new Map();
+
+function safeMathMarkdown(source) {
+  return marked.parse(source, { gfm: true, breaks: true });
+}
+
+function decodedPath(source) {
+  try {
+    return decodeURIComponent(source);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveWorkspacePath(source, cwd) {
+  const decoded = decodedPath(source);
+  if (!decoded || decoded.includes("\0") || decoded.includes("\\")) return null;
+  const root = cwd.replace(/\/$/, "");
+  const components = decoded.startsWith("/")
+    ? []
+    : root.split("/").filter(Boolean);
+  for (const part of decoded.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (components.length) components.pop();
+      continue;
+    }
+    components.push(part);
+  }
+  const resolved = "/" + components.join("/");
+  if (resolved !== root && !resolved.startsWith(root + "/")) return null;
+  return resolved;
+}
+
+function projectImageURL(path, projectId) {
+  if (!projectId || !path) return null;
+  return (
+    "/api/projects/" +
+    encodeURIComponent(projectId) +
+    "/image?path=" +
+    encodeURIComponent(path)
+  );
+}
+
+function useProjectImage(image, projectId, cwd) {
+  const source = image.getAttribute("src") ?? "";
+  if (/^data:/i.test(source)) {
+    const match = source.match(
+      /^data:(image\/(?:png|jpeg|webp|gif));base64,([a-z0-9+/=]+)$/i,
+    );
+    if (
+      match &&
+      match[2].length <= 12_000_000 &&
+      allowedImageTypes.has(match[1].toLowerCase())
+    ) {
+      if (!setImageData(image, match[2], match[1])) {
+        image.remove();
+        return;
+      }
+      image.loading = "lazy";
+      image.decoding = "async";
+      return;
+    }
+    image.remove();
+    return;
+  }
+
+  const path = resolveWorkspacePath(source, cwd);
+  if (!path || !/\.(?:png|jpe?g|webp|gif)$/i.test(path)) {
+    image.remove();
+    return;
+  }
+  const resolved = projectImageURL(path, projectId);
+  if (!resolved) {
+    image.remove();
+    return;
+  }
+  image.dataset.projectFile = path;
+  const key = projectId + ":" + path;
+  let dimensionsRequest = imageDimensionsRequests.get(key);
+  if (!dimensionsRequest) {
+    const request = fetch(
+      "/api/projects/" + encodeURIComponent(projectId) + "/file?meta=1&path=" + encodeURIComponent(path),
+      { credentials: "same-origin" },
+    )
+      .then((response) => response.ok ? response.json() : null)
+      .then((file) => file?.width > 0 && file?.height > 0 ? file : null)
+      .catch(() => {
+        if (imageDimensionsRequests.get(key) === request) imageDimensionsRequests.delete(key);
+        return null;
+      });
+    dimensionsRequest = request;
+    imageDimensionsRequests.set(key, request);
+    while (imageDimensionsRequests.size > 256)
+      imageDimensionsRequests.delete(imageDimensionsRequests.keys().next().value);
+  }
+  dimensionsRequest.then((file) => {
+    if (!file) return;
+    image.width = file.width;
+    image.height = file.height;
+    image.style.aspectRatio = `${file.width} / ${file.height}`;
+  });
+  image.src = resolved;
+  image.loading = "lazy";
+  image.decoding = "async";
+}
+
+export function renderMarkdown(
+  source,
+  { projectId, cwd, showDiagrams = true, root } = {},
+) {
+  const safeSource = String(source ?? "");
+  const html = safeMathMarkdown(safeSource);
+  const fragment = window.DOMPurify.sanitize(html, {
+    RETURN_DOM_FRAGMENT: true,
+    ALLOW_DATA_ATTR: false,
+    ADD_TAGS: ["annotation", "semantics"],
+    FORBID_TAGS: [
+      "form",
+      "input",
+      "style",
+      "iframe",
+
+      "audio",
+
+      "object",
+      "embed",
+    ],
+    FORBID_ATTR: ["srcset"],
+    ADD_ATTR: [
+      "aria-hidden",
+      "xmlns",
+      "display",
+      "encoding",
+      "mathvariant",
+      "stretchy",
+      "fence",
+      "separator",
+      "accent",
+      "accentunder",
+      "columnalign",
+      "rowalign",
+      "width",
+      "height",
+      "depth",
+      "lspace",
+      "rspace",
+      "voffset",
+    ],
+  });
+  annotateRollouts(fragment,{projectId,cwd,resolvePath:resolveWorkspacePath});
+  fragment
+    .querySelectorAll("img")
+    .forEach((image) => useProjectImage(image, projectId, cwd));
+  decorateProjectFiles(fragment, { projectId, cwd, resolvePath: resolveWorkspacePath });
+  fragment.querySelectorAll('a[href^="https:"],a[href^="http:"],a[href^="mailto:"]').forEach((link) => {
+    link.rel = "noopener noreferrer";
+    link.target = "_blank";
+  });
+  typeset(fragment.querySelectorAll(".pi-inline-math, .pi-display-math"), root);
+  if (showDiagrams) diagrams(fragment);
+  for (const table of fragment.querySelectorAll("table")) {
+    const wrap = table.ownerDocument.createElement("div");
+    wrap.className = "pi-table-wrap";
+    table.replaceWith(wrap);
+    wrap.append(table);
+  }
+  decorateCodeBlocks(fragment);
+  return fragment;
+}
+
+export const markdownMathExtensions = mathExtensions;

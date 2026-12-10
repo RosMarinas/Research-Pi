@@ -1,0 +1,1537 @@
+import { copyToClipboard } from "./clipboard.js";
+import { mountResearchCards } from "./research-cards.js";
+import { mountFeedNav } from "./feed-nav.js";
+import { starterCards, takeStarter } from "./starter-cards.js";
+import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./status.js";
+import { mountIcons, actionIcon, icon } from "./icons.js";
+import { showUsage } from "./usage.js";
+import { mountComposerSize } from "./composer-size.js";
+import { disposeCodeBlocks } from "./code-blocks.js";
+import { setText, waitFor } from "./ui.js";
+import { messages } from "./feed-rows.js";
+import { adoptPaneStyles } from "./pane-styles.js";
+import { createFeedRenderer } from "./feed-render.js";
+import { releaseImages } from "./image-data.js";
+import { createStreamView } from "./stream-view.js";
+import { composeMessage, hasDraft } from "./drafts.js";
+import { api, bridgeStarting, createHostCommand } from "./api.js";
+import { createCommands, isPaneCommand, webCoreCommands } from "./commands.js";
+import { createHistory } from "./history.js";
+import { selectSession } from "./resume.js";
+import { setPaneTone } from "./appearance.js";
+import { openModelPanel } from "./models-panel.js";
+import { researchEventRows } from "./research-events.js";
+import { mountPreview } from "./preview.js";
+import { renderMarkdown } from "./render.js";
+import { stage, imageURL, visionAttachments } from "./attachments.js";
+
+export function mountConversation(
+  host,
+  { workspace, actorId, paneId, notifyShell, poller, actorLabel, canReveal = true },
+) {
+  const analysis = workspace.id.endsWith("-analysis");
+  const root = host.attachShadow({ mode: "open" });
+  adoptPaneStyles(root);
+  root.append(
+    document.querySelector("#conversation-template").content.cloneNode(true),
+  );
+  mountIcons(root);
+  const $ = (selector) => root.querySelector(selector);
+  const surface = $(".tile-client");
+  const abort = new AbortController(),
+    signal = abort.signal;
+  const getSelection = () => root.getSelection?.() || window.getSelection();
+  const el = (tag, cls = "", text = "") =>
+    Object.assign(document.createElement(tag), {
+      className: cls,
+      textContent: text,
+    });
+  const input = $("textarea"),
+    feed = $("#feed"),
+    scroll = $("#scroll");
+  const setObservations = mountResearchCards(root, () => project, signal);
+  const refreshNav = mountFeedNav(scroll, feed, signal);
+  const storageKey =
+    paneId === "main" ? "rpi-live-v1" : "rpi-live-pane-" + paneId;
+  const composer = $("#composer");
+  const grip = $("#composer-grip");
+
+  const sizeKey = storageKey + ":composer:" + workspace.id;
+  const { fitComposer, observer } = mountComposerSize(
+    host,
+    composer,
+    input,
+    grip,
+    sizeKey,
+  );
+  const bottom = el("div", "feed-bottom");
+  feed.parentElement.after(bottom);
+  const streamView = createStreamView(feed, bottom, (value) =>
+    renderMarkdown(value, {
+      root,
+      projectId: project.id,
+      cwd: project.cwd,
+      showDiagrams: false,
+    }),
+  );
+  root.addEventListener("pointerdown", () => notifyShell("focus"), true);
+  root.addEventListener("focusin", () => notifyShell("focus"), true);
+  $("#runtime-count").onclick = () => notifyShell("runtime");
+  $("#crumb").onclick = () => notifyShell("watch");
+  const analysisButton = $("#open-analysis");
+  icon(analysisButton.querySelector(".analysis-icon"), "layers");
+  analysisButton.hidden = analysis || actorId !== "leader" || !workspace.connected;
+  analysisButton.onclick = async () => {
+    analysisButton.disabled = true;
+    analysisButton.setAttribute("aria-busy", "true");
+    analysisButton.querySelector(".analysis-caption").textContent = "正在打开…";
+    try { await notifyShell("analysis"); }
+    catch (error) { notice(error.message, "error"); }
+    finally {
+      analysisButton.disabled = false;
+      analysisButton.removeAttribute("aria-busy");
+      analysisButton.querySelector(".analysis-caption").textContent = "打开 Analysis";
+    }
+  };
+  $("#split").onclick = () => notifyShell("split");
+  $(".mobile").onclick = () => notifyShell("menu");
+  const liveEvents = new EventTarget();
+  function layout(data) {
+    surface.toggleAttribute("data-split", data.multiple);
+    $("#projectName").title = data.contextName;
+    $("#projectName").textContent = [data.contextName, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · ");
+    setPaneTone(data.tone, host);
+    $(".mobile").hidden = !data.drawer;
+  }
+  const memory = JSON.parse(localStorage.getItem(storageKey) || "{}");
+  memory.drafts ??= {};
+  // Empty, read-only panes should never allocate a persistent record.
+  let draftTimer;
+  function save() {
+    clearTimeout(draftTimer);
+    draftTimer = 0;
+    const drafts = Object.fromEntries(
+      Object.entries(memory.drafts).filter(([, d]) => hasDraft(d)),
+    );
+    if (paneId !== "main" && !Object.keys(drafts).length)
+      localStorage.removeItem(storageKey);
+    else
+      localStorage.setItem(storageKey, JSON.stringify({ ...memory, drafts }));
+  }
+  let project,
+    actor = "leader",
+    actorInfo,
+    nativeHistoryQuery,
+    acceptsImages,
+    lastReply,
+    stopTarget,
+    session,
+    currentKey,
+    epoch = 0,
+    events,
+    timer,
+    selected,
+    catalogSession = null;
+  const liveTools = new Map();
+  let pendingToolPaint = false;
+  let transcriptVersion = "",
+    renderedCount = 0,
+    rendered = new Map(),
+    stateCheckedAt = 0,
+    dialogSignature = "",
+    busy = false,
+    runtimeNoticePending = false,
+    refreshing = false,
+    dirty = false;
+  let commandUI,
+    scopeSignature = "";
+  function notice(message, kind = "info") {
+    const element = $("#notice");
+    delete element.dataset.source;
+    element.dataset.kind = kind;
+    element.textContent = message || "";
+  }
+  const draft = () => (memory.drafts[currentKey] ??= { text: "" });
+  const name = () =>
+    analysis ? "Analysis" : actor === "leader"
+      ? session?.name && !["Research Pi", "Leader"].includes(session.name)
+        ? session.name
+        : "Leader"
+      : actorInfo?.label || actor;
+  const command = createHostCommand(
+    () => ({ project, actor, session }),
+    poller,
+  );
+  const { messageText, activityKey, isActivity, activityList, messageArticle, refreshRoutes } =
+    createFeedRenderer({
+      root,
+      el,
+      input,
+      getProject: () => project,
+      name,
+      actorLabel,
+      currentActor: () => actor,
+      reply: () => input.focus(),
+      openActor: id => notifyShell("actor", id),
+      openHistory: (key) => historyUI.open(key),
+      notice,
+      setQuote,
+    });
+  const historyUI = createHistory({
+    surface,
+    input,
+    renderContent: (text, row) =>
+      messageText(
+        text,
+        { root, projectId: project.id, cwd: project.cwd },
+        row.role === "user",
+      ),
+    doubleEscape: () => {
+      const action = session?.preferences?.doubleEscape ?? "tree";
+      return actor !== "leader" && action === "fork" ? "tree" : action;
+    },
+    openFork: () => executeSlash({kind:"semantic-action",action:"fork",args:"",fromToolbar:true}),
+    loadHistory: async () => {
+      if (!currentKey) throw Error("Not connected");
+      if (actor === "leader") {
+        const state = await command("state");
+        if (state.sessionId !== session?.sessionId) throw Error("Session changed");
+        const history = await api("/api/projects/" + project.id + "/history?session=" +
+          encodeURIComponent(state.sessionId) + "&leaf=" + encodeURIComponent(("leafId" in state ? state.leafId : state.entries?.at(-1)?.id) ?? ""));
+        return {...history, filterMode:state.preferences?.historyFilter, canNavigate: state.treeNavigation, skipPrompt: state.skipBranchSummaryPrompt};
+      }
+      const view = await command("actor.read", { actorId: actor, knownTranscript: "" });
+      return {
+        filterMode: session?.preferences?.historyFilter,
+        entries: view.rows.map((row, i) => ({
+          ...row,
+          id: activityKey(row, i),
+          role:
+            row.kind === "user" && row.label && !/^You\b/.test(row.label)
+              ? "activity"
+              : row.kind,
+        })),
+      };
+    },
+    onNavigate: async ({sessionId, target, leaf, summarize, customInstructions}, cancel) => {
+      const turn = epoch, key = currentKey;
+      const valid = () => turn === epoch && key === currentKey && sessionId === session?.sessionId;
+      if (!valid()) throw Error("Session changed. Reopen history.");
+      const {id} = await command("tree.navigate", {target, leaf, summarize, customInstructions});
+      let result, cancelSent = false;
+      await waitFor(async () => {
+        if (!valid()) return true;
+        if (cancel.aborted && !cancelSent) {
+          cancelSent = true;
+          await command("tree.cancel", {id});
+        }
+        result = await command("tree.status", {id});
+        return !result.pending;
+      }, {signal, events:liveEvents, interval:1000, timeout:Infinity});
+      if (!valid()) return false;
+      if (result.error) throw Error(result.error);
+      if (result.cancelled) return false;
+      if (result.editorText && !hasDraft(draft())) {
+        input.value = result.editorText;
+        input.dispatchEvent(new Event("input"));
+      }
+      await refresh(turn);
+      return true;
+    },
+    onQuote: (text, row) => setQuote({ key: row.id, text }),
+    onReuse: (text) => {
+      input.value = input.value ? input.value + "\n" + text : text;
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+    },
+  });
+  host.addEventListener("keydown", historyUI.handleShortcut, { signal });
+  $("#history").onclick = () => historyUI.open();
+  const closePreview = mountPreview({
+    layoutKey: "rpi-file-layout:" + workspace.id + ":" + paneId,
+    getHistoricalArtifacts: () =>
+      nativeHistoryQuery ? api("/api/projects/" + project.id + "/session-artifacts?" + nativeHistoryQuery) : Promise.resolve([]),
+    root,
+    surface,
+    getProject: () => project,
+    api,
+    canReveal,
+  });
+  async function choose(p, id) {
+    if (historyUI.isOpen()) historyUI.close();
+    if (surface.matches(".preview-open, .files-open")) closePreview();
+    const turn = ++epoch;
+
+    clearTimeout(timer);
+    timer = null;
+    poller.cancel(paneId);
+    transcriptVersion = "";
+    project = p;
+    actor = id;
+    currentKey = null;
+    liveTools.clear();
+    actorInfo = null;
+    nativeHistoryQuery = "";
+    lastReply = "";
+    stopTarget = null;
+    session = null;
+    catalogSession = null;
+    busy = false;
+    runtimeNoticePending = false;
+    refreshing = false;
+    dirty = false;
+    rendered = new Map();
+    dialogSignature = "";
+    streamView.reset();
+    input.disabled = true;
+    input.value = "";
+    $("#stop-turn").hidden = true;
+    $(".send").disabled = true;
+    $(".selection").hidden = true;
+    $("#quote").replaceChildren();
+    $("#attachments").replaceChildren();
+    $("#attach").disabled = true;
+    $("#pending").replaceChildren();
+    $("#turn-queue").hidden = true;
+    $("#turn-queue").open = false;
+    $("#context").textContent = "";
+    $("#model").textContent = "";
+    scopeSignature = "";
+    commandUI?.updateCommands([]);
+    commandUI?.updateContextUsage(null);
+
+    if (!$("#projectName").title) $("#projectName").textContent = p.name;
+    $("#crumb").textContent = analysis ? "Analysis" : id === "leader" ? "Leader" : id;
+    $("#to").textContent = "";
+    statusLabel($("#status"), "connecting");
+    disposeCodeBlocks(feed);
+    releaseImages(feed);
+    feed.replaceChildren();
+    starters.hidden = true;
+    $("#working").hidden = true;
+    previousStatus = null;
+    notice("");
+
+    if (!p.connected) {
+      statusLabel($("#status"), "offline");
+      $("footer").hidden = true;
+      const start = el("button", "start-offline-chat", p.running ? "Connect to chat" : "Start chat");
+      start.onclick = () => notifyShell("start");
+      feed.append(start);
+      return;
+    }
+    try {
+      events = liveEvents;
+      let eventState;
+      events.addEventListener("changed", (e) => {
+        if (turn !== epoch) return;
+        if (document.hidden) {
+          const changed = JSON.parse(e.data);
+          if (actor === "leader" && changed.sessionId === session?.sessionId) {
+            const status =
+              changed.dialogs?.length || changed.nativePrompt
+                ? "waiting"
+                : changed.idle
+                  ? "ready"
+                  : "running";
+            if (
+              previousStatus &&
+              status !== previousStatus &&
+              status !== "running"
+            )
+              notifyShell("attention");
+            previousStatus = status;
+          }
+          return;
+        }
+        if (actor !== "leader") {
+          const next = JSON.parse(e.data);
+          eventState = next.sessionId && next.ready ? next : undefined;
+        }
+        if (timer) return;
+        timer = setTimeout(() => {
+          timer = null;
+          refresh(turn, false, eventState, true);
+          eventState = undefined;
+        }, 500);
+      });
+      events.addEventListener("notice", (e) => {
+        if (turn !== epoch) return;
+        const payload = JSON.parse(e.data);
+        if (runtimeNoticePending) {
+          runtimeNoticePending = false;
+          notifyShell("refresh-runtime");
+        }
+        if (typeof payload === "string") notice(payload);
+        else notice(payload.message, payload.kind);
+      });
+      events.addEventListener("model-error", (e) => {
+        if (turn !== epoch || actor !== "leader") return;
+        notifyShell("attention");
+        notice(JSON.parse(e.data), "error");
+        $("#notice").dataset.source = "model";
+      });
+      events.addEventListener("tool", (e) => {
+        if (turn !== epoch || actor !== "leader" || !session) return;
+        const t = JSON.parse(e.data);
+        if (!t.id) return;
+        const earlier = liveTools.get(t.id);
+        liveTools.set(t.id, {
+          ...earlier,
+          toolCallId: t.id,
+          id: "call-" + t.id,
+          kind: "tool",
+          label: t.tool || earlier?.label,
+          args: t.phase === "running" ? t.args : earlier?.args,
+          phase: t.phase,
+          isError: t.phase === "failed",
+          started: t.phase === "running" ? t.at : earlier?.started,
+          durationMs:
+            t.phase !== "running" && earlier?.started != null
+              ? Math.max(0, t.at - earlier.started)
+              : undefined,
+        });
+        if (liveTools.size > 256)
+          liveTools.delete(liveTools.keys().next().value);
+        pendingToolPaint =
+          document.hidden || !render(leaderRows(session, true));
+      });
+      events.addEventListener("delta", (e) => {
+        if (turn !== epoch || actor !== "leader") return;
+        const delta = JSON.parse(e.data);
+        if (typeof delta === "string") streamView.append(delta);
+        else streamView.append(delta.text, delta.timestamp);
+      });
+      await refresh(turn);
+    } catch (e) {
+      if (turn === epoch) {
+        notice(e.message, "error");
+        statusLabel($("#status"), "disconnected");
+      }
+    }
+  }
+  const latest = actionIcon(
+    el("button", "jump-latest"),
+    "latest",
+    "Jump to latest",
+  );
+  const unreadCount = el("span", "unread-count");
+  latest.append(unreadCount);
+  latest.hidden = true;
+  $("footer").prepend(latest);
+  let unread = 0;
+  const nearBottom = () =>
+    scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 110;
+  const showLatest = () => {
+    latest.hidden = nearBottom();
+    if (latest.hidden) unread = 0;
+    unreadCount.textContent = unread ? String(unread) : "";
+    latest.title = latest.ariaLabel = unread
+      ? unread + " new messages · Jump to latest"
+      : "Jump to latest";
+  };
+  latest.onclick = () => {
+    scroll.scrollTop = scroll.scrollHeight;
+    showLatest();
+  };
+  scroll.addEventListener("scroll", showLatest, { passive: true, signal });
+  let waitingForSelection = false,
+    previousStatus,
+    actorUsage;
+  const starters = starterCards((prompt) => {
+    input.setRangeText(prompt, input.selectionStart, input.selectionEnd, "end");
+    input.dispatchEvent(new Event("input"));
+    input.focus();
+  });
+  starters.hidden = true;
+  feed.before(starters);
+  function leaderRows(s, fromToolEvent = false) {
+    const rows = messages(s.entries, s.idle === false),
+      seen = new Set();
+    for (const row of rows) {
+      if (!row.toolCallId) continue;
+      seen.add(row.toolCallId);
+      const live = liveTools.get(row.toolCallId);
+      if (!live) continue;
+      if (row.phase === "completed" || row.phase === "failed") {
+        row.durationMs ??= live.durationMs;
+        live.committed = true;
+      } else
+        Object.assign(row, {
+          phase: live.phase,
+          isError: live.isError,
+          durationMs: live.durationMs,
+        });
+    }
+    for (const [id, row] of liveTools)
+      if (!seen.has(id) && !row.committed && (fromToolEvent || !s.idle))
+        rows.push(row);
+      else if (!seen.has(id) && !fromToolEvent && s.idle) liveTools.delete(id);
+    return rows;
+  }
+  function render(rows) {
+    lastReply = rows.findLast(r => r.kind === "assistant" && r.text)?.text || "";
+    rows = researchEventRows(rows, analysis ? "Analysis" : actor === "leader" ? "Leader" : actorInfo?.label || actor);
+    starters.hidden = rows.length > 0;
+    if (
+      !getSelection().isCollapsed &&
+      feed.contains(getSelection().anchorNode)
+    ) {
+      waitingForSelection = true;
+      return false;
+    }
+    waitingForSelection = false;
+    const atBottom =
+      !rendered.size ||
+      scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 110;
+    const next = new Map(),
+      expanded = new Set(
+        [...feed.querySelectorAll("details[open][id]")].map((d) => d.id),
+      );
+    let cursor = feed.firstElementChild;
+    for (let i = 0; i < rows.length; ) {
+      const start = i,
+        m = rows[i++];
+      if (isActivity(m) && !m.blocks?.some((b) => b.type === "image")) {
+        while (
+          i < rows.length &&
+          isActivity(rows[i]) &&
+          !rows[i].blocks?.some((b) => b.type === "image")
+        )
+          i++;
+      }
+      const group = rows.slice(start, i);
+      const key = activityKey(m, start);
+      let identity = m.kind + ":" + key;
+      if (next.has(identity)) identity += ":" + start;
+      const version = group
+        .map((r) =>
+          r.rowVersion
+            ? [r.rowVersion, r.phase, r.durationMs].join(":")
+            : JSON.stringify(r),
+        )
+        .join("|");
+      const old = rendered.get(identity);
+      const node =
+        old?.version === version
+          ? old.node
+          : isActivity(m)
+            ? activityList(group, start, expanded)
+            : messageArticle(m, key, expanded);
+      if (old && old.node !== node && old.node === cursor)
+        cursor = cursor.nextElementSibling;
+      if (old && old.node !== node) {
+        disposeCodeBlocks(old.node);
+        releaseImages(old.node);
+        old.node.remove();
+      }
+      if (node !== cursor) feed.insertBefore(node, cursor);
+      cursor = node.nextElementSibling;
+      const replacesPreview = m.kind === "assistant" && Number.isFinite(m.timestamp) &&
+        m.timestamp === streamView.messageTimestamp;
+      if (!old && rendered.size && start >= renderedCount && !replacesPreview)
+        node.classList.add("new-message");
+      next.set(identity, { version, node });
+    }
+    for (const [id, old] of rendered)
+      if (!next.has(id)) {
+        disposeCodeBlocks(old.node);
+        releaseImages(old.node);
+        old.node.remove();
+      }
+    if (actor === "leader") streamView.committed(session.entries);
+    if (!atBottom) unread += Math.max(0, rows.length - renderedCount);
+    rendered = next;
+    setObservations(rows);
+    renderedCount = rows.length;
+    if (atBottom) scroll.scrollTop = scroll.scrollHeight;
+    showLatest();
+    refreshNav();
+    return true;
+  }
+  function setQuote(q) {
+    if (!currentKey || !q) return;
+    const d = draft();
+    (d.citations ??= []).push({ ...q, source: name(), comment: "" });
+    save();
+    showQuote(d.citations.at(-1));
+  }
+  function showQuote(editing) {
+    drawFiles();
+    const d = draft(), container = $("#quote");
+    if (d.quote) {
+      d.citations = [{ ...d.quote, source: name(), comment: "" }];
+      delete d.quote;
+      save();
+    }
+    container.replaceChildren();
+    for (const citation of d.citations || []) {
+      const card = el("details"), summary = el("summary");
+      const excerpt = el("span", "", citation.text);
+      excerpt.title = citation.source + " · " + citation.text;
+      const remove = actionIcon(el("button"), "close", "Remove citation");
+      remove.onclick = e => {
+        e.preventDefault();
+        d.citations = d.citations.filter(c => c !== citation);
+        save(); showQuote(); input.focus();
+      };
+      summary.append(excerpt, remove);
+      const comment = el("textarea");
+      comment.rows = 2;
+      comment.placeholder = "Comment…";
+      comment.setAttribute("aria-label", "Comment on " + citation.text.slice(0, 80));
+      comment.value = citation.comment;
+      comment.oninput = () => {
+        citation.comment = comment.value;
+        clearTimeout(draftTimer);
+        draftTimer = setTimeout(save, 300);
+        $(".send").disabled = busy || !canSend();
+      };
+      card.append(summary, comment);
+      card.open = editing === citation;
+      container.append(card);
+      if (card.open) comment.focus();
+    }
+    $(".send").disabled = input.disabled || busy || !canSend();
+  }
+  function showTurn(status, queue) {
+    $("#working").hidden = !isWorking(status);
+    setText($("#working span"), ({compacting:"Compacting…", retrying:"Retrying…", starting:"Starting…", cancelling:"Cancelling…"})[status] || "Working…");
+    stopButton.hidden = !stopTarget;
+    const box = $("#turn-queue");
+    box.hidden = !queue?.count;
+    const signature = queue?.count ? JSON.stringify(queue) : "";
+    if (box.dataset.signature === signature) return;
+    box.dataset.signature = signature;
+    box.querySelector("summary").textContent = queue?.count ? "Queued · " + queue.count : "";
+    const list = box.querySelector("ol");
+    list.replaceChildren();
+    for (const [key, label] of [["steering", "Steer"], ["followUp", "Follow-up"]])
+      for (const text of queue?.[key] || []) list.append(el("li", "", label + " · " + text));
+    if (queue?.count > list.children.length) list.append(el("li", "", "+" + (queue.count - list.children.length)));
+  }
+  const stopButton = $("#stop-turn");
+  stopButton.onclick = async () => {
+    if (stopButton.disabled || !stopTarget || input.disabled) return;
+    stopButton.disabled = true;
+    const turn = epoch;
+    try {
+      await command("turn.stop", stopTarget);
+      if (epoch === turn) await refresh(turn);
+    }
+    catch (e) { if (epoch === turn) notice(e.message, "error"); }
+    finally { stopButton.disabled = false; }
+  };
+  function interruptOnEscape(e) {
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || stopButton.hidden ||
+        root.querySelector("dialog[open], :popover-open") || !$("#picker").hidden ||
+        e.composedPath().some(node => node.matches?.("select, #preview, #worktree-files, #pending"))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!e.repeat) stopButton.click();
+  }
+  host.addEventListener("keydown", interruptOnEscape, { capture: true, signal });
+  function showPending() {
+    const items = session.dialogs || [],
+      native = actor === "leader" && session.nativePrompt,
+      key = JSON.stringify([items, native]);
+    if (key === dialogSignature) return;
+    dialogSignature = key;
+    const parent = $("#pending");
+    parent.replaceChildren();
+    const req = items[0];
+    if (req && actor !== "leader") {
+      const review = el("button", "", "Review in Leader");
+      review.title = req.title;
+      review.onclick = () => notifyShell("actor", "leader");
+      parent.append(review);
+      return;
+    }
+    if (!req) {
+      if (native)
+        parent.textContent =
+          (native.title || "Native prompt") + " · Respond in the Pi terminal";
+      return;
+    }
+    parent.append(
+      el("strong", "", req.title),
+      el("div", "", req.message || ""),
+    );
+    let field;
+    if (req.kind === "select") {
+      field = el("select");
+      for (const v of req.options) field.add(new Option(v, v));
+    }
+    if (req.kind === "input") {
+      field = el("input");
+      field.placeholder = req.placeholder || "";
+    }
+    if (req.kind === "editor") {
+      field = el("textarea");
+      field.rows = 4;
+      field.value = req.prefill || "";
+    }
+    if (field) {
+      field.setAttribute("aria-label", req.title);
+      parent.append(field);
+    }
+    for (const cancel of [false, true]) {
+      const b = el("button", "", cancel ? "Cancel" : "Confirm");
+      const gen = epoch;
+      b.onclick = async () => {
+        for (const control of parent.querySelectorAll("button")) control.disabled = true;
+        try {
+          await command("dialog.answer", {
+            id: req.id,
+            value: req.kind === "confirm" ? !cancel : field?.value,
+            cancelled: cancel,
+          });
+        } catch (e) {
+          if (gen === epoch) notice(e.message, "error");
+        } finally {
+          if (gen === epoch) {
+            await refresh(gen);
+            if (b.isConnected) for (const control of parent.querySelectorAll("button")) control.disabled = false;
+          }
+        }
+      };
+      parent.append(b);
+    }
+  }
+  async function readSessionState(turn, observation) {
+    try {
+      return await command("state", observation);
+    } catch (error) {
+      if (error.message !== "Project connection changed, please refresh" || turn !== epoch)
+        throw error;
+      const current = analysis ? await api("/api/projects/" + workspace.worktreeId + "/analysis") : (await api("/api/projects")).find(
+        (item) => item.id === project.id,
+      );
+      if (
+        !current?.connected ||
+        current.instance === project.instance ||
+        turn !== epoch
+      )
+        throw error;
+      Object.assign(project, current);
+      return command("state", observation);
+    }
+  }
+  async function refresh(
+    turn = epoch,
+    polling = false,
+    eventState,
+    fromEvent = false,
+  ) {
+    if (turn !== epoch) return;
+    if (refreshing) {
+      dirty = true;
+      return;
+    }
+    refreshing = true;
+    const streamRevision = streamView.revision;
+    let delay = actor === "leader" ? 12000 : 4500;
+    try {
+      const reuseState =
+        polling &&
+        actor !== "leader" &&
+        session?.ready &&
+        Date.now() - stateCheckedAt < 30000;
+      const observation = {
+        knownTranscript: transcriptVersion,
+        sharedRead: polling || fromEvent || !currentKey,
+      };
+      const [s, view] = await Promise.all([
+        eventState ??
+          (reuseState ? session : readSessionState(turn, observation)),
+        actor === "leader"
+          ? null
+          : command("actor.read", { actorId: actor, ...observation }),
+      ]);
+      if (turn !== epoch) return;
+      const unchanged =
+        (view || s).transcriptVersion === transcriptVersion &&
+        (view ? !view.rows : !s.entries);
+      if (!view && unchanged) s.entries = session?.entries;
+      if (!s.ready || !s.sessionId) throw Error("Host is connecting");
+      const catalogId = s.webCatalogId || s.sessionId;
+      if (catalogSession !== catalogId) {
+        const catalog = await command("commands");
+        if (turn !== epoch) return;
+        commandUI.updateCommands([
+          ...webCoreCommands,
+          ...(catalog || []).filter(
+            (c) => !webCoreCommands.some((b) => b.name === c.name),
+          ),
+        ]);
+        catalogSession = catalogId;
+      }
+      const idleChanged = session?.idle !== s.idle;
+      session = s;
+      if (["completed", "failed", "cancelled"].includes(view?.job?.status))
+        delay = 15000;
+      if (!reuseState) stateCheckedAt = Date.now();
+      stopTarget = (view || s).stopTarget;
+      acceptsImages = view ? view.visionAttachments : true;
+      const historySession = view ? view.job?.nativeSessionId : s.sessionId;
+      nativeHistoryQuery = historySession ? "session=" + encodeURIComponent(historySession) + (view ? "&source=pi-actor" : "") : "";
+      actorInfo = view?.actor;
+      actorUsage = view?.job?.usage;
+      const key = JSON.stringify([
+        project.id,
+        actor,
+        actor === "leader" ? s.sessionId : actor,
+      ]);
+      const switching = currentKey && currentKey !== key;
+      if (switching) liveTools.clear();
+      if (currentKey !== key) {
+        if (draftTimer) save();
+
+        currentKey = key;
+        input.value = draft().text;
+        showQuote();
+        rendered = new Map();
+        commandUI.updateScope({
+          kind: actor === "leader" ? "leader" : "actor",
+          actorId: actor,
+          label: name(),
+        });
+      }
+      input.disabled = false;
+      const prompt = actor === "leader" && takeStarter(project.id, paneId);
+      if (prompt) {
+        input.value = [input.value, prompt].filter(Boolean).join("\n");
+        input.dispatchEvent(new Event("input"));
+        input.focus();
+      }
+
+      $("#attach").disabled = false;
+      $(".send").disabled = busy || !canSend();
+      const fullName = name();
+      setText($("#crumb"), actor === "leader" ? fullName : fullName.replace(/^(pi|codex|antigravity) · /i, ""));
+      $("#crumb").title = fullName + " · Switch agent";
+      $("#crumb").setAttribute("aria-label", "Switch agent · " + fullName);
+      setText($("#projectName"), [host.layout?.contextName || workspace.name, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · "));
+      setText($("#to"), "→ " + name());
+      if (input.dataset.destination !== "Message " + fullName) {
+        input.dataset.destination = "Message " + fullName;
+        fitComposer();
+      }
+      const status = view?.needsUser && !["cancelling","cancelled"].includes(view.job?.status) ? "user" : view?.job?.status || leaderStatus(s);
+      statusLabel($("#status"), status);
+      if (actor === "leader") notifyShell("leader-status", sidebarLeaderStatus(s));
+      else if (status !== previousStatus) notifyShell("actor-status", status);
+      if (
+        previousStatus &&
+        status !== previousStatus &&
+        ["completed", "failed", "input_required", "waiting", "ready"].includes(
+          status,
+        )
+      )
+        notifyShell("attention");
+      if (previousStatus !== status) {
+        surface.dataset.activity = isWorking(status)
+          ? "running"
+          : status === "failed"
+            ? "failed"
+            : "idle";
+        if (
+          previousStatus &&
+          isWorking(previousStatus) &&
+          ["ready", "completed"].includes(status) &&
+          !matchMedia("(prefers-reduced-motion: reduce)").matches
+        )
+          surface
+            .querySelector("main > header")
+            .animate(
+              [
+                { background: "var(--primary-container)" },
+                { background: "var(--theme-header)" },
+              ],
+              { duration: 420 },
+            );
+      }
+      previousStatus = status;
+      showTurn(status, view ? view.queue : s.turn?.queue);
+      showPending();
+      const rows = view
+        ? view.rows
+        : unchanged && !pendingToolPaint && !idleChanged && !waitingForSelection
+          ? null
+          : leaderRows(s);
+      if (rows && view?.job?.status === "failed" && view.job.error) {
+        const text = String(view.job.error);
+        if (
+          !rows.some(
+            (r) => (r.isError || r.kind === "error") && r.text === text,
+          )
+        )
+          rows.push({ kind: "error", text });
+      }
+      const commit = () => {
+        if (turn !== epoch) return;
+        if (switching) {
+          disposeCodeBlocks(feed);
+          releaseImages(feed);
+          feed.replaceChildren();
+          streamView.reset();
+        }
+        if (rows && render(rows)) {
+          pendingToolPaint = false;
+          transcriptVersion = (view || s).transcriptVersion || "";
+        }
+      };
+      if (switching) await transitionSession(commit);
+      else commit();
+      if (turn !== epoch) return;
+      const banner = $("#notice");
+      if (
+        banner.dataset.source === "connection" ||
+        (banner.dataset.source === "model" &&
+          rows?.some((r) => r.error === banner.textContent))
+      )
+        notice("");
+      if (!view && !waitingForSelection && s.idle && streamRevision === streamView.revision)
+        streamView.clearPreview();
+      streamView.resume();
+      updateCommands(view);
+    } catch (e) {
+      if (turn === epoch) {
+        const connecting = bridgeStarting(e);
+        if (connecting) delay = 1000;
+        notice(connecting ? "" : e.message, connecting ? "info" : "error");
+        $("#notice").dataset.source = "connection";
+        $("#working").hidden = true;
+        $("#turn-queue").hidden = true;
+        statusLabel(
+          $("#status"),
+          connecting ? "connecting" : "connection_error",
+        );
+        input.disabled = true;
+        stopButton.hidden = true;
+        $(".send").disabled = true;
+      }
+    } finally {
+      if (turn === epoch) {
+        refreshing = false;
+        poller.cancel(paneId);
+        poller.schedule(
+          paneId,
+          project.id + "/" + actor,
+          () => refresh(turn, true),
+          delay,
+        );
+        if (dirty) {
+          dirty = false;
+          queueMicrotask(() => refresh(turn));
+        }
+      }
+    }
+  }
+  async function transitionSession(commit) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return commit();
+    if (feed.startViewTransition)
+      return feed.startViewTransition(commit).updateCallbackDone;
+    commit();
+    feed.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150 });
+  }
+  function updateCommands(view) {
+    const scope = {
+      kind: actor === "leader" ? "leader" : "actor",
+      actorId: actor,
+      label: name(),
+      busy: view ? isWorking(view.job?.status) : !session.idle,
+      nativePrompt: !view && !!session.nativePrompt,
+    };
+    const next = JSON.stringify(scope);
+    if (next !== scopeSignature) {
+      scopeSignature = next;
+      commandUI.updateScope(scope);
+    }
+    const shown =
+      actor === "leader"
+        ? session.model?.id
+        : view?.job?.model || actorInfo?.model;
+    const effort =
+      actor === "leader"
+        ? session.thinking
+        : view?.job?.thinking || actorInfo?.thinking;
+    setText($("#model"), [shown?.split("/").at(-1) || "Model", effort].filter(Boolean).join(" · ") +
+      " ⌄");
+    $("#model").disabled = false;
+    $("#model").title = "Model & thinking level";
+    const usage = actor === "leader" ? session?.usage : view?.job?.contextUsage;
+    commandUI.updateContextUsage(usage);
+  }
+  input.oninput = () => {
+    if (!currentKey) return;
+    const d = draft();
+    delete d.pending;
+    d.text = input.value;
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(save, 300);
+    $(".send").disabled = busy || !canSend();
+  };
+  let selectionFrame;
+  document.addEventListener(
+    "selectionchange",
+    () => {
+      if (!selectionFrame)
+        selectionFrame = requestAnimationFrame(updateSelection);
+    },
+    { signal },
+  );
+  function updateSelection() {
+    selectionFrame = 0;
+    if (waitingForSelection && getSelection()?.isCollapsed) {
+      waitingForSelection = false;
+      refresh();
+    }
+    streamView.resume();
+    const s = getSelection(),
+      b = $(".selection");
+    b.hidden = true;
+    if (!s.rangeCount || s.isCollapsed) return;
+    const r = s.getRangeAt(0),
+      n = r.commonAncestorContainer;
+    const body = (n.nodeType === 1 ? n : n.parentElement)?.closest(
+      "article:not(.mine) .rich[data-key], .research-event .event-detail[data-key]",
+    );
+    if (!body || body.getRootNode() !== root) return;
+    selected = { key: body.dataset.key, text: s.toString() };
+    const rect = r.getBoundingClientRect();
+    const bounds = host.getBoundingClientRect();
+    b.style.left =
+      Math.min(host.clientWidth - 86, rect.left - bounds.left) + "px";
+    b.style.top = Math.max(0, rect.top - bounds.top - 34) + "px";
+    b.hidden = false;
+  }
+  $(".selection").onpointerdown = (e) => e.preventDefault();
+  $(".selection").onclick = () => {
+    setQuote(selected);
+    getSelection().removeAllRanges();
+  };
+  const uploads = new Map();
+  function canSend() {
+    return (
+      !!currentKey &&
+      !uploads.get(currentKey) &&
+      (!!input.value.trim() || draft().citations?.some(c => c.comment.trim()) || !!draft().files?.length)
+    );
+  }
+  function drawFiles() {
+    const node = $("#attachments");
+    node.replaceChildren();
+    for (const f of draft().files || []) {
+      const chip = el("span", "attachment");
+      chip.title = f.path;
+      if (f.mime) {
+        const img = el("img");
+        img.src = imageURL(project.id, f.path);
+        img.alt = "";
+        chip.append(img);
+      }
+      chip.append(f.name);
+      const remove = actionIcon(el("button"), "close", "Remove attachment");
+      remove.title = remove.ariaLabel = "Remove " + f.name;
+      remove.onclick = () => {
+        draft().files = draft().files.filter((x) => x.id !== f.id);
+        save();
+        drawFiles();
+        $(".send").disabled = !canSend() || busy;
+      };
+      chip.append(remove);
+      node.append(chip);
+    }
+    if (uploads.get(currentKey)) node.append(el("small", "", "Uploading…"));
+  }
+  async function addFiles(files) {
+    if (!currentKey || input.disabled || !files.length) return;
+    const key = currentKey,
+      target = project.id,
+      d = draft();
+    uploads.set(key, (uploads.get(key) || 0) + 1);
+    drawFiles();
+    $(".send").disabled = true;
+    try {
+      for (const f of files) {
+        const item = await stage(target, f);
+        (d.files ??= []).push(item);
+        save();
+      }
+    } catch (e) {
+      notice(e.message, "error");
+    } finally {
+      uploads.set(key, uploads.get(key) - 1);
+      if (currentKey === key) {
+        drawFiles();
+        $(".send").disabled = busy || !canSend();
+      }
+    }
+  }
+  $("#attach").onclick = () => $("#files").click();
+  $("#files").onchange = (e) => {
+    addFiles([...e.target.files]);
+    e.target.value = "";
+  };
+  const box = $(".box");
+  box.ondragover = (e) => {
+    if (e.dataTransfer.types.includes("Files")) {
+      e.preventDefault();
+      box.classList.add("drag");
+    }
+  };
+  box.ondragleave = () => box.classList.remove("drag");
+  box.ondrop = (e) => {
+    box.classList.remove("drag");
+    if (e.dataTransfer.files.length) {
+      e.preventDefault();
+      addFiles([...e.dataTransfer.files]);
+    }
+  };
+  input.onpaste = (e) => {
+    if (e.clipboardData.files.length) {
+      e.preventDefault();
+      addFiles([...e.clipboardData.files]);
+    }
+  };
+  function fileReferences(files) {
+    return files.length
+      ? "\n\nAttachments (project paths)\n" + files.map((f) => f.path).join("\n")
+      : "";
+  }
+  async function send(deliveryCommand) {
+    if (!currentKey || input.disabled || busy || !canSend()) return;
+    const key = currentKey,
+      turn = epoch,
+      d = draft(),
+      raw = d.text.trim();
+    const files = [...(d.files || [])],
+      owner = session.sessionId;
+    let method, params;
+    if (!deliveryCommand && raw.startsWith("/")) {
+      await commandUI.submit();
+      return;
+    }
+    const snapshot = JSON.stringify([d.text, d.citations, d.files]);
+    const body = composeMessage(d.citations, deliveryCommand?.text ?? raw) + fileReferences(files);
+    const steer = deliveryCommand?.action === "steer";
+    if (actor === "leader") {
+      method = "prompt";
+      params = { message: body, behavior: steer ? "steer" : "followUp" };
+    } else {
+      method = "actor.send";
+      const answering = !deliveryCommand && ["input_required", "user"].includes(previousStatus);
+      const kind = steer ? "steer" : answering ? "reply" : "notify";
+      params = { actorId: actor, body, kind, behavior: steer ? "steer" : answering ? undefined : "followUp" };
+    }
+    const payload = JSON.stringify([method, params, session.sessionId]);
+    if (d.pending?.payload !== payload)
+      d.pending = { payload, id: crypto.randomUUID() };
+    const delivery = d.pending;
+    save();
+    busy = true;
+    $(".send").disabled = true;
+    notice("Sending…");
+    try {
+      if (acceptsImages && files.some(f => f.mime)) {
+        if (method === "actor.send") {
+          delivery.imagePaths ??= await visionAttachments(project.id, files, true);
+          params.imagePaths = delivery.imagePaths;
+          save();
+        } else params.images = await visionAttachments(project.id, files);
+        if (turn !== epoch || owner !== session.sessionId) return;
+      }
+      const result = await command(method, params, delivery.id);
+      if (turn !== epoch || currentKey !== key || owner !== session?.sessionId) return;
+      if (
+        memory.drafts[key] === d && d.pending === delivery &&
+        JSON.stringify([d.text, d.citations, d.files]) === snapshot
+      ) {
+        delete memory.drafts[key];
+        save();
+      }
+      if (turn === epoch) {
+        input.value = draft().text;
+        showQuote();
+        if (method === "prompt" && result?.status === "started") {
+          stopTarget = {actorId:"leader"};
+          stopButton.hidden = false;
+        }
+        notice(
+          method === "actor.send" && result?.id ? [result.status, result.id].filter(Boolean).join(" · ") : result?.status || "",
+          result?.status === "failed" ? "error" : "info",
+        );
+        await refresh(turn);
+      }
+    } catch (e) {
+      if (turn === epoch) notice(e.message, "error");
+    } finally {
+      if (turn === epoch) {
+        busy = false;
+        $(".send").disabled = input.disabled || !canSend();
+      }
+    }
+  }
+  $(".send").onclick = () => send();
+  input.onkeydown = (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (commandUI.handleKeydown(e)) return;
+    if (
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      !e.isComposing &&
+      e.keyCode !== 229 &&
+      !e.defaultPrevented
+    ) {
+      e.preventDefault();
+      send();
+    }
+  };
+  async function executeSlash(op) {
+    if (!currentKey || busy || input.disabled) return;
+    if (
+      (draft().files?.length || uploads.get(currentKey)) &&
+      !op.fromToolbar &&
+      op.kind !== "conversation-message" && op.action !== "tree"
+    ) {
+      notice("Send or remove attachments before running a command");
+      return;
+    }
+    if (uploads.get(currentKey)) return;
+    if (op.kind === "conversation-message") {
+      if (op.actorId !== actor) throw Error("Actor switched");
+      return send(op);
+    }
+    const turn = epoch,
+      key = currentKey,
+      old = input.value,
+      snapshot = JSON.stringify(draft()),
+      owner = session.sessionId;
+    async function finishSwitch(message, destination) {
+      const source = memory.drafts[key];
+      if (!op.fromToolbar && source?.text === old) {
+        source.text = "";
+        if (!hasDraft(source)) delete memory.drafts[key];
+        save();
+      }
+      if (turn === epoch) {
+        await refresh(turn);
+        if (destination && session?.sessionId !== destination) {
+          const ready = await waitFor(async () => {
+            if (turn !== epoch) return true;
+            await refresh(turn);
+            return session?.sessionId === destination;
+          }, { signal, events:liveEvents, interval:400, timeout:15000 });
+          if (turn !== epoch) return;
+          if (!ready) throw Error("The Host switched sessions. Refresh to reconnect this pane.");
+        }
+        notice(message);
+      }
+    }
+    async function newThroughTerminal() {
+      await command("terminal.command", {command:"/new"});
+      const switched = await waitFor(async () => {
+        if (turn !== epoch) return true;
+        try {
+          const current = await command("state", {view:"actor"});
+          return current?.ready && current.sessionId && current.sessionId !== owner;
+        } catch (error) {
+          if (!bridgeStarting(error)) throw error;
+          return false;
+        }
+      }, {signal, events:liveEvents, interval:400, timeout:30000});
+      if (turn !== epoch) return;
+      if (!switched) throw Error("The Host did not confirm a new session. Check the Pi terminal.");
+      await finishSwitch("New session started");
+    }
+    busy = true;
+    notice("");
+    $(".send").disabled = true;
+    try {
+      {
+        const commandName = op.name || op.action;
+        const arg =
+          op.kind === "semantic-action"
+            ? op.args.trim()
+            : op.command.slice(commandName.length + 1).trim();
+        if (actor !== "leader" && !isPaneCommand(commandName, arg))
+          throw Error("This Actor supports pane controls without arguments; use its model panel to configure the role.");
+        if (!session.webCatalogId && webCoreCommands.some(cmd=>cmd.name===commandName) &&
+            ["settings","login","logout","share","bug","reload","trust","scoped-models","hotkeys","changelog","export","import"].includes(commandName)) {
+          throw Error("Restart this worktree’s Host to use /"+commandName);
+        }
+        if (!session.webCatalogId && commandName === "compact") {
+          await command("terminal.command",{command:op.command});
+          await finishSwitch("Command sent");return;
+        }
+        if (op.source === "skill" || op.source === "prompt") {
+          await command("catalog.command", {command:op.command});
+        } else if (op.source === "extension" && commandName === "runtime" && (!arg || arg === "board")) {
+          notifyShell("runtime");
+        } else if (op.source === "extension" && commandName === "watch") {
+          const selector = arg.replace(/(?:^|\s)--here(?=\s|$)/g, " ").trim();
+          if (selector) {
+            const view = await command("actor.read", {actorId:selector});
+            if (turn !== epoch) return;
+            notifyShell("watch", view.actor.id);
+          } else notifyShell("watch");
+        } else if ((["model", "thinking"].includes(commandName) || (op.source === "extension" && commandName === "models")) && !arg) {
+          await showModels();
+        } else if (commandName === "model") {
+          const list = await command("models");
+          if (turn !== epoch) return;
+          const id = arg;
+          if (!id || turn !== epoch) return;
+          if (owner !== session.sessionId) throw Error("Session changed");
+          const m =
+            list.find((x) => x.provider + "/" + x.id === id) ||
+            list.find((x) => x.id === id);
+          if (!m) throw Error("Model unavailable");
+          await command("model.set", { id: m.id, provider: m.provider });
+        } else if (commandName === "thinking") {
+          const level = arg;
+          if (!level || turn !== epoch) return;
+          if (owner !== session.sessionId) throw Error("Session changed");
+          await command("thinking.set", { level });
+        } else if (commandName === "name") {
+          const result = arg ? await command("session.name", {name:arg}) : null;
+          if (turn === epoch) notice(result?.name || session.name || "Usage: /name <name>");
+        } else if (commandName === "usage" || (commandName === "session" && actor !== "leader")) {
+          if (arg) throw Error("/" + commandName + " takes no arguments");
+          await openUsage();
+        } else if (commandName === "copy") {
+          if (!lastReply) throw Error("No reply to copy");
+          if (!(await copyToClipboard(lastReply))) throw Error("Copy failed");
+          notice("Copied");
+        } else if (commandName === "tree") {
+          if (arg) throw Error("/tree takes no arguments");
+          if (input.value.trim() === "/tree") {
+            input.value = "";
+            input.dispatchEvent(new Event("input"));
+          }
+          await historyUI.open();
+          return;
+        } else if (["login","logout","reload","share","bug","compact"].includes(commandName)) {
+          if (arg && !["login","bug","compact"].includes(commandName)) throw Error("/"+commandName+" takes no arguments");
+          const valid=()=>turn===epoch && owner===session?.sessionId;
+          let params={hint:arg};
+          const {controlDialog}=await import("./session-controls.js");
+          if (["login","logout","share"].includes(commandName)) {
+            let data=await command("session.controls",{name:commandName});
+            if(!valid())return;
+            if(commandName==="login" && arg)data=data.filter(p=>p.id.toLowerCase()===arg.toLowerCase());
+            params=await controlDialog(surface,commandName,data);
+            if(!params || !valid())return;
+          }
+          if(commandName==="logout")notice((await command("session.controls",{name:commandName,change:params})).message);
+          else {
+            const {runSessionWorkflow}=await import("./session-workflow.js");
+            const result=await runSessionWorkflow(surface,command,commandName,params,valid);
+            if(!valid())return;
+            if(commandName==="reload" || commandName==="login")catalogSession=null;
+            notice(result);
+          }
+        } else if (["session","settings","trust","scoped-models","hotkeys","changelog"].includes(commandName)) {
+          if (arg) throw Error("/"+commandName+" takes no arguments");
+          if(commandName==="session" && !session.webCatalogId) {
+            notice([session.name,session.sessionId,session.model?.id].filter(Boolean).join(" · "));
+            return;
+          }
+          const {controlDialog}=await import("./session-controls.js");
+          const params = {name:commandName};
+          const data = await command("session.controls",params);
+          if (turn !== epoch || owner !== session.sessionId) return;
+          const change = await controlDialog(surface,commandName,data);
+          if (change) {
+            if (turn !== epoch || owner !== session.sessionId) throw Error("Session changed");
+            notice((await command("session.controls",{...params,change})).message);
+            if (commandName==="settings") catalogSession=null;
+          }
+        } else if (["export","import"].includes(commandName) && op.source !== "extension") {
+          const {chooseSessionFile,transferSession}=await import("./session-files.js");
+          const selected = await chooseSessionFile(surface,commandName,arg);
+          if (!selected) return;
+          if (turn !== epoch || owner !== session.sessionId) throw Error("Active session changed");
+          const result = await transferSession(project,owner,commandName,selected);
+          if (turn !== epoch) return;
+          if (commandName === "import") {
+            if (result.cancelled) { notice("Import cancelled"); return; }
+            await finishSwitch("Session imported", result.sessionId); return;
+          }
+          notice("Session exported");
+        } else if (["fork","clone","new"].includes(commandName)) {
+          if (arg) throw Error("/" + commandName + " takes no arguments");
+          if (commandName === "new" && !session.treeNavigation) return await newThroughTerminal();
+          const clone = commandName === "clone";
+          let entryId;
+          if (commandName === "fork") {
+            const choices = command("session.fork.choices").then(rows => rows.map(row => ({id:row.entryId, name:row.text})));
+            entryId = await selectSession(root, choices, null, {fork:true});
+            if (!entryId) return;
+          }
+          if (turn !== epoch || owner !== session.sessionId) throw Error("Active session changed");
+          const id = crypto.randomUUID();
+          try { await command(commandName === "new" ? "session.new" : "session.fork", {entryId, clone}, id); }
+          catch (error) {
+            // Older Hosts reuse this rejection for several pre-dispatch checks.
+            // Their terminal endpoint independently checks dialogs and drafts.
+            if (commandName === "new" && error.message === "Finish the current dialog or terminal draft first")
+              return await newThroughTerminal();
+            if (error.message !== "Native bridge disconnected") throw error;
+          }
+          let result;
+          const confirmed = await waitFor(async () => {
+            if (turn !== epoch) return true;
+            try { result = await command("session.fork.status", {id}); }
+            catch (error) { if (!bridgeStarting(error)) throw error; }
+            return result && !result.pending;
+          }, {signal, events:liveEvents, interval:400, timeout:30000});
+          if (turn !== epoch) return;
+          if (!confirmed) throw Error("Session change unconfirmed. Refresh before retrying.");
+          if (result.error) throw Error(result.error);
+          if (result.cancelled) { notice("Cancelled"); return; }
+          const targetKey = JSON.stringify([project.id, actor, result.destination]);
+          if (result.editorText && !hasDraft(memory.drafts[targetKey] || {})) {
+            memory.drafts[targetKey] = {text:result.editorText};
+            if (currentKey === targetKey) input.value = result.editorText;
+            save();
+          }
+          await finishSwitch(commandName === "new" ? "New session started" : clone ? "Session cloned" : "Session forked", result.destination);
+          return;
+        } else if (commandName === "resume") {
+          const base = "/api/projects/" + project.id;
+          const sessions = api(base + "/sessions");
+          if (turn !== epoch || session.sessionId !== owner) return;
+          const selected = await selectSession(root, sessions, owner);
+          if (!selected) return;
+          if (turn !== epoch || session.sessionId !== owner)
+            throw Error("Active session changed");
+          notice("Resuming session…");
+          await api(base + "/resume", {
+            instance: project.instance,
+            sessionId: owner,
+            target: selected,
+          });
+          await finishSwitch("Session resumed", selected);
+          return;
+        } else if (op.source === "extension") {
+          runtimeNoticePending = commandName === "runtime";
+          try {
+            await command("catalog.command", {command:op.command});
+          } catch (error) {
+            runtimeNoticePending = false;
+            throw error;
+          }
+        } else await command("terminal.command", { command: op.command });
+      }
+      if (!op.fromToolbar && turn === epoch && input.value === old && JSON.stringify(draft()) === snapshot) {
+        delete memory.drafts[key];
+        save();
+        input.value = "";
+        showQuote();
+        input.dispatchEvent(new Event("input"));
+      }
+      if (turn === epoch) await refresh(turn);
+    } catch (e) {
+      if (turn === epoch) notice(e.message, "error");
+    } finally {
+      if (turn === epoch) {
+        busy = false;
+        $(".send").disabled = input.disabled || !canSend();
+      }
+    }
+  }
+  commandUI = createCommands({
+    surface,
+    signal,
+    input,
+    picker: $("#picker"),
+    contextMeter: $("#context"),
+    execute: executeSlash,
+    onUnsupported: notice,
+    onError: (e) => notice(e.message, "error"),
+  });
+  async function showModels(focusWindow = false) {
+    if (!session) return;
+    const turn = epoch,
+      owner = session.sessionId;
+    await openModelPanel({
+      root,
+      project,
+      session,
+      role: actor === "leader" ? "leader" : actorInfo?.role || "general",
+      hostEvents: liveEvents,
+      focusWindow,
+      api,
+      command,
+      valid: () => turn === epoch && owner === session?.sessionId,
+      refresh: () => refresh(turn),
+    }).catch((e) => notice(e.message, "error"));
+  }
+  $("#model").onclick = () => showModels();
+  const openUsage = () =>
+    session &&
+    showUsage(
+      root,
+      session,
+      actor,
+      () => showModels(true),
+      actorUsage,
+      nativeHistoryQuery ? () => api("/api/projects/" + project.id + "/usage?" + nativeHistoryQuery) : null,
+    );
+  $("#context").onclick = openUsage;
+  const flushDraft = () => {
+    if (draftTimer) save();
+  };
+  window.addEventListener("pagehide", flushDraft, { signal });
+  document.addEventListener(
+    "visibilitychange",
+    () => {
+      if (document.hidden) flushDraft();
+    },
+    { signal },
+  );
+  choose({ ...workspace }, actorId).catch((error) =>
+    notice(error.message, "error"),
+  );
+  return {
+    layout,
+    handleWorkspaceEscape(event) {
+      interruptOnEscape(event);
+      historyUI.handleShortcut(event);
+    },
+    refreshRoutes,
+    openFiles: closePreview.openFiles,
+    openFile(ref) {
+      const [, path, line, end] = ref.match(/^(.*?)(?:#L(\d+)(?:-L?(\d+))?)?$/);
+      const link = el("a");
+      link.dataset.projectFile = path;
+      link.href = "#";
+      if (line) {
+        link.dataset.line = line;
+        link.dataset.lineEnd = end || line;
+      }
+      surface.append(link);
+      link.click();
+      link.remove();
+    },
+    event(type, data) {
+      liveEvents.dispatchEvent(new MessageEvent(type, { data }));
+    },
+    dispose() {
+      flushDraft();
+      epoch++;
+      poller.cancel(paneId);
+      clearTimeout(timer);
+      cancelAnimationFrame(selectionFrame);
+      observer.disconnect();
+      abort.abort();
+      closePreview.dispose();
+      streamView.dispose();
+      for (const dialog of root.querySelectorAll("dialog[open]"))
+        dialog.close();
+      releaseImages(root);
+    },
+  };
+}

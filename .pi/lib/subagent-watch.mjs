@@ -1,10 +1,11 @@
 import { openVsCodeTerminal } from "./vscode-terminal.mjs";
-import { stat } from "node:fs/promises";
+import { captureTerminalContext, launchTerminal, terminalCommand } from "./terminal-launcher.mjs";
+import { readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { CodexActivityCursor } from "./codex-activity.mjs";
-import { publicSubagentText } from "./subagent-activity.mjs";
+import { directedMessageText, publicSubagentText } from "./subagent-activity.mjs";
 import { readCodexJob, publicJobView } from "./codex-jobs.mjs";
 import { queueSubagentMessage } from "./runtime-subagents.mjs";
 import { runtimeActorRetired, readRuntimeSnapshot, resolveResearchRuntime, resolveRuntimeActor, runtimeActorBackend, runtimeActorTarget, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
@@ -16,11 +17,21 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 	stateRoot = resolve(stateRoot);
 	const runtime = await resolveResearchRuntime(cwd, { runtimeRoot: join(stateRoot, "runtime", "projects") });
 	let stamp, snapshot;
+	const openQuestions = new Map();
 	const cursors = new Map(), jobs = new Map();
 	const refresh = async () => {
 		const info = await stat(runtime.ledgerPath).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
 		const nextStamp = info ? `${info.ino}:${info.size}:${info.mtimeMs}` : "missing";
-		if (!snapshot || stamp !== nextStamp) { snapshot = await readRuntimeSnapshot(runtime); stamp = nextStamp; }
+		if (!snapshot || stamp !== nextStamp) {
+			snapshot = await readRuntimeSnapshot(runtime);
+			stamp = nextStamp;
+			openQuestions.clear();
+			for (const m of snapshot.messages) {
+				if (m.type !== "ask" || m.to !== "user" || !["queued", "delivered"].includes(m.status)) continue;
+				if (!openQuestions.has(m.from)) openQuestions.set(m.from, new Set());
+				openQuestions.get(m.from).add(m.id);
+			}
+		}
 		return snapshot;
 	};
 	const list = async () => {
@@ -28,7 +39,7 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		const latest = new Map(); for (const action of state.actions) latest.set(action.actorId, action);
 		return state.actors.filter((actor) => !runtimeActorRetired(actor) && runtimeActorBackend(actor)
 			&& (!actor.metadata?.workspaceKey || actor.metadata.workspaceKey === runtime.workspaceKey))
-			.map((actor) => ({ ...actor, action: latest.get(actor.id) }))
+			.map((actor) => ({ ...actor, action: latest.get(actor.id), needsUser: openQuestions.has(actor.id) }))
 			.sort((a, b) => Number(active(b.action?.status)) - Number(active(a.action?.status)) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
 	};
 	const read = async (selector) => {
@@ -39,13 +50,14 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		const action = actor.action;
 		const jobId = action?.externalId ?? actor.metadata?.latestJobId;
 		let job = { id: jobId, status: action?.status ?? "registered", model: actor.model, thinking: actor.thinking,
+			error: action?.status === "failed" ? publicSubagentText(action.metadata?.progress) : undefined,
 			progress: action?.metadata?.progress, result: { summary: action?.metadata?.summary }, ...action?.metadata };
 		if (backend === "codex" && jobId) {
 			const info = await stat(join(stateRoot, "codex", "jobs", jobId, "job.json")).catch(() => null);
 			const key = `${info?.size}:${info?.mtimeMs}`;
 			if (!jobs.has(jobId) || jobs.get(jobId).key !== key) {
 				const current = publicJobView(await readCodexJob(jobId, { jobRoot: join(stateRoot, "codex", "jobs"), expectedCwd: runtime.cwd,
-					expectedProjectKey: runtime.projectKey, allowLegacyLeaderJob: true, reconcile: false }));
+					expectedProjectKey: runtime.projectKey, expectedResearchBranchId: runtime.branchId, allowLegacyLeaderJob: true, reconcile: false }));
 				jobs.set(jobId, { key, job: current });
 			}
 			job = jobs.get(jobId).job;
@@ -53,14 +65,31 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		let events = [];
 		if (jobId && /^[a-zA-Z0-9-]+$/.test(jobId)) {
 			if (!cursors.has(jobId)) cursors.set(jobId, new CodexActivityCursor(join(stateRoot, backend === "codex" ? "codex/jobs" : "subagents", jobId, "events.jsonl")));
-			events = await cursors.get(jobId).poll();
+			const cursor = cursors.get(jobId);
+			events = await cursor.poll();
+			// Old journals erased the initial dispatch when its text mentioned e.g. "token".
+			// Recover only that first turn from this job's saved task, never a follow-up.
+			const initial = events.find(e => e.category === "message" && e.source === RESEARCH_LEADER_ACTOR_ID
+				&& e.turn === 1 && !e.messageId && e.text === "[protected content]");
+			if (initial && backend === "pi" && cursor.taskLookupStamp !== stamp) {
+				cursor.taskLookupStamp = stamp;
+				const stored = await readFile(join(stateRoot, "subagents", jobId, "result.json"), "utf8")
+					.then(JSON.parse).catch(() => null);
+				if (stored?.task) initial.text = directedMessageText(stored.task);
+			}
 		}
-		const messages = snapshot.messages.filter((message) => message.to === actor.id || (message.from === actor.id && message.type !== "result")).slice(-80);
-		return { actor, job, events, messages, actors, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
+		const related = snapshot.messages.filter(message => message.to === actor.id || (message.from === actor.id && message.type !== "result"));
+		const pending = related.filter(m => m.to === actor.id && m.status === "queued");
+		const preview = m => directedMessageText(m.body, m.metadata?.secret).slice(0, 200);
+		const queue = { count:pending.length, steering:pending.filter(m => m.type === "steer").slice(0,16).map(preview),
+			followUp:pending.filter(m => m.type !== "steer").slice(0,16).map(preview) };
+		const messages = related.filter((message, i) => i >= related.length - 80 || openQuestions.get(actor.id)?.has(message.id))
+			.map(message => ({ ...message, body: directedMessageText(message.body, message.metadata?.secret) }));
+		return { actor, job, events, messages, actors, queue, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
 	};
-	const send = async (actor, body, type = "notify") => {
-		if (!["notify", "reply", "ask", "steer"].includes(type)) throw new Error("Use a message, /ask, /reply, or /steer");
-		return await queueSubagentMessage(runtime, { actorId: actor.id, body, type });
+	const send = async (actor, body, type = "notify", behavior, imagePaths) => {
+		if (!["notify", "reply", "ask", "steer"].includes(type)) throw new Error("Unsupported Actor message kind");
+		return await queueSubagentMessage(runtime, { actorId: actor.id, body, type, behavior, imagePaths });
 	};
 	return { runtime, stateRoot, list, read, send };
 }
@@ -69,7 +98,8 @@ export function subagentWatchTranscript(view) {
 	const rows = [];
 	const tools = new Map();
 	for (const event of view.events) {
-		const text = publicSubagentText(event.text ?? event.summary ?? "");
+		const text = event.category === "message" && event.source === RESEARCH_LEADER_ACTOR_ID
+			? directedMessageText(event.text) : publicSubagentText(event.text ?? event.summary ?? "");
 		if (!text) continue;
 		const previous = rows.at(-1);
 		if (event.category === "tool" && event.tool) {
@@ -103,29 +133,27 @@ export function subagentWatchTranscript(view) {
 		const recipient = message.to === view.actor.id ? "agent" : message.to;
 		const kind = message.type === "notify" ? "" : ` ${message.type}`;
 		rows.push({ kind: "user", label: `${sender} → ${recipient}${kind} · ${message.status}`,
-			text: publicSubagentText(message.body), timestamp: message.queuedAt });
+			text: directedMessageText(message.body, message.metadata?.secret), timestamp: message.queuedAt });
 	}
 	return rows.sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")));
 }
 
 export function subagentWatchCommand({ launcher, cwd, stateRoot, actorId }) {
 	const args = [launcher, "watch", "--workspace", cwd, "--state-dir", stateRoot, ...(actorId ? [actorId] : [])];
-	const quote = (value) => `'${String(value).replaceAll("'", `'"'"'`)}'`;
-	return { args, command: [process.execPath, ...args].map(quote).join(" ") };
+	return { args, command: terminalCommand(process.execPath, args) };
 }
 
-export async function openSubagentTerminal(options, { platform = process.platform, environment = process.env, exec = runFile } = {}) {
+export async function openSubagentTerminal(options, dependencies = {}) {
 	const launch = subagentWatchCommand(options);
-	try {
-		if (environment.TMUX) await exec("tmux", ["new-window", "-n", "Pi subagent", "-c", options.cwd, launch.command]);
-		else if (environment.TERM_PROGRAM === "vscode" || environment.RESEARCH_PI_VSCODE_TERMINAL) {
-			return { ...await openVsCodeTerminal(options, { environment, exec, platform }), command: launch.command };
-		} else if (platform === "darwin") await exec("osascript", ["-e", 'on run argv\ntell application "Terminal"\ndo script (item 1 of argv)\nactivate\nend tell\nend run', launch.command]);
-		else await exec("x-terminal-emulator", ["-e", process.execPath, ...launch.args]);
-		return { opened: true, command: launch.command };
-	} catch (error) {
-		return { opened: false, command: launch.command, error: error.message };
-	}
+	const context = dependencies.context ?? captureTerminalContext(dependencies);
+	const exec = dependencies.exec ?? runFile;
+	return await launchTerminal({ executable: process.execPath, args: launch.args, cwd: options.cwd, title: "Pi subagent", watch: options, requestId: dependencies.requestId }, {
+		context, exec,
+		openIde: async () => await openVsCodeTerminal(options, {
+			environment: context.environment, platform: context.platform,
+			exec: (file, args, options) => exec(file, args, { ...options, env: context.environment }),
+		}),
+	});
 }
 
 export function subagentWatchLabel(actor) {

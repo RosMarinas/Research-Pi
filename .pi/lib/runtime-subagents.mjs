@@ -1,18 +1,28 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { codexWriteScopesOverlap, normalizeCodexWriteScope } from "./codex-jobs.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import { getSubagentRuntimeAdapter } from "./research-runtime-adapters.mjs";
+import { DEFAULT_WORKSTREAM_ID, normalizeWorkstreamId } from "./research-workstreams.mjs";
+import { formatSubagentScopeConstraints } from "./subagent-message.mjs";
 import {
 	appendRuntimeEvent, runtimeActorRetired, RESEARCH_LEADER_ACTOR_ID, USER_ACTOR_ID, assertRuntimeActorAttachment, createRuntimeMessage, readRuntimeSnapshot, registerSubagentRuntimeJob,
 	resolveRuntimeActor, runtimeActorBackend, settleRuntimeMessage, subagentActorId,
 } from "./research-runtime.mjs";
 
 const LIVE = new Set(["starting", "running", "input_required", "cancelling"]);
+const ALL_BACKENDS = ["codex", "pi", "antigravity"];
 const missionKey = (value) => String(value ?? "").normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+const normalizeWs = (value) => {
+	if (value === null || value === undefined) return null;
+	const raw = String(value).trim();
+	return raw ? normalizeWorkstreamId(raw, null) : null;
+};
 
 export function subagentBelongsToWorkspace(job, runtime) {
 	if (job.projectKey && job.projectKey !== runtime.projectKey) return false;
+	if ((job.branchId ?? null) !== (runtime.branchId ?? null)) return false;
 	if (job.workspaceKey) return job.workspaceKey === runtime.workspaceKey;
 	return Boolean(job.cwd && resolve(job.cwd) === resolve(runtime.cwd ?? runtime.workspaceRoot));
 }
@@ -25,16 +35,226 @@ export function selectRuntimeSubagent(jobs, input) {
 		&& missionKey(job.mission) === missionKey(input.mission)
 		&& subagentBelongsToWorkspace(job, input.runtime)
 		&& (job.researchTrackRef ?? "project:initial") === (input.researchTrackRef ?? "project:initial")
+		&& (job.workstreamId ?? DEFAULT_WORKSTREAM_ID) === (normalizeWs(input.workstreamId) ?? DEFAULT_WORKSTREAM_ID)
 		&& job.reusable !== false
 		&& (input.backend !== "codex" || LIVE.has(job.status) || job.threadId || job.status === "outcome_unknown")
 	) ?? null;
 }
 
 export function subagentTaskText(input) {
-	return [input.task ?? input.followUp,
+	const scopeText = formatSubagentScopeConstraints({
+		role: input.role ?? "executor",
+		writeScope: input.writeScope,
+		experiment: input.experiment,
+		resourceClaims: input.resourceClaims,
+	});
+	return [
+		input.task ?? input.followUp,
 		input.context ? `Context:\n${input.context}` : null,
 		input.successCriteria?.length ? `Success criteria:\n${input.successCriteria.map((item) => `- ${item}`).join("\n")}` : null,
+		scopeText || null,
 	].filter(Boolean).join("\n\n");
+}
+
+export async function assertCrossBackendWriteScope({
+	runtime,
+	snapshot,
+	role,
+	cwd,
+	writeScope,
+	excludeActorId = null,
+	excludeJobId = null,
+	listInput = {},
+}) {
+	if (String(role ?? "executor").toLowerCase() === "advisor") return [];
+	const normalizedScope = await normalizeCodexWriteScope(cwd, writeScope ?? ["."]);
+	const liveJobs = new Map();
+	const seenAdapterIds = new Set();
+	for (const candidateBackend of ALL_BACKENDS) {
+		const candidateAdapter = getSubagentRuntimeAdapter(candidateBackend);
+		if (!candidateAdapter?.list) continue;
+		const items = await Promise.resolve(candidateAdapter.list({ ...listInput, runtime, cwd })).catch(() => []);
+		for (const item of items ?? []) {
+			if (!item?.id) continue;
+			seenAdapterIds.add(item.id);
+			if (!subagentBelongsToWorkspace(item, runtime)) continue;
+			if (!LIVE.has(item.status) && item.status !== "outcome_unknown") continue;
+			const itemRole = String(item.role ?? item.mode ?? "executor").toLowerCase();
+			if (itemRole === "advisor") continue;
+			liveJobs.set(item.id, {
+				id: item.id,
+				actorId: item.actorId ?? null,
+				backend: String(item.backend ?? candidateBackend).toLowerCase(),
+				role: itemRole,
+				status: item.status,
+				writeScope: Array.isArray(item.writeScope) && item.writeScope.length > 0 ? item.writeScope : ["."],
+			});
+		}
+	}
+	const actorsById = new Map((snapshot?.actors ?? []).map((actor) => [actor.id, actor]));
+	for (const action of snapshot?.actions ?? []) {
+		if (action.kind !== "subagent" || !action.externalId) continue;
+		if (seenAdapterIds.has(action.externalId)) continue;
+		if (!LIVE.has(action.status) && action.status !== "outcome_unknown") continue;
+		const actor = actorsById.get(action.actorId);
+		const actionWorkspaceKey = action.metadata?.workspaceKey ?? actor?.metadata?.workspaceKey ?? null;
+		const actionCwd = action.metadata?.cwd ?? actor?.metadata?.cwd ?? null;
+		if (!subagentBelongsToWorkspace({
+			projectKey: runtime.projectKey,
+			branchId: action.metadata?.branchId ?? actor?.metadata?.branchId ?? null,
+			workspaceKey: actionWorkspaceKey,
+			cwd: actionCwd,
+		}, runtime)) continue;
+		const itemRole = String(action.metadata?.role ?? action.metadata?.mode ?? actor?.role ?? "executor").toLowerCase();
+		if (itemRole === "advisor") continue;
+		liveJobs.set(action.externalId, {
+			id: action.externalId,
+			actorId: action.actorId ?? null,
+			backend: String(action.metadata?.backend ?? actor?.backend ?? "codex").toLowerCase(),
+			role: itemRole,
+			status: action.status,
+			writeScope: Array.isArray(action.metadata?.writeScope) && action.metadata.writeScope.length > 0
+				? action.metadata.writeScope
+				: Array.isArray(actor?.metadata?.writeScope) && actor.metadata.writeScope.length > 0
+					? actor.metadata.writeScope
+					: ["."],
+		});
+	}
+	for (const active of liveJobs.values()) {
+		if (excludeJobId && active.id === excludeJobId) continue;
+		if (excludeActorId && active.actorId === excludeActorId) continue;
+		if (!codexWriteScopesOverlap(normalizedScope, active.writeScope)) continue;
+		if (active.status === "outcome_unknown") {
+			throw new Error(`Subagent ${active.backend}/${active.role} (${active.id}) may have changed an overlapping scope in ${cwd}, but its outcome is unknown. Inspect Git and external run state, then reconcile before reusing that scope.`);
+		}
+		throw new Error(`Subagent ${active.backend}/${active.role} (${active.id}) is already writing an overlapping scope in ${cwd}: ${JSON.stringify(active.writeScope)}. Assign disjoint writeScope paths or wait for that job.`);
+	}
+	return normalizedScope;
+}
+
+export function listRuntimeMissions({
+	runtime,
+	snapshot = null,
+	codexMissions = [],
+	processJobs = [],
+	backend = null,
+} = {}) {
+	const filterBackend = backend ? String(backend).toLowerCase() : null;
+	const grouped = new Map();
+	const upsert = (entry) => {
+		const entryBackend = String(entry.backend ?? "codex").toLowerCase();
+		if (filterBackend && entryBackend !== filterBackend) return;
+		const role = String(entry.role ?? entry.mode ?? "executor").toLowerCase();
+		const label = entry.mission ?? null;
+		const trackRef = entry.researchTrackRef ?? "project:initial";
+		const key = `${entryBackend}|${role}|${trackRef}|${label ? missionKey(label) : `__standalone__:${entry.latestJobId}`}`;
+		const existing = grouped.get(key);
+		if (!existing) {
+			grouped.set(key, {
+				backend: entryBackend,
+				mission: label,
+				role,
+				mode: entry.mode ?? role,
+				status: entry.status ?? "unknown",
+				researchTrackRef: trackRef,
+				latestJobId: entry.latestJobId,
+				actorId: entry.actorId ?? null,
+				jobCount: entry.jobCount ?? 1,
+				reusable: Boolean(entry.reusable),
+				writeScope: Array.isArray(entry.writeScope) ? entry.writeScope : null,
+				updatedAt: entry.updatedAt ?? "",
+				seenJobIds: new Set(entry.latestJobId ? [entry.latestJobId] : []),
+			});
+			return;
+		}
+		if (entry.latestJobId && !existing.seenJobIds.has(entry.latestJobId)) {
+			existing.seenJobIds.add(entry.latestJobId);
+			existing.jobCount = Math.max(existing.jobCount + 1, entry.jobCount ?? 1);
+		}
+		if (String(entry.updatedAt ?? "") >= String(existing.updatedAt ?? "")) {
+			existing.status = entry.status ?? existing.status;
+			existing.latestJobId = entry.latestJobId ?? existing.latestJobId;
+			existing.actorId = entry.actorId ?? existing.actorId;
+			existing.reusable = Boolean(entry.reusable);
+			existing.writeScope = Array.isArray(entry.writeScope) ? entry.writeScope : existing.writeScope;
+			existing.updatedAt = entry.updatedAt ?? existing.updatedAt;
+		}
+	};
+
+	for (const mission of codexMissions ?? []) {
+		upsert({
+			backend: "codex",
+			mission: mission.mission ?? null,
+			role: mission.role ?? mission.mode ?? "executor",
+			mode: mission.mode ?? mission.role ?? "executor",
+			status: mission.status,
+			researchTrackRef: mission.researchTrackRef ?? "project:initial",
+			latestJobId: mission.latestJobId,
+			actorId: mission.actorId ?? null,
+			jobCount: mission.jobCount ?? 1,
+			reusable: Boolean(mission.reusable),
+			writeScope: mission.writeScope ?? null,
+			updatedAt: mission.updatedAt ?? mission.createdAt ?? "",
+		});
+	}
+
+	const liveJobIds = new Set();
+	for (const job of processJobs ?? []) {
+		if (!job?.id) continue;
+		if (runtime && !subagentBelongsToWorkspace(job, runtime)) continue;
+		liveJobIds.add(job.id);
+		upsert({
+			backend: job.backend ?? "pi",
+			mission: job.mission ?? null,
+			role: job.role ?? job.mode ?? "general",
+			mode: job.mode ?? job.role ?? "general",
+			status: job.status,
+			researchTrackRef: job.researchTrackRef ?? "project:initial",
+			latestJobId: job.id,
+			actorId: job.actorId ?? null,
+			jobCount: 1,
+			reusable: job.reusable !== false,
+			writeScope: job.writeScope ?? null,
+			updatedAt: job.finishedAt ?? job.startedAt ?? job.createdAt ?? "",
+		});
+	}
+
+	const actorsById = new Map((snapshot?.actors ?? []).map((actor) => [actor.id, actor]));
+	for (const action of snapshot?.actions ?? []) {
+		if (action.kind !== "subagent" || !action.externalId || liveJobIds.has(action.externalId)) continue;
+		const actor = actorsById.get(action.actorId);
+		const entryBackend = String(action.metadata?.backend ?? actor?.backend ?? "codex").toLowerCase();
+		if (entryBackend === "codex") continue;
+		if (runtime && !subagentBelongsToWorkspace({
+			projectKey: runtime.projectKey,
+			branchId: action.metadata?.branchId ?? actor?.metadata?.branchId ?? null,
+			workspaceKey: action.metadata?.workspaceKey ?? actor?.metadata?.workspaceKey ?? null,
+			cwd: action.metadata?.cwd ?? actor?.metadata?.cwd ?? null,
+		}, runtime)) continue;
+		upsert({
+			backend: entryBackend,
+			mission: actor?.metadata?.mission ?? null,
+			role: action.metadata?.role ?? actor?.role ?? "general",
+			mode: action.metadata?.mode ?? actor?.role ?? "general",
+			status: action.status,
+			researchTrackRef: action.trackRef ?? actor?.metadata?.researchTrackRef ?? "project:initial",
+			latestJobId: action.externalId,
+			actorId: action.actorId ?? null,
+			jobCount: 1,
+			reusable: !runtimeActorRetired(actor) && ["warm", "cold"].includes(String(action.metadata?.residency ?? actor?.metadata?.residency ?? "")),
+			writeScope: action.metadata?.writeScope ?? actor?.metadata?.writeScope ?? null,
+			updatedAt: action.updatedAt ?? action.createdAt ?? "",
+		});
+	}
+
+	return [...grouped.values()]
+		.sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
+		.map(({ seenJobIds: _seen, ...mission }) => mission);
+}
+
+function hasActiveTurn(backend, status) {
+	// Antigravity reports WAITING as a final result and exits that turn.
+	return LIVE.has(status) && !(backend === "antigravity" && status === "input_required");
 }
 
 export async function queueSubagentMessage(runtime, input) {
@@ -44,9 +264,17 @@ export async function queueSubagentMessage(runtime, input) {
 	if (actor.metadata?.workspaceKey && actor.metadata.workspaceKey !== runtime.workspaceKey) {
 		throw new Error("This subagent belongs to another workspace");
 	}
+	if (input.type === "steer" && runtimeActorBackend(actor) === "antigravity" &&
+		hasActiveTurn("antigravity", snapshot.actions.findLast(action => action.actorId === actor.id)?.status))
+		throw new Error("Antigravity cannot steer an active task. Use /squeue to send after it finishes.");
+	const matchingAction = (input.jobId && snapshot.actions.find((action) => action.externalId === input.jobId))
+		?? [...snapshot.actions].reverse().find((action) => action.actorId === actor.id && action.workstreamId);
+	const workstreamId = normalizeWs(input.workstreamId ?? actor.metadata?.workstreamId ?? matchingAction?.workstreamId ?? null);
 	return await createRuntimeMessage(runtime, {
 		from: input.from ?? USER_ACTOR_ID, to: actor.id, type: input.type ?? "notify", body: input.body,
-		metadata: { workspaceKey: runtime.workspaceKey, jobId: input.jobId ?? null, requestId: input.requestId ?? null,
+		...(workstreamId ? { workstreamId } : {}),
+		metadata: { ...(input.imagePaths?.length ? {imagePaths:input.imagePaths} : {}), ...(input.behavior === "followUp" ? {afterTurn:true} : {}), workspaceKey: runtime.workspaceKey, jobId: input.jobId ?? null, requestId: input.requestId ?? null,
+			...(workstreamId ? { workstreamId } : {}),
 			...(input.answers ? { answers: input.answers } : {}), preempt: input.preempt === true },
 	});
 }
@@ -54,8 +282,8 @@ export async function queueSubagentMessage(runtime, input) {
 // Slash commands, model tools, and independent terminals use the same receipt
 // and adapter path. A per-message lock prevents two observers delivering twice.
 export async function deliverSubagentMessage(runtime, message, ctx) {
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
-	return await withOwnerFileLock(join(runtime.projectDir, `${message.id}.delivery.lock`), async () => {
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
+	return await withOwnerFileLock(join(runtime.scopeDir ?? runtime.projectDir, `${message.id}.delivery.lock`), async () => {
 		await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: ctx.sessionManager.getSessionId() });
 		const snapshot = await readRuntimeSnapshot(runtime);
 		const current = snapshot.messages.find((item) => item.id === message.id);
@@ -74,14 +302,17 @@ export async function deliverSubagentMessage(runtime, message, ctx) {
 		// Different messages for one Actor must not both resume the same terminal
 		// turn. Keep per-message receipts, and serialize backend turn decisions.
 		const actorLock = `${Buffer.from(actor.id).toString("hex")}.actor-delivery.lock`;
-		const receipt = await withOwnerFileLock(join(runtime.projectDir, actorLock), async () => {
+		const receipt = await withOwnerFileLock(join(runtime.scopeDir ?? runtime.projectDir, actorLock), async () => {
 			await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: ctx.sessionManager.getSessionId() });
-			if (runtimeActorRetired((await readRuntimeSnapshot(runtime)).actors.find((item) => item.id === actor.id))) return { status: "superseded", detail: "Actor retired" };
+			const latest = await readRuntimeSnapshot(runtime);
+			if (runtimeActorRetired(latest.actors.find((item) => item.id === actor.id))) return { status: "superseded", detail: "Actor retired" };
+			if (current.metadata?.afterTurn && hasActiveTurn(runtimeActorBackend(actor), latest.actions.findLast(a => a.actorId === actor.id)?.status))
+				return { status:"queued", detail:"Waiting for the current Actor turn" };
 			return await adapter.dispatch({ runtime, actor, message: current, ctx,
 				jobId: current.metadata?.jobId ?? undefined, preempt: current.metadata?.preempt === true });
 		});
 		if (receipt.status === "delivered" || receipt.status === "superseded") {
-			await settleRuntimeMessage(runtime, current.id, receipt.status, { actorId: actor.id });
+			await settleRuntimeMessage(runtime, current.id, receipt.status, { actorId: actor.id, ...(receipt.status === "superseded" ? { reason: receipt.detail } : {}) });
 		}
 		return { ...receipt, settledByDelivery: true };
 	});
@@ -108,8 +339,8 @@ export async function dispatchRuntimeSubagent(input) {
 	const { runtime, backend, ctx } = input;
 	const adapter = getSubagentRuntimeAdapter(backend);
 	if (!adapter?.start) throw new Error(`${backend} subagent adapter is not loaded`);
-	await mkdir(runtime.projectDir, { recursive: true, mode: 0o700 });
-	return await withOwnerFileLock(join(runtime.projectDir, "subagent-dispatch.lock"), async () => {
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
+	return await withOwnerFileLock(join(runtime.scopeDir ?? runtime.projectDir, "subagent-dispatch.lock"), async () => {
 		if (input.leaderSessionId) await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: input.leaderSessionId });
 		const snapshot = await readRuntimeSnapshot(runtime);
 		const retired = new Set(snapshot.actors.filter(runtimeActorRetired).map((actor) => actor.id));
@@ -125,39 +356,71 @@ export async function dispatchRuntimeSubagent(input) {
 			if ((input.model && input.model !== previous.model) || (input.thinking && input.thinking !== (previous.thinking ?? previous.reasoningEffort))) {
 				throw new Error("The subagent is running; keep its settings or start a fresh context with reuse=never");
 			}
-			await registerSubagentRuntimeJob(runtime, previous);
+			const workstreamId = normalizeWs(previous.workstreamId ?? input.workstreamId);
+			await registerSubagentRuntimeJob(runtime, workstreamId && !previous.workstreamId ? { ...previous, workstreamId } : previous);
 			const message = await queueSubagentMessage(runtime, {
 				actorId: previous.actorId, jobId: previous.id, from: RESEARCH_LEADER_ACTOR_ID,
 				type: "notify", body: subagentTaskText(input),
+				...(workstreamId ? { workstreamId } : {}),
 			});
 			const receipt = await deliverSubagentMessage(runtime, message, ctx);
 			return { job: await adapter.status({ ...input, jobId: previous.id }), reused: true, receipt: receipt.detail };
 		}
 		if (previous) {
-			const job = await adapter.resume({ ...input, jobId: previous.id, previous, followUp: input.followUp ?? input.task });
-			await registerSubagentRuntimeJob(runtime, job);
+			const previousRole = previous.role ?? previous.mode ?? input.role ?? "executor";
+			const effectiveWriteScope = await assertCrossBackendWriteScope({
+				runtime,
+				snapshot,
+				role: previousRole,
+				cwd: input.cwd,
+				writeScope: input.writeScope ?? previous.writeScope,
+				excludeActorId: previous.actorId,
+				excludeJobId: previous.id,
+				listInput: input,
+			});
+			const workstreamId = normalizeWs(previous.workstreamId ?? input.workstreamId);
+			const job = await adapter.resume({
+				...input,
+				writeScope: effectiveWriteScope,
+				jobId: previous.id,
+				previous,
+				followUp: input.followUp ?? input.task,
+				...(workstreamId ? { workstreamId } : {}),
+			});
+			await registerSubagentRuntimeJob(runtime, workstreamId && !job.workstreamId ? { ...job, workstreamId } : job);
 			return { job, reused: true, receipt: `Continued ${backend} Actor ${previous.actorId}` };
 		}
 		const role = input.role ?? "executor";
+		const effectiveWriteScope = await assertCrossBackendWriteScope({
+			runtime,
+			snapshot,
+			role,
+			cwd: input.cwd,
+			writeScope: input.writeScope,
+			listInput: input,
+		});
 		const actorId = subagentActorId({ backend, role, jobId: `actor-${randomUUID().replaceAll("-", "").slice(0, 16)}` });
+		const workstreamId = normalizeWs(input.workstreamId);
 		const job = await adapter.start({ ...input, role, actorId,
+			writeScope: effectiveWriteScope,
+			...(workstreamId ? { workstreamId } : {}),
 			model: input.model ?? input.defaults.model, thinking: input.thinking ?? input.defaults.thinking,
 			serviceTier: input.serviceTier ?? input.defaults.speed });
-		await registerSubagentRuntimeJob(runtime, job);
+		await registerSubagentRuntimeJob(runtime, workstreamId && !job.workstreamId ? { ...job, workstreamId } : job);
 		return { job, reused: false, receipt: `Started ${backend} Actor ${actorId}` };
 	});
 }
 
 // Retirement ends participation, not the recorded outcome of the last turn.
 export async function retireRuntimeSubagent({ runtime, jobId, leaderSessionId, ctx }) {
-	return await withOwnerFileLock(join(runtime.projectDir, "subagent-dispatch.lock"), async () => {
+	return await withOwnerFileLock(join(runtime.scopeDir ?? runtime.projectDir, "subagent-dispatch.lock"), async () => {
 		await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: leaderSessionId });
 		const snapshot = await readRuntimeSnapshot(runtime);
 		const actor = snapshot.actors.find((item) => item.metadata?.latestJobId === jobId);
 		if (!actor || !runtimeActorBackend(actor)) throw new Error("Unknown subagent job");
 		if (actor.metadata?.workspaceKey && actor.metadata.workspaceKey !== runtime.workspaceKey) throw new Error("Actor belongs to another workspace");
 		const lock = `${Buffer.from(actor.id).toString("hex")}.actor-delivery.lock`;
-		return await withOwnerFileLock(join(runtime.projectDir, lock), async () => {
+		return await withOwnerFileLock(join(runtime.scopeDir ?? runtime.projectDir, lock), async () => {
 			await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: leaderSessionId });
 			const state = await readRuntimeSnapshot(runtime);
 			const current = state.actors.find((item) => item.id === actor.id);

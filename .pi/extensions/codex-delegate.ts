@@ -1,3 +1,4 @@
+import { subagentBelongsToWorkspace } from "../lib/runtime-subagents.mjs";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -35,6 +36,7 @@ import {
 	RESEARCH_LEADER_ACTOR_ID,
 	RUNTIME_MESSAGE_KIND,
 	assertRuntimeActorAttachment,
+	acknowledgeDirectSubagentTerminalResult,
 	codexActorId,
 	consumeRuntimeMessagesForAttachment,
 	readRuntimeSnapshot,
@@ -54,7 +56,8 @@ import {
 	subagentModelCard,
 	subagentResultSection,
 } from "../lib/subagent-message.mjs";
-import { retireRuntimeSubagent, dispatchRuntimeSubagent, queueSubagentMessage, deliverSubagentMessage } from "../lib/runtime-subagents.mjs";
+import { listRuntimeMissions, retireRuntimeSubagent, dispatchRuntimeSubagent, queueSubagentMessage, deliverSubagentMessage } from "../lib/runtime-subagents.mjs";
+import { resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
 
 // A mailbox jobId identifies the turn observed by the sender, not necessarily
 // the current turn of a durable Actor. Only follow actual continuation links.
@@ -218,9 +221,11 @@ const ParamsSchema = Type.Object({
 		Type.String({ description: "Concise plain-text answer for action=respond. State the decision and necessary reason. Never put credentials or secrets here.", minLength: 1, maxLength: 2_000 }),
 	),
 	answers: Type.Optional(
-		Type.Record(Type.String(), Type.Array(Type.String({ maxLength: 1_000 }), { maxItems: 8 }), {
+		// ACP's MCP bridge rejects patternProperties and otherwise omits this entire tool.
+		Type.Unsafe<Record<string, string[]>>(Type.Object({}, {
+			additionalProperties: Type.Array(Type.String({ maxLength: 1_000 }), { maxItems: 8 }),
 			description: "Optional request_user_input answers keyed by question id",
-		}),
+		})),
 	),
 	message: Type.Optional(
 		Type.String({ description: "One concise participant instruction for action=steer. State the changed fact or required action; do not copy context already owned by the job.", minLength: 1, maxLength: 2_000 }),
@@ -272,6 +277,7 @@ function inferBackend(jobId: string | undefined, requested: string | undefined, 
 const ACTIVE_JOB_STATUSES = new Set(["starting", "running", "cancelling"]);
 
 function jobActivityText(job: any): string {
+	if (ACTIVE_JOB_STATUSES.has(job.status) && job.workerResponsive === false) return "worker heartbeat delayed; retaining the existing job";
 	if (job.currentActivity?.summary) return `now: ${boundedProgress(job.currentActivity.summary)}`;
 	if (job.lastActivity?.summary) return `last: ${boundedProgress(job.lastActivity.summary)}`;
 	const progress = boundedProgress(job.progress);
@@ -380,13 +386,14 @@ function codexResultCounts(result: any): string {
 	].filter(Boolean).join(" · ");
 }
 
-function formatMissions(missions: Awaited<ReturnType<typeof listCodexMissions>>): string {
-	if (missions.length === 0) return "No Codex missions exist in the current project workspace.";
+function formatMissions(missions: Array<Record<string, any>>): string {
+	if (missions.length === 0) return "No subagent missions exist in the current project workspace.";
 	return [
-		"Codex Actor missions in the current project workspace:",
+		"Subagent Actor missions in the current project workspace:",
 		...missions.map((mission) => {
 			const label = mission.mission ?? "(unlabelled standalone jobs)";
-			return `- ${label} · ${(mission as any).role ?? mission.mode} · ${mission.status} · track=${mission.researchTrackRef} · ${mission.latestJobId} · ${mission.jobCount} job${mission.jobCount === 1 ? "" : "s"}${mission.reusable ? " · resumable" : ""}`;
+			const backend = mission.backend ?? "codex";
+			return `- ${label} · ${backend}/${mission.role ?? mission.mode} · ${mission.status} · track=${mission.researchTrackRef} · ${mission.latestJobId} · ${mission.jobCount} job${mission.jobCount === 1 ? "" : "s"}${mission.reusable ? " · resumable" : ""}`;
 		}),
 	].join("\n");
 }
@@ -397,6 +404,7 @@ const TERMINAL_JOB_STATUSES = new Set(["completed", "failed", "cancelled", "outc
 
 type CodexRecoveryScope = {
 	projectKey: string;
+	branchId?: string | null;
 	leaderActorId: string;
 	leaderSessionId: string;
 	branchEntryIds: Set<string>;
@@ -404,7 +412,7 @@ type CodexRecoveryScope = {
 
 export function codexJobVisibleForRecovery(job: CodexJobView, scope: CodexRecoveryScope): boolean {
 	if (job.leaderActorId) {
-		return job.projectKey === scope.projectKey && job.leaderActorId === scope.leaderActorId;
+		return job.projectKey === scope.projectKey && (job.branchId ?? null) === (scope.branchId ?? null) && job.leaderActorId === scope.leaderActorId;
 	}
 	return job.leaderSessionId === scope.leaderSessionId
 		&& Boolean(job.leaderBranchAnchorId && scope.branchEntryIds.has(job.leaderBranchAnchorId));
@@ -443,6 +451,8 @@ async function leaderScope(ctx: ExtensionContext, options: { requireAttached?: b
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const track = runtimeResearchTrack(snapshot);
 	const leaderSessionId = ctx.sessionManager.getSessionId();
+	const branchEntries = ctx.sessionManager.getBranch?.() ?? [];
+	const workstreamId = resolveSessionWorkstream(branchEntries);
 	const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, leaderSessionId);
 	if (options.requireAttached && !attachment) {
 		throw new Error("This Pi Session is no longer the Leader Session; stop this run or explicitly take over before changing Codex work.");
@@ -450,15 +460,17 @@ async function leaderScope(ctx: ExtensionContext, options: { requireAttached?: b
 	return {
 		runtime,
 		projectKey: runtime.projectKey,
+		branchId: runtime.branchId,
 		projectRevision: snapshot.revision,
 		researchTrackRef: track.ref,
 		researchTrackLabel: track.label,
+		workstreamId,
 		leaderActorId: RESEARCH_LEADER_ACTOR_ID,
 		leaderSessionId,
 		attachmentEpoch: attachment?.epoch ?? null,
 		leaderBranchAnchorId: ctx.sessionManager.getLeafId(),
-		branchEntryIds: new Set(ctx.sessionManager.getBranch().map((entry) => entry.id)),
-		inheritancePolicy: runtimeSessionInheritancePolicy(ctx.sessionManager.getBranch(), snapshot, leaderSessionId),
+		branchEntryIds: new Set(branchEntries.map((entry) => entry.id)),
+		inheritancePolicy: runtimeSessionInheritancePolicy(branchEntries, snapshot, leaderSessionId),
 	};
 }
 
@@ -477,13 +489,14 @@ function projectJobManagementScope(ctx: ExtensionContext, scope: Awaited<ReturnT
 	return {
 		expectedCwd: ctx.cwd,
 		expectedProjectKey: scope.projectKey,
+		expectedResearchBranchId: scope.branchId,
 		expectedLeaderActorId: scope.leaderActorId,
 	};
 }
 
 async function jobManagementScope(ctx: ExtensionContext, jobId: string) {
 	const scope = await leaderScope(ctx);
-	const job = await readCodexJob(jobId, { expectedCwd: ctx.cwd });
+	const job = await readCodexJob(jobId, { expectedCwd: ctx.cwd, expectedResearchBranchId: scope.branchId, reconcile: false });
 	if (job.leaderActorId) return projectJobManagementScope(ctx, scope);
 	return {
 		expectedCwd: ctx.cwd,
@@ -495,7 +508,7 @@ async function jobManagementScope(ctx: ExtensionContext, jobId: string) {
 async function listOwnedCodexJobs(ctx: ExtensionContext) {
 	const scope = await leaderScope(ctx);
 	const [projectJobs, legacyJobs] = await Promise.all([
-		listCodexJobs({ cwd: ctx.cwd, projectKey: scope.projectKey, leaderActorId: scope.leaderActorId }),
+		listCodexJobs({ cwd: ctx.cwd, projectKey: scope.projectKey, branchId: scope.branchId, leaderActorId: scope.leaderActorId }),
 		listCodexJobs({ cwd: ctx.cwd, leaderSessionId: scope.leaderSessionId, branchEntryIds: scope.branchEntryIds, legacyOnly: true }),
 	]);
 	return [...new Map([...projectJobs, ...legacyJobs].map((job) => [job.id, job])).values()];
@@ -504,7 +517,7 @@ async function listOwnedCodexJobs(ctx: ExtensionContext) {
 async function listRestorableCodexJobs(ctx: ExtensionContext) {
 	const scope = await leaderScope(ctx);
 	const [projectJobs, legacyJobs] = await Promise.all([
-		listCodexJobs({ cwd: ctx.cwd, projectKey: scope.projectKey, leaderActorId: scope.leaderActorId }),
+		listCodexJobs({ cwd: ctx.cwd, projectKey: scope.projectKey, branchId: scope.branchId, leaderActorId: scope.leaderActorId }),
 		// Startup recovery indexes all legacy jobs owned by this Pi Session once.
 		// Branch visibility is applied after reading so tree navigation can switch
 		// legacy live monitors from memory without another directory scan.
@@ -519,10 +532,26 @@ async function listRestorableCodexJobs(ctx: ExtensionContext) {
 async function listOwnedCodexMissions(ctx: ExtensionContext) {
 	const scope = await leaderScope(ctx);
 	const [projectMissions, legacyMissions] = await Promise.all([
-		listCodexMissions({ cwd: ctx.cwd, projectKey: scope.projectKey, leaderActorId: scope.leaderActorId }),
+		listCodexMissions({ cwd: ctx.cwd, projectKey: scope.projectKey, branchId: scope.branchId, leaderActorId: scope.leaderActorId }),
 		listCodexMissions({ cwd: ctx.cwd, leaderSessionId: scope.leaderSessionId, branchEntryIds: scope.branchEntryIds, legacyOnly: true }),
 	]);
 	return [...projectMissions, ...legacyMissions];
+}
+
+async function listAllOwnedMissions(ctx: ExtensionContext, backendFilter?: string | null) {
+	const scope = await leaderScope(ctx);
+	const [codexMissions, snapshot] = await Promise.all([
+		listOwnedCodexMissions(ctx),
+		readRuntimeSnapshot(scope.runtime),
+	]);
+	const processJobs = ["pi", "antigravity"].flatMap((candidate) => getSubagentRuntimeAdapter(candidate)?.list?.() ?? []);
+	return listRuntimeMissions({
+		runtime: scope.runtime,
+		snapshot,
+		codexMissions,
+		processJobs,
+		backend: backendFilter ?? null,
+	});
 }
 
 export function formatCodexStatus(job: CodexJobView, activeCount = 1): string {
@@ -595,14 +624,7 @@ export async function acknowledgeDirectCodexTerminalResult({
 	sessionId: string;
 	attachmentEpoch: string;
 }) {
-	if (!TERMINAL_JOB_STATUSES.has(job.status)) return null;
-	const message = await recordCodexRuntimeEvent(runtime, job);
-	if (!message) return null;
-	return (await consumeRuntimeMessagesForAttachment(runtime, [message.id], {
-		sessionId,
-		actorId: RESEARCH_LEADER_ACTOR_ID,
-		attachmentEpoch,
-	}))[0];
+	return await acknowledgeDirectSubagentTerminalResult({ runtime, job: { ...job, backend: "codex" }, sessionId, attachmentEpoch });
 }
 
 export default function codexDelegateExtension(pi: ExtensionAPI) {
@@ -1010,14 +1032,23 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 	};
 
 	registerSubagentRuntimeAdapter("codex", {
+		cancel: async ({ jobId, ctx }) => {
+			const owner = await leaderScope(ctx, { requireAttached:true });
+			const check = await jobManagementScope(ctx, jobId);
+			const job = publicJobView(await withCurrentLeader(owner, () => cancelCodexJob(jobId, check)));
+			await registerCodexRuntimeJob(owner.runtime, job);
+			rememberJob(job, ctx);
+			return job;
+		},
 		list: async ({ ctx }) => {
 			const owner = await leaderScope(ctx);
-			return await listCodexJobs({ cwd: ctx.cwd, projectKey: owner.projectKey, leaderActorId: owner.leaderActorId });
+			return await listCodexJobs({ cwd: ctx.cwd, projectKey: owner.projectKey, branchId: owner.branchId, leaderActorId: owner.leaderActorId });
 		},
 		status: async ({ jobId, ctx }) => publicJobView(await readCodexJob(jobId, await jobManagementScope(ctx, jobId))),
 		start: async (input) => {
 			const owner = await leaderScope(input.ctx, { requireAttached: true });
 			return publicJobView(await withCurrentLeader(owner, () => startCodexJob({ ...input,
+				workstreamId: input.workstreamId ?? owner.workstreamId,
 				mode: input.role === "advisor" ? "advisor" : "executor", reasoningEffort: input.thinking,
 			})));
 		},
@@ -1025,6 +1056,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			const owner = await leaderScope(input.ctx, { requireAttached: true });
 			const scope = await jobManagementScope(input.ctx, input.jobId);
 			return publicJobView(await withCurrentLeader(owner, () => resumeCodexJob(input.jobId, { ...input, ...scope,
+				workstreamId: input.workstreamId ?? owner.workstreamId,
 				reasoningEffort: input.thinking,
 			})));
 		},
@@ -1033,13 +1065,17 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			const jobs = await listCodexJobs({
 				cwd: ctx.cwd,
 				projectKey: owner.projectKey,
+				branchId: owner.branchId,
 				leaderActorId: owner.leaderActorId,
 				actorId: actor.id,
 			});
 			const latest = selectCodexMailboxJob(jobs, jobId, message.metadata?.requestId);
 			if (!latest) return { status: "queued", detail: `${actor.label} has no resumable Codex thread yet` };
+			if (latest.status === "outcome_unknown") return { status: "queued", detail: "Worker outcome needs reconciliation; message retained without resuming" };
+			if (!TERMINAL_JOB_STATUSES.has(latest.status) && latest.workerResponsive === false) return { status: "queued", detail: "Worker heartbeat is temporarily unavailable; message retained for recovery" };
 			const ownerCheck = projectJobManagementScope(ctx, owner);
 			const live = !TERMINAL_JOB_STATUSES.has(latest.status);
+			if (live && message.metadata?.afterTurn) return { status: "queued", detail: "Waiting for the current Codex turn" };
 			const instruction = runtimeMessageText(message, (await readRuntimeSnapshot(runtime)).actors);
 			let nextJob = latest;
 			if (message.metadata?.requestId && (!live || message.metadata.requestId !== latest.pendingRequest?.id)) {
@@ -1057,7 +1093,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				nextJob = queued.job;
 				await consumeCodexRequestMessages(owner.runtime, requestId, ctx, owner.attachmentEpoch);
 			} else if (live && !preempt) {
-				const queued = await withCurrentLeader(owner, () => steerCodexJob(latest.id, { message: instruction, ...ownerCheck }));
+				const queued = await withCurrentLeader(owner, () => steerCodexJob(latest.id, { message: instruction, imagePaths:message.metadata?.imagePaths, ...ownerCheck }));
 				nextJob = queued.job;
 			} else {
 				try {
@@ -1066,6 +1102,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						if (!latest.threadId) return null;
 						return await resumeCodexJob(latest.id, {
 							followUp: instruction,
+							imagePaths:message.metadata?.imagePaths,
 							leaderSessionId: owner.leaderSessionId,
 							leaderBranchAnchorId: owner.leaderBranchAnchorId,
 							leaderActorId: owner.leaderActorId,
@@ -1073,12 +1110,17 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 							projectRevision: owner.projectRevision,
 							researchTrackRef: owner.researchTrackRef,
 							researchTrackLabel: owner.researchTrackLabel,
+							workstreamId: latest.workstreamId ?? owner.workstreamId,
 							background: true,
 							...ownerCheck,
 						});
 					});
 				} catch (error) {
-					if (error?.code !== "CODEX_MISSION_BUSY") throw error;
+					if (error?.code !== "CODEX_MISSION_BUSY") {
+						const current = await readCodexJob(latest.id, ownerCheck);
+						if (current.status === "outcome_unknown") return { status: "queued", detail: "Worker outcome changed during delivery; reconcile before resuming" };
+						throw error;
+					}
 					return { status: "queued", detail: "A Codex continuation became active during delivery; retry against the current Actor turn" };
 				}
 				if (!nextJob) return { status: "queued", detail: `${actor.label} has no resumable Codex thread` };
@@ -1176,7 +1218,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			}
 			try {
 				if (action === "missions") {
-					ctx.ui.notify(formatMissions(await listOwnedCodexMissions(ctx)), "info");
+					ctx.ui.notify(formatMissions(await listAllOwnedMissions(ctx)), "info");
 					return;
 				}
 				const configured = SUBAGENT_ROLES.map((role) => {
@@ -1206,21 +1248,17 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			"Start or manage a context-isolated Runtime subagent through the Codex, Antigravity, or Pi backend.",
 			"Choose a role and normally omit backend/model/thinking to use the user's configured runner; explicit values override only this Action.",
 			"All Actors expose backend, role, model and thinking in Runtime, and user messages can reach them directly without passing through the Leader.",
+			"Use executor or systems-optimizer for code, experiments, and verification; draft or closely edit paper prose, narrative framing, and user-facing writing in the Leader (or pair with advisor/general under explicit conciseness constraints) rather than delegating prose directly to an executor.",
+			"Subagents belong to the Project rather than a single Session and survive session switches.",
 		].join(" "),
 		promptSnippet: "Delegate isolated design, implementation, systems optimization, environment, or alternate-model work to a Runtime subagent",
 		promptGuidelines: [
-			"Use advisor for read-only design and competing explanations; executor for implementation and experiments; systems-optimizer (Systems Optimizer) for experiment performance work, starting with available resources and whole-system bottlenecks. Systems Optimizer has executor authority and its own model settings; its optimization skill is supplied automatically. Prefer the configured runner for each role.",
-			"Use Antigravity environment for dependency, SDK, toolchain, container, runtime, remote-execution and other environment configuration work. Use Pi general when a different authenticated Pi model or provider perspective is the reason for delegation.",
-			"Use the user's configured runner by default. Set backend, model, or thinking only when the task has a concrete reason to override it; never replace an explicit user choice.",
-			"Delegate only independently useful work; do not add an advisor or tester automatically. Assess suggestions against the current question instead of accumulating requirements.",
-			"Use subagent for context isolation and genuinely independent parallel work. Codex executors use distinct missions and disjoint writeScope paths; omitted writeScope reserves the workspace. Do not poll in a loop.",
-			"Default to concise Runtime results, not handoff files or new reports. A runner change is an ordinary new Action with a short context message, not a handoff artifact.",
-			"Continue an Actor or named mission when its context helps; choose a new mission or reuse=never for independent work. Runtime handles continuation for every backend. Lifecycle operations remain tools; questions, replies and steering are participant messages.",
-			"Let Codex executor finish in-project work without command-by-command approval. External access must use the structured host bridge; never manufacture a grant, transmit a secret, or replace a job to bypass a request.",
-			"Read the result to understand progress; inspect details when useful. Completed is transport state. Reconcile outcome_unknown from external state.",
-			"The default result is a concise decision card. Use resultSection to request one exact detail class. Do not request every section unless each section is necessary for the current decision.",
-			"Answer input_required on the exact jobId/requestId with respond when Pi can decide; ask the user only for a user-owned choice or direct credential setup.",
-			"Runtime delivers blocking and terminal events. The user may inspect with /watch and message an Actor directly; do not interpose or duplicate that instruction unless coordination actually requires it.",
+			"Role routing: advisor (read-only design), executor (implementation/experiments), systems-optimizer (experiment performance; optimization skill supplied automatically), environment (Antigravity toolchains/SDKs/containers), general (alternate Pi model). Omit backend, model, and thinking unless a concrete task reason requires overriding the user's configured runner.",
+			"Parallel isolation & supervision: use subagent for context isolation or independent parallel work; parallel executors across any backend need distinct missions and disjoint writeScope paths (omitted writeScope reserves the workspace). Use watch_run for Slurm/PID/file waits instead of polling loops.",
+			"Continuation & conciseness: continue an Actor/mission when its context helps, or start a fresh mission / reuse=never for independent work. Keep results concise in Runtime instead of creating handoff artifacts.",
+			"Execution & boundary: let executors finish in-project work without command-by-command approval; external access must use the structured host bridge (never manufacture grants or transmit secrets).",
+			"Result inspection: the default result is a concise decision card; request only needed sections via resultSection, and reconcile outcome_unknown from external state.",
+			"Requests & direct user /watch: answer input_required via respond on the exact jobId/requestId when Pi can decide, ask the user only for user-owned choices/secrets, and do not duplicate direct user /watch messages.",
 		],
 		parameters: ParamsSchema,
 		executionMode: "sequential",
@@ -1320,6 +1358,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				reuse: owner.inheritancePolicy === "clean" ? "never" : params.reuse,
 				projectKey: owner.projectKey, workspaceKey: owner.runtime.workspaceKey,
 				projectRevision: owner.projectRevision, researchTrackRef: owner.researchTrackRef, researchTrackLabel: owner.researchTrackLabel,
+				workstreamId: owner.workstreamId,
 				leaderSessionId: owner.leaderSessionId, leaderActorId: owner.leaderActorId, leaderBranchAnchorId: owner.leaderBranchAnchorId,
 				background: effectiveBackground,
 			});
@@ -1334,9 +1373,19 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 					await getRuntimeUiAdapter()?.refresh(ctx);
 					return { content: [{ type: "text", text: `Retired ${actor.id}. History and results remain available; start a new Actor for future work.` }], details: actor };
 				}
+				if (params.action === "missions") {
+					const missions = await listAllOwnedMissions(ctx, params.backend ?? null);
+					return {
+						content: [{ type: "text", text: formatMissions(missions) }],
+						details: { missions },
+					};
+				}
 				if (backend !== "codex") {
 					const adapter = getSubagentRuntimeAdapter(backend);
 					if (!adapter) throw new Error(`${backend} subagent adapter is not loaded`);
+						if (params.jobId && !subagentBelongsToWorkspace(await adapter.status({ jobId: params.jobId }), owner.runtime)) {
+							throw new Error("This subagent belongs to another research branch or workspace");
+						}
 					if (params.action === "start" || params.action === "resume") {
 						const dispatched = await dispatchTask();
 						job = dispatched.job;
@@ -1357,12 +1406,17 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						const jobId = requireText(params.jobId, "jobId");
 						job = await adapter.status({ jobId });
 						const message = await queueSubagentMessage(owner.runtime, { actorId: job.actorId, jobId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "steer", body: requireText(params.message, "message") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
 						job = await adapter.status({ jobId });
 						commandReceipt = receipt.detail;
 					} else {
-						throw new Error(`${params.action} is specific to the Codex backend; ${backend} supports start, status, result, resume, steer, and cancel`);
+						throw new Error(`${params.action} is specific to the Codex backend; ${backend} supports start, status, result, resume, steer, cancel, missions, and retire`);
+					}
+					if (owner.attachmentEpoch) {
+						await acknowledgeDirectSubagentTerminalResult({ runtime: owner.runtime, job,
+							sessionId: owner.leaderSessionId, attachmentEpoch: owner.attachmentEpoch });
 					}
 					return {
 						content: [{
@@ -1393,6 +1447,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						if (job.pendingRequest?.id !== requestId) throw new Error("The Codex question is no longer pending; inspect the job before replying");
 						const actorId = await registerCodexRuntimeJob(owner.runtime, publicJobView(job));
 						const message = await queueSubagentMessage(owner.runtime, { actorId, jobId, requestId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "reply", answers: params.answers,
 							body: requireText(params.response ?? (params.answers ? JSON.stringify(params.answers) : null), "response or answers") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
@@ -1406,6 +1461,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						job = await readCodexJob(jobId, ownerCheck);
 						const actorId = await registerCodexRuntimeJob(owner.runtime, publicJobView(job));
 						const message = await queueSubagentMessage(owner.runtime, { actorId, jobId,
+							workstreamId: job.workstreamId ?? owner.workstreamId,
 							from: RESEARCH_LEADER_ACTOR_ID, type: "steer", body: requireText(params.message, "message") });
 						const receipt = await deliverSubagentMessage(owner.runtime, message, ctx);
 						job = await readCodexJob(jobId, ownerCheck);
@@ -1469,13 +1525,6 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						await readCodexJob(jobId, ownerCheck);
 						await withCurrentLeader(owner, () => releaseCodexResources(DEFAULT_CODEX_JOB_ROOT, jobId, { note: requireText(params.note, "note") }));
 						return { content: [{ type: "text", text: `Released settled job ${jobId}'s resources based on the supplied inspection evidence; no process was stopped.` }], details: {} };
-					}
-					case "missions": {
-						const missions = await listOwnedCodexMissions(ctx);
-						return {
-							content: [{ type: "text", text: formatMissions(missions) }],
-							details: { missions },
-						};
 					}
 					default:
 						throw new Error(`Unsupported Codex action: ${params.action}`);

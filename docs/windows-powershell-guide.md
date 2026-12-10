@@ -1,6 +1,6 @@
 # Research Pi 原生 Windows PowerShell 分支
 
-分支：`windows-powershell-research-pi`。基线：main `773fd65`。
+分支：`windows-powershell-research-pi`。基线：main `18baf4f`。
 此分支不合回 main；Linux/macOS 主线继续保持原有平台范围。
 WSL2 隔离分支改名为 `windows-wsl-research-pi`，不要用其禁止 Windows interop 的策略替代原生 Windows 策略。
 

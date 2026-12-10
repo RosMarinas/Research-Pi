@@ -1,361 +1,205 @@
 <!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#faf9f5">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="Research Pi">
-<link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/vendor/xterm.css">
-<link rel="stylesheet" href="/style.css">
-<title>Research Pi</title>
-</head>
-<body>
-<section id="pair" class="pair-screen" hidden>
-  <div class="pair-card">
-    <div class="pair-icon">
-      <img src="/icon.svg" width="56" height="56" alt="Research Pi Logo">
-    </div>
-    <div class="eyebrow">RESEARCH PI · WORKBENCH</div>
-    <h1>连接 Research Pi</h1>
-    <p>输入终端给出的配对令牌，或点击终端链接。同一个项目，同一个 Pi 进程。</p>
-    <form id="pair-form">
-      <div class="input-field">
-        <label for="token">访问令牌</label>
-        <input id="token" type="password" placeholder="粘贴配对令牌 (Token)…" autocomplete="off" required>
-      </div>
-      <button type="submit" class="primary full-width">连接会话</button>
-    </form>
-    <p id="pair-error" class="error-text" role="alert"></p>
-    <div class="pair-footer">
-      <span>本地计算 · 凭据受保护 · Tailscale 安全网络</span>
-    </div>
-  </div>
-</section>
-
-<div id="app" hidden>
-  <!-- Top Navigation & Brand Header -->
-  <header class="topbar">
-    <div class="brand">
-      <img src="/icon.svg" width="28" height="28" alt="Logo" class="brand-logo">
-      <div class="identity">
-        <strong>Research Pi</strong>
-        <span id="workspace" title="当前工作区">正在连接…</span>
-      </div>
-    </div>
-    <div class="topbar-center">
-      <div id="pending-banner" class="pending-banner" hidden>
-        <span class="pending-dot"></span>
-        <span class="pending-text">Pi 正在等待操作</span>
-        <button id="pending-open" class="pending-action">处理</button>
-      </div>
-    </div>
-    <div class="topbar-actions">
-      <span id="connection" class="connection-badge">
-        <i class="indicator"></i>
-        <span>连接中</span>
-      </span>
-      <button id="workbench-toggle" class="icon-button desktop-only" title="切换桌面双栏工作台" aria-label="切换双栏">
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/>
-          <path d="M10 3.5v13"/>
-        </svg>
-      </button>
-      <button id="settings-button" class="icon-button" aria-label="模型与设置" title="模型与设置">
-        <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="10" cy="10" r="3"/>
-          <path d="M16.2 12.5a1.2 1.2 0 0 0 .24 1.34l.05.05a1.5 1.5 0 1 1-2.12 2.12l-.05-.05a1.2 1.2 0 0 0-1.34-.24 1.2 1.2 0 0 0-.73 1.1v.14a1.5 1.5 0 1 1-3 0v-.14a1.2 1.2 0 0 0-.73-1.1 1.2 1.2 0 0 0-1.34.24l-.05.05a1.5 1.5 0 1 1-2.12-2.12l.05-.05a1.2 1.2 0 0 0 .24-1.34 1.2 1.2 0 0 0-1.1-.73H4a1.5 1.5 0 0 1 0-3h.14a1.2 1.2 0 0 0 1.1-.73 1.2 1.2 0 0 0-.24-1.34l-.05-.05a1.5 1.5 0 1 1 2.12-2.12l.05.05a1.2 1.2 0 0 0 1.34.24 1.2 1.2 0 0 0 .73-1.1V4a1.5 1.5 0 0 1 3 0v.14a1.2 1.2 0 0 0 .73 1.1 1.2 1.2 0 0 0 1.34-.24l.05-.05a1.5 1.5 0 1 1 2.12 2.12l-.05.05a1.2 1.2 0 0 0-.24 1.34 1.2 1.2 0 0 0 1.1.73h.14a1.5 1.5 0 0 1 0 3h-.14a1.2 1.2 0 0 0-1.1.73z"/>
-        </svg>
-      </button>
-    </div>
-  </header>
-
-  <!-- Workspace Nav Tabs (Mobile bottom bar / Desktop secondary tabs) -->
-  <nav id="tabs" class="tabs" aria-label="工作区导航">
-    <button data-tab="chat" class="tab-button active">
-      <svg class="tab-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M4 14.5L2.5 18l3.8-1.2A8 8 0 1 0 4 14.5z"/>
-      </svg>
-      <span>对话</span>
-    </button>
-    <button data-tab="agents" class="tab-button">
-      <svg class="tab-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="8" cy="7" r="3.5"/>
-        <path d="M2.5 16.5c0-3 2.5-5 5.5-5s5.5 2 5.5 5"/>
-        <path d="M14 4.5a3 3 0 0 1 0 5.6M17.5 16.5c0-2.2-1.5-3.8-3.5-4.2"/>
-      </svg>
-      <span>Agents</span>
-    </button>
-    <button data-tab="project" class="tab-button">
-      <svg class="tab-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="3" y="3.5" width="14" height="13" rx="2.5"/>
-        <path d="M3 8h14M8 8v8.5"/>
-      </svg>
-      <span>项目</span>
-    </button>
-    <button data-tab="terminal" class="tab-button">
-      <svg class="tab-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/>
-        <path d="M6 8l3 2.5-3 2.5M11 13h3"/>
-      </svg>
-      <span>终端</span>
-    </button>
-  </nav>
-
-  <!-- Main Viewport -->
-  <main id="main-content" class="main-content">
-    <!-- Chat View (Primary Conversation Stream) -->
-    <section id="chat-view" class="view chat-view">
-      <div class="conversation-meta">
-        <div class="meta-model" title="当前模型与思考配置">
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M8 1.5v13M1.5 8h13M3.5 3.5l9 9M12.5 3.5l-9 9"/>
-          </svg>
-          <span id="model-label">—</span>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+    />
+    <title>Research Pi · Workspace</title>
+    <link data-pane-style rel="stylesheet" href="/workspace.css" />
+    <link rel="modulepreload" href="/entry.js" />
+    <link rel="modulepreload" href="/workspace.js" />
+    <link rel="modulepreload" href="/live.js" />
+    <link rel="modulepreload" href="/api.js" />
+    <link rel="modulepreload" href="/sidebar.js" />
+    <link rel="modulepreload" href="/render.js" />
+    <link rel="modulepreload" href="/appearance.js" />
+  </head>
+  <body>
+    <div id="app">
+      <aside>
+        <div class="brand">
+          <b class="logo" aria-hidden="true">π</b><span>Research Pi</span
+          ><button
+            id="hide-sidebar"
+            title="Collapse sidebar (⌘/Ctrl+B)"
+            aria-label="Collapse sidebar"
+          >
+            ◧
+          </button>
         </div>
-        <div class="meta-status">
-          <span class="status-pill" id="run-state">等待连接</span>
+        <button id="jump-open" aria-haspopup="dialog"><span aria-hidden="true"></span>Quick jump<kbd></kbd></button>
+        <div class="navhead">
+          Projects<button id="add" title="Open project" aria-label="Open project">
+            ＋
+          </button>
         </div>
-      </div>
+        <nav aria-label="Projects"></nav>
+        <button id="theme-open" aria-haspopup="dialog">◐　Appearance</button>
+      </aside>
+      <button id="shade" aria-label="Close navigation"></button>
+      <main></main>
+    </div>
 
-      <div id="messages" class="messages" aria-live="polite">
-        <div class="empty">
-          <div class="empty-badge">RESEARCH PI</div>
-          <h2>把研究继续推进下去</h2>
-          <p>同一个项目，同一个 Pi。实验记录、当前假设与多代理协作始终保持在上下文中。</p>
-          <div class="empty-chips">
-            <button type="button" class="empty-chip" onclick="document.getElementById('message').value='/runtime'; document.getElementById('message').focus();">/runtime 查看账本</button>
-            <button type="button" class="empty-chip" onclick="document.getElementById('message').value='/watch'; document.getElementById('message').focus();">/watch 观察代理</button>
-            <button type="button" class="empty-chip" onclick="document.getElementById('message').value='/models'; document.getElementById('message').focus();">/models 切换模型</button>
-          </div>
-        </div>
-      </div>
+    <dialog id="appearance">
+      <header>
+        <strong>Appearance</strong
+        ><button class="close" aria-label="Close appearance settings">×</button>
+      </header>
+      <section>
+        <h3>Theme</h3>
+        <div data-options="mode"></div>
+        <h3>Palette</h3>
+        <div data-options="palette"></div>
+      </section>
+    </dialog>
 
-      <div id="activity" class="activity" hidden>
-        <span class="activity-spinner"></span>
-        <span class="activity-text"></span>
-      </div>
-
-      <form id="composer" class="composer">
-        <div id="attachments" class="attachments"></div>
-        <div class="composer-input-row">
-          <textarea id="message" rows="1" placeholder="发送研究指令，或输入 / 命令…" aria-label="消息"></textarea>
-        </div>
-        <div class="composer-toolbar">
-          <div class="composer-tools-left">
-            <label class="attach-button" title="添加图片附件" aria-label="添加图片">
-              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M10 4v12M4 10h12"/>
-              </svg>
-              <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-            </label>
-            <div class="select-pill" title="忙时发送行为">
-              <select id="send-mode" aria-label="忙时如何发送">
-                <option value="followUp">下一步处理</option>
-                <option value="steer">调整当前方向 ⚡</option>
-              </select>
-            </div>
-            <button type="button" id="abort" class="abort-button" title="停止当前轮" hidden>
-              <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">
-                <rect x="2" y="2" width="12" height="12" rx="2"/>
-              </svg>
-              <span>停止</span>
-            </button>
-          </div>
-          <div class="composer-tools-right">
-            <small id="composer-status" class="composer-hint">Pi 在本地运行</small>
-            <button type="submit" id="send" class="send-button primary" aria-label="发送消息" title="发送 (Enter 或 ⌘Enter)">
-              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M10 16V4M4 10l6-6 6 6"/>
-              </svg>
-            </button>
-          </div>
+    <dialog id="openProject">
+      <form>
+        <strong>Open project</strong
+        ><button type="button" id="browse-folder">Choose folder…</button
+        ><input
+          aria-label="Project directory"
+          placeholder="Drop a folder or enter path"
+          required
+        />
+        <div id="openError"></div>
+        <div>
+          <button type="button" id="cancelOpen">Cancel</button
+          ><button type="submit">Open</button>
         </div>
       </form>
-    </section>
+    </dialog>
 
-    <!-- Side Canvas / Workbench Panel Container for Desktop -->
-    <div id="workbench-pane" class="workbench-pane">
-      <!-- Agents View -->
-      <section id="agents-view" class="view" hidden>
-        <div class="section-title">
-          <div class="title-with-badge">
-            <h2>协作成员</h2>
-            <span class="badge">Subagents</span>
-          </div>
-          <button id="refresh-agents" class="quiet refresh-btn">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M14 8A6 6 0 1 1 9.5 2.5M14 2.5V7h-4.5"/>
-            </svg>
-            <span>刷新</span>
-          </button>
-        </div>
-        <div id="actors" class="actor-grid"></div>
-        <section id="actor-detail" class="actor-detail-sheet" hidden>
-          <div class="section-title">
-            <h3 id="actor-title"></h3>
-            <button id="close-actor" class="quiet icon-button" title="关闭详情" aria-label="关闭">×</button>
-          </div>
-          <div id="actor-messages" class="messages actor-messages"></div>
-          <form id="actor-form" class="composer actor-composer">
-            <textarea id="actor-input" rows="2" placeholder="直接向该 Agent 发送消息…" aria-label="Agent 消息" required></textarea>
-            <div class="composer-toolbar">
-              <div class="select-pill">
-                <select id="actor-kind" aria-label="消息类型">
-                  <option value="notify">消息</option>
-                  <option value="ask">提问</option>
-                  <option value="reply">回答</option>
-                  <option value="steer">调整方向</option>
-                </select>
+    <template id="conversation-template">
+      <div class="tile-client">
+        <main>
+          <header>
+            <button class="mobile" aria-label="Open project navigation">☰</button
+            ><div class="pane-identity"><span id="projectName">Research Pi</span><strong><button id="crumb" type="button" aria-haspopup="dialog" title="Switch agent in this worktree"></button></strong></div><small id="status"></small
+            ><button id="runtime-count" hidden aria-label="Worktree agents"></button><button
+              id="history"
+              title="Command history · Esc Esc"
+              aria-label="Command history"
+            >
+              ↶</button
+            ><button id="open-analysis" type="button" title="打开 Analysis" aria-label="打开 Analysis"><span class="analysis-icon" aria-hidden="true"></span><span class="analysis-caption">打开 Analysis</span></button><button id="split" title="Toggle split pane" aria-label="Toggle split pane">
+              ◫
+            </button>
+          </header>
+          <section id="scroll">
+            <div class="column"><div id="feed"></div></div>
+          </section>
+          <footer>
+            <small id="leader-dock" hidden></small>
+            <div id="working" hidden><span role="status">Working…</span></div>
+            <div id="notice" role="status"></div>
+            <details id="turn-queue" hidden><summary></summary><ol></ol></details>
+            <div id="pending"></div>
+            <button
+              type="button"
+              id="composer-grip"
+              aria-controls="composer"
+              title="Drag to resize, click to expand or collapse"
+            ></button>
+            <div class="box" id="composer">
+              <div id="quote"></div>
+              <div id="attachments"></div>
+              <div id="picker"></div>
+              <textarea rows="2" disabled placeholder="Message…" aria-label="Message draft"></textarea>
+              <div class="bar">
+                <button
+                  id="attach"
+                  title="Attach files"
+                  aria-label="Attach files"
+                >
+                  ＋</button
+                ><input id="files" type="file" multiple hidden /><span
+                  id="to"
+                ></span>
+                <div class="controls">
+                  <button id="model" aria-haspopup="dialog"></button>
+                </div>
+                <button
+                  type="button"
+                  id="context"
+                  hidden
+                  aria-haspopup="dialog"
+                ></button
+                ><button class="send composer-action" data-icon="send" aria-label="Send" title="Send" disabled>
+                </button><button type="button" id="stop-turn" class="composer-action" data-icon="stop" title="Stop response (Esc)" hidden></button>
               </div>
-              <small id="actor-receipt" class="composer-hint">经 Runtime 投递</small>
-              <button class="primary send-button" type="submit" aria-label="发送">
-                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M10 16V4M4 10l6-6 6 6"/>
-                </svg>
-              </button>
             </div>
-          </form>
-        </section>
-      </section>
-
-      <!-- Project Runtime View -->
-      <section id="project-view" class="view" hidden>
-        <div class="section-title">
-          <div class="title-with-badge">
-            <h2>Project Runtime</h2>
-            <span class="badge">账本状态</span>
-          </div>
-          <button id="runtime-terminal" class="quiet action-btn">
-            <span>在终端打开 /runtime</span>
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 4L4 12M12 9V4H7"/>
-            </svg>
-          </button>
-        </div>
-        <div id="project-content" class="project-dashboard"></div>
-      </section>
-
-      <!-- Terminal View (PTY / xterm.js) -->
-      <section id="terminal-view" class="view terminal-view" hidden>
-        <div class="terminal-actions">
-          <div class="terminal-command-wrap">
-            <select id="terminal-command" aria-label="终端快捷命令">
-              <option value="">快捷执行命令…</option>
-              <option>/runtime</option>
-              <option>/watch</option>
-              <option>/config</option>
-              <option>/models</option>
-              <option>/model</option>
-              <option>/login</option>
-              <option>/tree</option>
-              <option>/resume</option>
-              <option>/settings</option>
-              <option>/help</option>
-            </select>
-          </div>
-          <button id="fit-terminal" class="quiet action-btn" title="调整终端到当前窗口尺寸">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10"/>
-            </svg>
-            <span>适配</span>
-          </button>
-        </div>
-
-        <div id="terminal" class="terminal-container" aria-label="Pi 终端"></div>
-
-        <div class="keybar" aria-label="终端常用快捷键">
-          <div class="key-group">
-            <button type="button" data-key="esc">Esc</button>
-            <button type="button" data-key="tab">Tab</button>
-            <button type="button" data-key="ctrl">Ctrl</button>
-            <button type="button" data-key="ctrlc">^C</button>
-          </div>
-          <div class="key-group arrows">
-            <button type="button" data-key="left" aria-label="左箭头">←</button>
-            <button type="button" data-key="up" aria-label="上箭头">↑</button>
-            <button type="button" data-key="down" aria-label="下箭头">↓</button>
-            <button type="button" data-key="right" aria-label="右箭头">→</button>
-          </div>
-          <div class="key-group">
-            <button type="button" data-key="pageup">PgUp</button>
-            <button type="button" data-key="pagedown">PgDn</button>
-            <button type="button" data-key="altenter">Alt↵</button>
-            <button type="button" data-key="enter" class="key-enter">↵</button>
-          </div>
-        </div>
-
-        <form id="terminal-input-form" class="terminal-input">
-          <input id="terminal-input" placeholder="输入中文、文字或命令后回车…" aria-label="终端文字输入">
-          <button type="submit" class="primary">发送</button>
-        </form>
-        <small class="terminal-note">与电脑终端实时共享 PTY 会话 · 关闭网页后台任务不受影响</small>
-      </section>
-    </div>
-  </main>
-</div>
-
-<!-- Approval Dialog / Bottom Sheet -->
-<dialog id="approval" class="modal-dialog">
-  <form id="approval-form">
-    <div class="dialog-header">
-      <div class="eyebrow">PI 正在等待确认</div>
-      <h2 id="approval-title"></h2>
-    </div>
-    <div class="dialog-body">
-      <p id="approval-message"></p>
-      <div id="approval-fields"></div>
-    </div>
-    <div class="dialog-actions">
-      <button id="approval-cancel" type="button" class="quiet">拒绝</button>
-      <button id="approval-submit" type="submit" class="primary">允许</button>
-    </div>
-  </form>
-</dialog>
-
-<!-- Settings & Model Dialog -->
-<dialog id="settings" class="modal-dialog">
-  <div class="dialog-header">
-    <div class="section-title">
-      <h2>模型与会话设置</h2>
-      <button id="settings-close" class="quiet icon-button" aria-label="关闭">×</button>
-    </div>
-  </div>
-  <div class="dialog-body">
-    <div class="form-group">
-      <label for="model-select">Leader 默认模型</label>
-      <select id="model-select"></select>
-    </div>
-    <div class="form-group">
-      <label for="thinking-select">思考强度 (Thinking Budget)</label>
-      <select id="thinking-select">
-        <option>off</option>
-        <option>minimal</option>
-        <option>low</option>
-        <option>medium</option>
-        <option>high</option>
-        <option>xhigh</option>
-        <option>max</option>
-        <option>ultra</option>
-      </select>
-    </div>
-    <button id="save-model" class="primary full-width">保存并应用</button>
-    <div class="dialog-divider"></div>
-    <div class="dialog-secondary-actions">
-      <button id="full-config" class="quiet secondary-btn">在终端打开完整配置 (/config) ↗</button>
-      <button id="logout" class="quiet danger-btn">断开此浏览器配对</button>
-    </div>
-  </div>
-</dialog>
-
-<div id="toast" role="status" hidden></div>
-
-<script src="/vendor/xterm.js"></script>
-<script src="/vendor/fit.js"></script>
-<script src="/vendor/purify.js"></script>
-<script type="module" src="/app.js"></script>
-</body>
+          </footer>
+        </main>
+        <article id="preview" hidden>
+          <header>
+            <div><strong></strong><small></small></div>
+            <a download>Download</a><button aria-label="Close file preview">×</button>
+          </header>
+          <section class="rich"></section>
+        </article>
+        <dialog id="resume-dialog">
+          <header>
+            <strong>Resume session</strong
+            ><button class="close" aria-label="Close session list">×</button>
+          </header>
+          <input
+            type="search"
+            aria-label="Search session history"
+            placeholder="Search sessions in this worktree"
+          />
+          <div class="resume-list"></div>
+        </dialog>
+        <dialog id="models-panel">
+          <header>
+            <strong>Model settings</strong
+            ><button class="close" aria-label="Close settings">×</button>
+          </header>
+          <fieldset>
+            <div class="roles" role="tablist" aria-label="Role"></div>
+            <div class="model-search">
+              <input
+                type="search"
+                placeholder="Search models"
+                aria-label="Search models"
+              />
+              <button
+                type="button"
+                class="show-hidden"
+                aria-pressed="false"
+                hidden
+              ></button>
+            </div>
+            <div class="models" role="listbox" aria-label="Model catalog"></div>
+            <div class="efforts"></div>
+            <div class="window-settings" hidden>
+              <label for="window-limit">Context window <span>tokens</span></label>
+              <div>
+                <input
+                  id="window-limit"
+                  aria-describedby="window-hint"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Catalog default"
+                /><button type="button" class="reset-window">Reset</button>
+              </div>
+              <p id="window-hint"></p>
+            </div>
+            <div class="model-apply">
+              <div>
+                <small class="apply-note"></small>
+                <output class="changes"></output>
+              </div>
+              <button class="apply" title="Apply settings" data-icon="check"></button>
+            </div>
+          </fieldset>
+        </dialog>
+        <button class="selection" data-icon="cite" title="Cite selection" aria-label="Cite selection" hidden></button>
+      </div>
+    </template>
+    <script type="module" src="/entry.js"></script>
+  </body>
 </html>
