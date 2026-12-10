@@ -1,4 +1,8 @@
 const key = "rpi-appearance-v1";
+const notifyKey = "rpi-notify-v1";
+export function notificationsEnabled() {
+  return localStorage.getItem(notifyKey) === "on";
+}
 // Role order: action, navigation, link, emphasis, reading surface, outline.
 const themes = {
   ice: [
@@ -118,50 +122,80 @@ let prefs = read(),
 function paint() {
   const dark = prefs.mode === "system" ? media.matches : prefs.mode === "dark";
   const [, swatches, roles] = themes[prefs.palette],
-    [action, nav, link, accent, paper, line] = roles.map((i) => swatches[i]);
+    [action, , , accent] = roles.map((i) => swatches[i]);
   const root = document.documentElement;
   root.style.colorScheme = dark ? "dark" : "light";
   root.dataset.mode = dark ? "dark" : "light";
   root.dataset.palette = prefs.palette;
-  const neutral = dark ? "#12131a" : "#ffffff";
-  const surface = mix(neutral, paper, dark ? 0.065 : 0.034),
-    drawer = mix(neutral, nav, dark ? 0.19 : 0.16);
-  const selected = mix(neutral, nav, dark ? 0.35 : 0.34),
-    primary = legible(action, surface, 4.5),
-    fill = dark ? mix(action, "#ffffff", 0.27) : action;
-  const composerSurface = mix(neutral, paper, dark ? 0.15 : 0.11);
-  const tokens = {
-    surface,
-    "surface-low": drawer,
-    "surface-container": mix(neutral, paper, dark ? 0.22 : 0.18),
-    "surface-high": mix(neutral, nav, dark ? 0.31 : 0.26),
-    ink: dark ? "#f2f1f4" : "#191b21",
-    "notice-ink": legible(
-      mix(dark ? "#a4a4a4" : "#747474", paper, 0.08),
+
+  let tokens;
+  if (dark) {
+    const surface = mix("#121417", action, 0.015);
+    const primary = legible(mix(action, "#ffffff", 0.35), surface, 4.5);
+    const primaryContainer = mix("#161a20", action, 0.24);
+    tokens = {
       surface,
-    ),
-    muted: legible(mix(line, dark ? "#ecebf0" : "#24252b", 0.55), drawer),
-    outline: legible(line, drawer, 3),
-    line: mix(neutral, line, dark ? 0.43 : 0.43),
-    primary,
-    "on-primary": on(primary),
-    "action-fill": fill,
-    "on-action-fill": on(fill),
-    "primary-container": mix(neutral, accent, dark ? 0.37 : 0.32),
-    "on-primary-container": on(mix(neutral, accent, dark ? 0.37 : 0.32)),
-    "secondary-container": selected,
-    "on-secondary-container": on(selected),
-    "ring-track": dark
-      ? legible(mix(neutral, line, 0.8), composerSurface, 4.2)
-      : mix(neutral, line, 0.34),
-    "theme-link": legible(link, surface),
-    "theme-emphasis": legible(accent, surface, 3),
-    "theme-quote": mix(neutral, accent, dark ? 0.22 : 0.14),
-    "theme-compose": composerSurface,
-    "theme-header": mix(neutral, action, dark ? 0.16 : 0.095),
-    error: dark ? "#ffb4a8" : "#aa3528",
-    elevation: dark ? "0 4px 18px #0005" : "0 4px 16px #18212c22",
-  };
+      "surface-low": mix("#181b20", action, 0.022),
+      "surface-container": mix("#20242b", action, 0.028),
+      "surface-high": mix("#2a3039", action, 0.038),
+      ink: "#eceff4",
+      "notice-ink": "#949da9",
+      muted: "#949da9",
+      outline: "#606a78",
+      line: mix("#2b313a", action, 0.04),
+      primary,
+      "on-primary": on(primary),
+      "action-fill": primary,
+      "on-action-fill": on(primary),
+      "primary-container": primaryContainer,
+      "on-primary-container": legible(mix(action, "#ffffff", 0.65), primaryContainer, 4.5),
+      "secondary-container": mix("#222730", action, 0.14),
+      "on-secondary-container": "#eceff4",
+      "ring-track": "#343b46",
+      "theme-link": primary,
+      "theme-emphasis": legible(mix(accent, "#ffffff", 0.28), surface, 4.5),
+      "theme-quote": mix("#1a1e24", action, 0.06),
+      "theme-compose": mix("#181b20", action, 0.022),
+      "theme-header": surface,
+      error: "#f28b82",
+      "success-ink": "#81c995",
+      "warning-ink": "#fdd663",
+      elevation: "0 12px 36px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.30)",
+    };
+  } else {
+    const surface = mix("#ffffff", action, 0.012);
+    const primary = legible(action, surface, 4.5);
+    const primaryContainer = mix("#ffffff", action, 0.13);
+    tokens = {
+      surface,
+      "surface-low": mix("#f7f8f9", action, 0.022),
+      "surface-container": mix("#eff1f3", action, 0.03),
+      "surface-high": mix("#e5e8ec", action, 0.04),
+      ink: "#14171a",
+      "notice-ink": "#5c6470",
+      muted: "#5c6470",
+      outline: "#8c95a2",
+      line: mix("#dfe3e8", action, 0.04),
+      primary,
+      "on-primary": on(primary),
+      "action-fill": primary,
+      "on-action-fill": on(primary),
+      "primary-container": primaryContainer,
+      "on-primary-container": legible(action, primaryContainer, 4.5),
+      "secondary-container": mix("#f0f2f5", action, 0.08),
+      "on-secondary-container": "#14171a",
+      "ring-track": "#dde1e7",
+      "theme-link": primary,
+      "theme-emphasis": legible(accent, surface, 4.5),
+      "theme-quote": mix("#f6f7f9", action, 0.04),
+      "theme-compose": surface,
+      "theme-header": surface,
+      error: "#c62828",
+      "success-ink": "#1b7a43",
+      "warning-ink": "#b26a00",
+      elevation: "0 8px 28px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06)",
+    };
+  }
   for (const [k, v] of Object.entries(tokens))
     root.style.setProperty("--" + k, v);
 }
@@ -176,18 +210,18 @@ export function setPaneTone(tone, root) {
     const swatches = themes[prefs.palette][1],
       dark = document.documentElement.dataset.mode === "dark";
     const surface =
-        document.documentElement.style.getPropertyValue("--surface"),
-      neutral = dark ? "#12131a" : "#ffffff";
+        document.documentElement.style.getPropertyValue("--surface") ||
+        (dark ? "#121417" : "#ffffff"),
+      neutral = dark ? "#121417" : "#ffffff";
     const index = Math.min(
         swatches.length - 1,
         Math.floor(tone * swatches.length),
       ),
-      seed = swatches[index],
-      fraction = tone * swatches.length - index;
-    root.style.setProperty("--pane-strip", legible(seed, surface, 2.7));
+      seed = swatches[index];
+    root.style.setProperty("--pane-strip", legible(seed, surface, 3));
     root.style.setProperty(
       "--pane-surface",
-      mix(neutral, seed, (dark ? 0.24 : 0.19) + fraction * 0.1),
+      mix(neutral, seed, dark ? 0.04 : 0.03),
     );
   }
 }
@@ -241,35 +275,64 @@ export function mountAppearance() {
     b.onclick = () => pick("mode", id);
     dlg.querySelector('[data-options="mode"]').append(b);
   }
-  Object.entries(themes).forEach(([id, [name, colors]], i) => {
+  Object.entries(themes).forEach(([id, [name, colors, roles]]) => {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "palette-option";
     b.dataset.value = id;
-    b.title = colors.join(" · ");
+    b.title = name;
+    const dot = document.createElement("i");
+    dot.className = "palette-dot";
+    dot.ariaHidden = "true";
+    dot.style.backgroundColor = colors[roles[0]];
     const label = document.createElement("span");
-    label.textContent = String(i + 1).padStart(2, "0") + " " + name;
-    const strip = document.createElement("span");
-    strip.className = "palette-strip";
-    strip.ariaHidden = "true";
-    for (const color of colors) {
-      const dot = document.createElement("i");
-      dot.style.backgroundColor = color;
-      strip.append(dot);
-    }
-    b.append(label, strip);
+    label.textContent = name;
+    b.append(dot, label);
     b.onclick = () => pick("palette", id);
     dlg.querySelector('[data-options="palette"]').append(b);
   });
-  sync = () =>
+  sync = () => {
     dlg
       .querySelectorAll("[data-options] button")
       .forEach((b) =>
         b.setAttribute(
           "aria-pressed",
-          String(prefs[b.parentElement.dataset.options] === b.dataset.value),
+          String(
+            b.parentElement.dataset.options === "notify"
+              ? (notificationsEnabled() ? "on" : "off") === b.dataset.value
+              : prefs[b.parentElement.dataset.options] === b.dataset.value,
+          ),
         ),
       );
+  };
+  const notifyGroup = dlg.querySelector('[data-options="notify"]');
+  if (notifyGroup) {
+    for (const [id, label] of [["off", "Off"], ["on", "On"]]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.dataset.value = id;
+      b.textContent = label;
+      b.onclick = async () => {
+        if (id === "on" && typeof Notification !== "undefined") {
+          if (Notification.permission === "default") {
+            const perm = await Notification.requestPermission().catch(() => "denied");
+            if (perm !== "granted") {
+              localStorage.setItem(notifyKey, "off");
+              sync();
+              return;
+            }
+          } else if (Notification.permission === "denied") {
+            localStorage.setItem(notifyKey, "off");
+            sync();
+            return;
+          }
+        }
+        localStorage.setItem(notifyKey, id);
+        sync();
+      };
+      notifyGroup.append(b);
+    }
+  }
   sync();
   document.querySelector("#theme-open").onclick = () => dlg.showModal();
   dlg.querySelector(".close").onclick = () => dlg.close();

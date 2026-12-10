@@ -19,6 +19,8 @@ export function createFeedRenderer({
   openActor,
   notice,
   setQuote,
+  forkFrom,
+  retryTurn,
 }) {
   function nativeImage(block) {
     const img = el("img");
@@ -375,7 +377,16 @@ export function createFeedRenderer({
         if (block.type === "image") article.append(nativeImage(block));
       }
       const errorText = article.querySelector(".turn-error").textContent;
-      article.append(messageCopyButton(() => errorText));
+      const errActions = el("div", "error-actions");
+      if (retryTurn) {
+        const retry = actionIcon(el("button", "message-retry ui-btn ui-btn-sm"), "refresh", "Retry");
+        retry.type = "button";
+        retry.append(document.createTextNode("Retry"));
+        retry.onclick = () => retryTurn();
+        errActions.append(retry);
+      }
+      errActions.append(messageCopyButton(() => errorText));
+      article.append(errActions);
       return article;
     }
     {
@@ -418,7 +429,18 @@ export function createFeedRenderer({
       groupImages(body);
       if (m.kind !== "user") decorateResearch(body);
       article.append(body);
-      if (m.error) article.append(el("div", "turn-error", m.error));
+      if (m.error) {
+        const errWrap = el("div", "turn-error-wrap");
+        errWrap.append(el("div", "turn-error", m.error));
+        if (retryTurn) {
+          const retry = actionIcon(el("button", "message-retry ui-btn ui-btn-sm"), "refresh", "Retry");
+          retry.type = "button";
+          retry.append(document.createTextNode("Retry"));
+          retry.onclick = () => retryTurn();
+          errWrap.append(retry);
+        }
+        article.append(errWrap);
+      }
       if (original) {
         const ref = actionIcon(el("button"), "cite", "Cite reply");
         ref.onclick = () => setQuote({ key, text: original });
@@ -435,8 +457,13 @@ export function createFeedRenderer({
           input.focus();
         };
         actions.append(ref, edit);
+        if (m.kind === "user" && m.id && currentActor?.() === "leader" && forkFrom) {
+          const fork = actionIcon(el("button"), "fork", "Fork from here");
+          fork.onclick = () => forkFrom(m.id);
+          actions.append(fork);
+        }
+        actions.append(messageCopyButton(() => original));
         (article.querySelector(":scope > .who") || article).append(actions);
-        article.append(messageCopyButton(() => original));
         if (m.timestamp) article.title = new Date(m.timestamp).toLocaleString();
       }
     }

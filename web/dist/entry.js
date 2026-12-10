@@ -1,0 +1,1 @@
+if(parent!==window&&new URLSearchParams(location.search).has("pane")){let e=document.createElement("button");e.textContent="UI updated \xB7 Reload workspace",e.onclick=()=>parent.location.reload(),document.body.replaceChildren(e)}else await import("./workspace-CSMJIXJK.js");

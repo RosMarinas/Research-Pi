@@ -6,8 +6,10 @@ import { resolve, join, relative, isAbsolute, sep } from "node:path";
 const run = promisify(execFile);
 const gitRoots = new Map();
 const statusReads = new Map();
+const fileListCache = new Map();
 const rootTtl = 3000;
 const statusTtl = 1000;
+const fileListTtl = 5000;
 const statusRank = new Map([
   ["clean", 0],
   ["deleted", 1],
@@ -346,5 +348,167 @@ export async function listWorktreeFiles(cwd, requestedDir = "") {
         a.name.localeCompare(b.name),
     ),
     git: !!repo,
+  };
+}
+
+async function listAllWorktreePaths(base, repo) {
+  return cacheRead(fileListCache, base, fileListTtl, async () => {
+    if (repo) {
+      const scope = repo.prefix || ".";
+      const { stdout } = await run(
+        "git",
+        [
+          "--no-optional-locks",
+          "--literal-pathspecs",
+          "ls-files",
+          "--cached",
+          "--others",
+          "--exclude-standard",
+          "-z",
+          "--",
+          scope,
+        ],
+        { cwd: repo.root, timeout: 3000, maxBuffer: 16 * 1024 * 1024 },
+      );
+      const out = [];
+      for (const raw of String(stdout || "").split("\0")) {
+        if (!raw) continue;
+        let local = raw;
+        if (repo.prefix) {
+          if (!raw.startsWith(repo.prefix + "/")) continue;
+          local = raw.slice(repo.prefix.length + 1);
+        }
+        if (local) out.push(local);
+      }
+      return out;
+    }
+
+    const skip = new Set([".git", "node_modules", ".venv", "dist", "build", ".DS_Store"]);
+    const out = [];
+    const maxFiles = 2000;
+    async function walk(dir, relPrefix, depth) {
+      if (depth > 5 || out.length >= maxFiles) return;
+      let items;
+      try {
+        items = await readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const item of items) {
+        if (out.length >= maxFiles) break;
+        if (skip.has(item.name) || item.isSymbolicLink()) continue;
+        const rel = relPrefix ? relPrefix + "/" + item.name : item.name;
+        if (item.isDirectory()) await walk(join(dir, item.name), rel, depth + 1);
+        else if (item.isFile()) out.push(rel);
+      }
+    }
+    await walk(base, "", 0);
+    return out;
+  });
+}
+
+export async function searchWorktreeFiles(cwd, query = "", limit = 25) {
+  const base = await realpath(cwd);
+  const repo = await repository(base);
+  const [paths, statuses] = await Promise.all([
+    listAllWorktreePaths(base, repo),
+    repo ? gitStatus(repo, "") : Promise.resolve(new Map()),
+  ]);
+  const q = String(query || "").trim().toLowerCase();
+  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+  const scored = [];
+  for (const path of paths) {
+    const status = statuses.get(path)?.status || "clean";
+    if (!q) {
+      scored.push({
+        path,
+        status,
+        score: status !== "clean" ? 0 : 1,
+      });
+      continue;
+    }
+    const lower = path.toLowerCase();
+    const baseName = path.split("/").pop().toLowerCase();
+    let score = -1;
+    if (baseName.startsWith(q)) score = 0;
+    else if (baseName.includes(q)) score = 1;
+    else if (lower.includes(q)) score = 2;
+    else if (tokens.length > 1 && tokens.every((t) => lower.includes(t))) score = 3;
+    if (score >= 0) scored.push({ path, status, score });
+  }
+  scored.sort(
+    (a, b) =>
+      a.score - b.score ||
+      a.path.length - b.path.length ||
+      a.path.localeCompare(b.path),
+  );
+  return {
+    files: scored.slice(0, Math.max(1, Math.min(limit, 100))).map(({ path, status }) => ({
+      path,
+      status,
+    })),
+  };
+}
+
+export async function summarizeWorktreeChanges(cwd) {
+  const base = await realpath(cwd);
+  const repo = await repository(base);
+  if (!repo) return { git: false, count: 0, added: 0, deleted: 0, files: [] };
+  const statuses = await gitStatus(repo, "");
+  if (!statuses.size) return { git: true, count: 0, added: 0, deleted: 0, files: [] };
+
+  const scope = repo.prefix || ".";
+  const numstat = async (args) => {
+    const { stdout } = await run(
+      "git",
+      ["--no-optional-locks", "--literal-pathspecs", "diff", "--numstat", ...args, "--", scope],
+      { cwd: repo.root, timeout: 4000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    return stdout;
+  };
+  let rawStats = "";
+  try {
+    rawStats = await numstat(["HEAD"]);
+  } catch {
+    const [cached, work] = await Promise.all([
+      numstat(["--cached"]).catch(() => ""),
+      numstat([]).catch(() => ""),
+    ]);
+    rawStats = [cached, work].filter(Boolean).join("\n");
+  }
+
+  let added = 0;
+  let deleted = 0;
+  const perFile = new Map();
+  for (const line of String(rawStats || "").split(/\r?\n/)) {
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const a = Number.parseInt(parts[0], 10);
+    const d = Number.parseInt(parts[1], 10);
+    let path = parts.slice(2).join("\t");
+    if (repo.prefix) {
+      if (!path.startsWith(repo.prefix + "/")) continue;
+      path = path.slice(repo.prefix.length + 1);
+    }
+    const addCount = Number.isFinite(a) ? a : 0;
+    const delCount = Number.isFinite(d) ? d : 0;
+    added += addCount;
+    deleted += delCount;
+    const prev = perFile.get(path) || { added: 0, deleted: 0 };
+    perFile.set(path, { added: prev.added + addCount, deleted: prev.deleted + delCount });
+  }
+
+  const files = [...statuses.entries()].slice(0, 50).map(([path, rec]) => ({
+    path,
+    status: rec.status,
+    ...(perFile.get(path) || { added: 0, deleted: 0 }),
+  }));
+  return {
+    git: true,
+    count: statuses.size,
+    added,
+    deleted,
+    files,
   };
 }
