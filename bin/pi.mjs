@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatBoundaryDoctor, runBoundaryDoctorProcess } from "../.pi/lib/boundary-doctor.mjs";
-import { prepareAntigravityAcpCatalog } from "../.pi/lib/antigravity-acp-catalog.mjs";
+import { prepareAntigravityAcpProvider } from "../.pi/lib/antigravity-acp-provider.mjs";
 import {
 	ensureResearchPiConfig,
 	researchPiCredentialEnvironmentNames,
@@ -257,11 +257,11 @@ async function spawnCore(argv, { background = false } = {}) {
 	const deepSeekSearchEnabled = informational ? false : researchPiDeepSeekSearchEnabled(config, process.env);
 	const coreCli = join(packageRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 	if (!existsSync(coreCli)) throw new Error(`Pinned Pi core is missing: ${coreCli}`);
-	prepareAntigravityAcpCatalog(join(paths.agentDir, "npm", "node_modules", "pi-antigravity-acp-provider"));
+	prepareAntigravityAcpProvider(join(paths.agentDir, "npm", "node_modules", "pi-antigravity-acp-provider"));
 	const providerPaths = providerExtensionPaths(config);
 	for (const entry of providerPaths) {
 		if (entry.endsWith("/pi-antigravity-acp-provider/extensions/index.ts")) {
-			prepareAntigravityAcpCatalog(dirname(dirname(entry)));
+			prepareAntigravityAcpProvider(dirname(dirname(entry)));
 		}
 	}
 

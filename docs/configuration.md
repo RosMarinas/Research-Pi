@@ -144,6 +144,8 @@ Research Pi explicitly loads `builtin:codemode` `builtin:tool-search`, and `buil
 
 Retryable failures such as `fetch failed` use Pi Core's existing capped exponential backoff: up to six retries after the initial attempt, waiting 2, 4, 8, 16, 30 and 30 seconds (90 seconds total). Request execution time is additional, so this is not a 90-second overall deadline. Provider-level retries remain disabled to avoid multiplying attempts. This policy applies to Pi Core sessions, not the separate Codex or Antigravity backends. Restart the Runtime after changing it.
 
+With Antigravity ACP provider 0.1.22, a one-shot timer can keep a prompt open while the ACP stream is quiet. At the 10-minute idle deadline Research Pi checks the current ACP session's native timer logs. Each recorded countdown or firing gives the prompt up to 10 minutes from that event to make further progress. Run `pi restart` in the project when it is safe to interrupt the resident Host to load this change.
+
 ## Subagent runners
 
 All delegated workers enter through one `subagent` tool and one Runtime Actor model. A role provides the default routing policy; each Action still records the concrete backend, model, and thinking level so the user can supervise what actually ran.
