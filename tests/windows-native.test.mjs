@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { nativeInvocation, nativeWindowsMode, psLiteral, POWERSHELL_PREAMBLE } from '../.pi/lib/windows-native.mjs';
+import { nativeInvocation, nativeWindowsMode, probeWindowsPowerShell, psLiteral, POWERSHELL_PREAMBLE } from '../.pi/lib/windows-native.mjs';
 
 test('npm Windows shim invokes Node with literal argv, never cmd interpolation', () => {
  const root = mkdtempSync(join(tmpdir(), 'pi-native-shim-'));
@@ -30,4 +30,20 @@ test('native preview rejects unsupported resident modes without rejecting prompt
  for(const argv of [['web','start'],['native-runtime','start'],['--web'],['--resident-runtime']]) assert.throws(()=>nativeWindowsMode(argv),/foreground/);
  assert.deepEqual(nativeWindowsMode(['--print','web']),['--print','web']);
  assert.deepEqual(nativeWindowsMode(['--','--web']),['--','--web']);
+});
+
+test('PowerShell preflight checks the executable selected by Core and reports how to upgrade', async () => {
+ const shell = String.raw`C:\Program Files\PowerShell\7\pwsh.exe`;
+ const resolveShell = () => ({shell});
+ const report = (version, edition = 'Core') => async exe => {
+  assert.equal(exe, shell);
+  return {stdout:JSON.stringify({version, edition, path:shell})};
+ };
+ for (const version of ['7.6.0', '7.10.1'])
+  assert.equal((await probeWindowsPowerShell(resolveShell, report(version))).exe, shell);
+ for (const version of ['5.1.19041.1', '7.5.3', '7.6.0-preview.1'])
+  await assert.rejects(probeWindowsPowerShell(resolveShell, report(version)), /winget install/);
+ await assert.rejects(probeWindowsPowerShell(resolveShell, report('7.6.0','Desktop')), /Desktop/);
+ await assert.rejects(probeWindowsPowerShell(() => ({shell:'powershell.exe'}), () => assert.fail('legacy shell executed')), /legacy Windows PowerShell/);
+ await assert.rejects(probeWindowsPowerShell(() => {throw Error('pwsh missing')}), /pwsh missing.*winget install/);
 });

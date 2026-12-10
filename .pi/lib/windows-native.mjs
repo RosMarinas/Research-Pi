@@ -1,20 +1,40 @@
 import { execFile, spawn } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, resolve, win32 } from 'node:path';
+import { getPowerShellConfig } from '../../node_modules/@earendil-works/pi-coding-agent/dist/utils/shell.js';
 import { promisify } from 'node:util';
 
 export const POWERSHELL_ARGS = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command'];
 export const POWERSHELL_PREAMBLE = "$ErrorActionPreference = 'Stop'\n$PSNativeCommandUseErrorActionPreference = $true\n[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n$OutputEncoding = [Console]::OutputEncoding\n";
 export const psLiteral = value => "'" + String(value).replaceAll("'", "''") + "'";
+const installHint = 'Install stable PowerShell 7.6 or newer 7.x with: winget install --id Microsoft.PowerShell --exact. Then open a new terminal.';
+const runExecutable = promisify(execFile);
+
+export async function probeWindowsPowerShell(resolveShell = getPowerShellConfig, run = runExecutable) {
+ let shell;
+ try { ({ shell } = resolveShell()); }
+ catch (error) { throw new Error(`${error.message} ${installHint}`); }
+ if (win32.basename(shell).toLowerCase() !== 'pwsh.exe') {
+  throw new Error(`Found legacy Windows PowerShell at ${shell}. ${installHint}`);
+ }
+ const probe = '@{ edition = $PSVersionTable.PSEdition; version = $PSVersionTable.PSVersion.ToString(); path = (Get-Process -Id $PID).Path } | ConvertTo-Json -Compress';
+ let info;
+ try {
+  const { stdout } = await run(shell, [...POWERSHELL_ARGS, probe], { windowsHide: true, timeout: 10000, encoding: 'utf8' });
+  info = JSON.parse(stdout.trim());
+ } catch (error) {
+  throw new Error(`Could not verify PowerShell at ${shell}: ${error.message}. ${installHint}`);
+ }
+ const version = /^7\.(\d+)\.\d+$/.exec(info?.version);
+ if (info?.edition !== 'Core' || !version || Number(version[1]) < 6 || !info.path) {
+  throw new Error(`Found PowerShell ${info?.version ?? 'unknown'} (${info?.edition ?? 'unknown'}) at ${shell}. ${installHint}`);
+ }
+ return { exe: info.path, args: POWERSHELL_ARGS };
+}
+
 let powerShell;
 export async function windowsPowerShell() {
- if (!powerShell) powerShell = promisify(execFile)('pwsh.exe', [...POWERSHELL_ARGS,
-  '@{ version = $PSVersionTable.PSVersion.ToString(); path = (Get-Process -Id $PID).Path } | ConvertTo-Json -Compress'],
-  { windowsHide: true, timeout: 10000, encoding: 'utf8' }).then(({ stdout }) => {
-   const info = JSON.parse(stdout.trim());
-   if (!/^7\.(?:[6-9]|[1-9]\d)\./.test(info.version) || info.version.includes('-')) throw new Error('Install stable PowerShell 7.6 LTS or newer 7.x; found '+info.version);
-   return { exe: info.path, args: POWERSHELL_ARGS };
-  });
+ powerShell ??= probeWindowsPowerShell().catch(error => { powerShell = undefined; throw error; });
  return powerShell;
 }
 

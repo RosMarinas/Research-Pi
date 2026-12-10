@@ -18,7 +18,7 @@ WSL2 隔离分支改名为 `windows-wsl-research-pi`，不要用其禁止 Window
 在受支持的原生 Windows 上安装 PowerShell **7.6 LTS 最新补丁**、Git for Windows、Node（符合 package.json 的 >=22.19；建议使用仍受支持的 LTS）及所需 Python。使用 `pwsh.exe`，不是 Windows PowerShell 5.1 的 `powershell.exe`。不要从 WSL 或 Git Bash 执行本指南。
 
 ```powershell
-$PSVersionTable.PSVersion
+pwsh.exe -NoProfile -Command '$PSVersionTable.PSEdition; $PSVersionTable.PSVersion.ToString()'
 node --version
 git --version
 
@@ -26,6 +26,8 @@ git clone --branch windows-powershell-research-pi https://github.com/RosMarinas/
 Set-Location -LiteralPath .\Research-Pi-PowerShell
 npm.cmd ci
 ```
+
+校验应输出 `Core` 和稳定版 `7.6.x` 或更高的 `7.x`。原生启动器、`setup` 和 `doctor` 会检查 Pi 实际选中的可执行文件。只装了 Windows PowerShell 5.1 时，运行 `winget install --id Microsoft.PowerShell --exact`，然后重新打开终端。
 
 Windows sandbox 需要一次机器安装。以下使用锁定在当前项目依赖中的 CLI，不下载另一个最新版；其安装程序会请求 UAC：
 

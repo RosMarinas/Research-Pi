@@ -573,7 +573,10 @@ async function main() {
 		const { runSubagentWatch } = await import("../.pi/lib/subagent-watch-ui.mjs");
 		return await runSubagentWatch(argv.slice(1), paths);
 	}
-	if (argv[0] === "setup") return setup();
+	if (argv[0] === "setup") {
+		if (process.platform === "win32") await windowsPowerShell();
+		return setup();
+	}
 	if (argv[0] === "config") return configCommand(argv.slice(1));
 	if (argv[0] === "runtime") {
 		const action = argv[1] ?? "status";
@@ -598,6 +601,7 @@ async function main() {
 		return;
 	}
 	if (argv[0] === "doctor") {
+		if (process.platform === "win32") await windowsPowerShell();
 		const config = prepareConfig();
 		loadConfigurationEnvironment();
 		applyConfigurationEnvironment(config);
