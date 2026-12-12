@@ -12,6 +12,7 @@ const shapes = {
   lock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2",
   unlock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8-1m-4 9v2",
   message: "M4 4h16v13H9l-5 4zM8 9h8m-8 4h4",
+  dispatch: "M21 3 3 10l8 3 3 8zM11 13 21 3",
   turns: "M6 5h14m-14 7h14M6 19h14M2 5h.1M2 12h.1M2 19h.1",
   leader: "M3 9q1-3 5-3h13M9 6c0 8-1 11-4 13M16 6l-1 10q0 5 5 2",
   model: "m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10",

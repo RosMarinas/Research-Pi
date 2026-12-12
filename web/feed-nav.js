@@ -57,8 +57,11 @@ export function mountFeedNav(scroll, feed, signal, onResize) {
       button.dataset.turn = turn.id;
       const preview = element("span", text.slice(0, 220));
       if (mail) {
-        const label = turn.querySelector(".event-title, .who")?.innerText;
-        if (label) preview.prepend(element("b", label, "mail-index-route"));
+        const label = turn.querySelector(".event-title")?.cloneNode(true) ||
+          element("b", turn.querySelector(".who")?.innerText);
+        label.className = "mail-index-route";
+        if (turn.dataset.kind) label.dataset.kind = turn.dataset.kind;
+        preview.prepend(label);
       }
       button.append(element("small", String(i + 1)), preview);
       const fullRoute = turn.querySelector(".mail-route")?.title || "";
@@ -92,7 +95,7 @@ export function mountFeedNav(scroll, feed, signal, onResize) {
     const type = item.classList.contains("mine")
       ? "user"
       : item.matches(".turn-error,[data-error]") ||
-          item.querySelector(".turn-error,[data-phase=failed]")
+          (!item.classList.contains("activity-group") && item.querySelector(".turn-error,[data-phase=failed]"))
         ? "error"
         : item.querySelector("a[data-project-file],img,video,.attachment")
           ? "artifact"

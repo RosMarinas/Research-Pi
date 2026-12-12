@@ -11,7 +11,12 @@ English · [简体中文](README.zh-CN.md)
 
 A research-first multi-agent workbench for AI, robotics, communications, optimization, and simulation. It cares about more than whether code compiles—it tracks whether an experiment tested your hypothesis, what conclusions the evidence supports, and what to run next.
 
-![Research Pi Web Hub](docs/assets/web-hub.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-dark.png">
+  <img alt="Research Pi Web Hub with the Leader’s wind power forecast table and the Analysis error chart side by side" src="docs/assets/web-hub.png">
+</picture>
+
+*In the Wind Atlas demo, Leader delegates the forecast comparison while Analysis reviews the results using simulated data.*
 
 For this Windows WSL2 branch, follow the [WSL2 setup and isolation guide](docs/windows-wsl-guide.md).
 

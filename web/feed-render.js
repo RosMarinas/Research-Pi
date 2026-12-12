@@ -1,7 +1,7 @@
 import { messageCopyButton } from "./clipboard.js";
 import { parseMessage } from "./drafts.js";
 import { addFileChip } from "./file-links.js";
-import { actionIcon, icon } from "./icons.js";
+import { actionIcon, icon, iconLabel } from "./icons.js";
 import { decorateResearch } from "./research-cards.js";
 import { activityInfo, activitySummary } from "./tool-activity.js";
 import { setImageData } from "./image-data.js";
@@ -143,8 +143,6 @@ export function createFeedRenderer({
     return expanded.has(detail.id) && !(phase === "completed" && expanded.get(detail.id));
   }
   function activityList(rows, offset, expanded) {
-    const failed = rows.find(row => activityInfo(row).phase === "failed");
-    const running = rows.find(row => row.phase === "running");
     function buildList() {
       const list = el("div", "activity-list");
       for (let i = 0; i < rows.length; i++) {
@@ -266,18 +264,16 @@ export function createFeedRenderer({
       return list;
     }
     if (rows.length === 1) return buildList();
+    const { label, phase, running, failure, count } = activitySummary(rows);
     const group = el("details", "activity-group");
     group.id = "group-" + activityKey(rows[0], offset);
-    if (failed) group.dataset.error = "";
+    if (failure) group.dataset.error = "";
     const summary = el("summary", "activity-group-label");
-    summary.append(el("span", "activity-object", activitySummary(rows)));
-    const phase = running ? "running"
-      : failed ? "failed"
-      : rows.every((r) => r.kind === "tool" && r.phase !== "unconfirmed") ? "completed"
-      : "recorded";
     const mark = el("span", "activity-mark", { completed: "✓", failed: "!" }[phase] || "");
     mark.dataset.phase = phase;
-    summary.prepend(mark);
+    if (phase === "mixed") icon(mark, "layers");
+    summary.append(mark, el("span", "activity-object", label));
+    if (count) summary.append(el("small", "activity-count", count));
     if (running) summary.append(toolTimer(running));
     else if (rows.every(row => Number.isFinite(row.durationMs))) {
       const total = rows.reduce((sum, row) => sum + row.durationMs, 0);
@@ -285,7 +281,7 @@ export function createFeedRenderer({
       duration.title = "Combined tool time";
       summary.append(duration);
     }
-    if (failed) summary.append(el("span", "tool-failure", errorSummary(failed)));
+    if (failure) summary.append(el("span", "tool-failure", errorSummary(failure)));
     group.append(summary);
     fillOnOpen(group, keepOpen(group, phase, expanded), () => group.append(buildList()));
     return group;
@@ -340,7 +336,7 @@ export function createFeedRenderer({
     return node;
   }
   function refreshRoutes() {
-    root.querySelectorAll(".mail-route").forEach(paintRoute);
+    root.querySelectorAll(".mail-route[data-from]").forEach(paintRoute);
   }
   const clock = new Intl.DateTimeFormat(undefined, {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
   function messageArticle(m, key, expanded) {
@@ -349,11 +345,19 @@ export function createFeedRenderer({
       box.id = "msg-" + key;
       const head = el("summary");
       box.dataset.kind = card.kind;
-      const title = el("span", "event-title", [card.label, card.title].filter(Boolean).join(" · "));
-      if (card.from || card.to) {
-        title.replaceChildren(el("strong", "mail-purpose", intentName[card.messageType] || card.label), routeNode(card.from, card.to));
+      const title = el("span", "event-title");
+      const routed = card.from || card.to;
+      const badge = card.kind === "dispatch" || card.kind === "message";
+      if (badge || routed) {
+        const purpose = el("strong", "mail-purpose", intentName[card.messageType] || card.label);
+        if (badge) iconLabel(purpose, card.kind, purpose.textContent);
+        const route = routed ? routeNode(card.from, card.to) : el("span", "mail-route", card.title);
+        title.append(purpose, " ", route);
         box.dataset.communication = "";
-      } else if (["dispatch", "message", "result", "analysis"].includes(card.kind)) box.dataset.communication = "";
+      } else {
+        title.textContent = [card.label, card.title].filter(Boolean).join(" · ");
+        if (card.kind === "result" || card.kind === "analysis") box.dataset.communication = "";
+      }
       title.title = title.textContent;
       const excerpt = el("span", "event-excerpt", card.summary);
       const stamp = m.timestamp ? new Date(m.timestamp) : null;

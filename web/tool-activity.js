@@ -156,16 +156,37 @@ export function activityInfo(row) {
 }
 export function activitySummary(rows) {
   const groups = new Map();
+  let running, firstFailure, tools = 0, completed = 0, failed = 0;
   for (const row of rows) {
-    const {verb,unit,object}=activityInfo(row);
-    const g=groups.get(verb)||{count:0,unit,paths:new Set()};
-    if(unit==="file" && object){if(!g.paths.has(object)){g.paths.add(object);g.count++}}
-    else g.count++;
+    const { verb, unit, object, phase } = activityInfo(row);
+    if (phase === "running") running ??= row;
+    // Count individual calls before grouping repeated reads of the same file.
+    if (row.kind === "tool") {
+      tools++;
+      if (phase === "failed") {
+        firstFailure ??= row;
+        failed++;
+        continue;
+      }
+      if (phase === "completed") completed++;
+    }
+    const g = groups.get(verb) || { count: 0, unit, paths: new Set() };
+    if (unit === "file" && object) {
+      if (g.paths.has(object)) continue;
+      g.paths.add(object);
+    }
+    g.count++;
     groups.set(verb, g);
   }
-  return [...groups]
+  const label = [...groups]
     .map(([verb, { count, unit }]) => unit === "time" && ["Start agent", "Status check", "Result lookup"].includes(verb) ? verb + " × " + count : verb + " " + count + " " + unit + (count === 1 ? "" : "s"))
     .join(", ");
+  if (running) return { label, phase: "running", running };
+  if (tools && failed === tools)
+    return { label: tools === 1 ? "1 tool call" : tools + " tool calls", phase: "failed", failure: firstFailure };
+  if (failed && completed + failed === tools)
+    return { label, phase: "mixed", count: completed + "/" + tools + " succeeded" };
+  return { label, phase: completed === rows.length ? "completed" : "recorded" };
 }
 
 // Keep only the fields the card uses; a result can contain a full job snapshot.
