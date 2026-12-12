@@ -347,9 +347,8 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; backg
 @media (prefers-contrast: more), (forced-colors: active) {
   .workspace-pane[data-split]:not(.focused, :hover) { --chrome-opacity: 1; }
 }
-.pane-close { position: absolute; top: 13px; right: 8px; width: 30px; height: 30px; border-radius: 50%; color: var(--muted); }
+.workspace-pane > .pane-close { position: absolute; top: 13px; right: 8px; width: 30px; height: 30px; border-radius: 50%; color: var(--muted); }
 .pane-close:is(:hover, :focus-visible) { background: var(--surface-container); color: var(--ink); }
-.workspace-pane:not([data-split]) > .pane-close { display: none; }
 .pane-move-handle { cursor: grab; touch-action: none; user-select: none; }
 .pane-move-handle:active { cursor: grabbing; }
 .tile-divider { z-index: 1; touch-action: none; background: var(--surface); }

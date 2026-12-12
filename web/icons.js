@@ -21,6 +21,8 @@ const shapes = {
   previous: "M20 12H5m6-6-6 6 6 6",
   wrap: "M3 5h18M3 10h13a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 16h4",
   compare: "M3 4h18v16H3zM12 2v20m-8-6 3-3 3 2m3-2 3-3 4 4",
+  maximize: "M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5",
+  restore: "M9 4v5H4m11-5v5h5m-5 11v-5h5M9 20v-5H4",
   open: "M14 3h7v7m0-7L10 14M10 5H4v15h15v-6",
   file: "M5 3h9l5 5v13H5zM14 3v6h5",
   filter: "M3 5h18M6 12h12M9 19h6",

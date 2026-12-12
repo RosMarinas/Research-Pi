@@ -23,7 +23,7 @@ header small { margin-left: auto; color: var(--muted); }
   background: var(--surface);
   box-shadow: inset 0 2px var(--pane-focus, transparent);
 }
-.tile-client[data-split] main > header,
+.tile-client[data-split] main > header { padding-right: 8px; }
 .workspace-pane[data-split] .runtime-pane header { padding-right: 44px; }
 .tile-client main > header .agent-mark { margin-inline-end: 6px; width: 32px; height: 32px; font-size: 19px; }
 .tile-client main > header button:not(#crumb, #runtime-count) {
@@ -1147,8 +1147,8 @@ details[open] > summary.pi-tree-row::before { transform: rotate(135deg); }
 .pi-artifact-header button, .pi-compare-toolbar button, .pi-artifact-select { flex: none; min-width: 28px; min-height: 26px; border-radius: 6px; color: var(--muted); }
 .pi-artifact-header button:hover, .pi-compare-toolbar button:hover, .pi-artifact-select:hover { background: var(--surface-low); }
 .pi-artifact-header button:disabled { opacity: 0.35; }
-.pi-artifact-tabs { display: flex; gap: 3px; padding: 7px 12px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
-.pi-artifact-tabs button { padding: 5px 9px; border-radius: 7px; color: var(--muted); font-size: 11.5px; white-space: nowrap; flex: none; }
+.pi-artifact-tabs { display: flex; gap: 3px; padding: 7px min(12px, 3%); border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.pi-artifact-tabs button { padding: 5px min(9px, 2.5%); border-radius: 7px; color: var(--muted); font-size: 11.5px; white-space: nowrap; flex: none; }
 .pi-artifact-tabs button[aria-pressed="true"] { color: var(--on-primary-container); background: var(--primary-container); }
 .pi-artifact-grid { display: grid; min-height: 0; grid-template-columns: repeat(auto-fill, minmax(min(108px, 100%), 1fr)); gap: 8px; padding: 10px; overflow: auto; }
 .pi-artifact-card { position: relative; display: grid; min-width: 0; grid-template-rows: 96px auto; gap: 5px; padding: 5px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }

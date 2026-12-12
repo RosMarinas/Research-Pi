@@ -543,6 +543,7 @@ function mountPane(id, content) {
   close.title = "Close pane";
   close.setAttribute("aria-label", close.title);
   close.onclick = () => closePane(id);
+  content.paneClose = close;
   content.dataset.pane = id;
   pane.append(content, close);
   canvas.append(pane);
@@ -657,7 +658,8 @@ function mountChat(content, node) {
             stream.addEventListener(type, e => content.client.event(type, e.data));
           stream.onopen = () => content.client.event("changed", "{}");
         }
-        bindDrag(content.shadowRoot.querySelector("main > header"), node.actor, workspace, node.id);
+        const header = content.shadowRoot.querySelector("main > header");
+        bindDrag(header, node.actor, workspace, node.id);
         content.client.layout(content.layout);
         runtimeBadge(content.shadowRoot.querySelector("#runtime-count"), workspace);
         if (browsingOffline && state.active === node.id) content.client.openFiles();
@@ -665,6 +667,8 @@ function mountChat(content, node) {
           content.client.openFile(content.pendingFile);
           delete content.pendingFile;
         }
+        // Keep the close button with Chat when Files or Preview takes the right edge.
+        header.append(content.paneClose);
       })
       .catch((error) => {
         if (!content.isConnected) return;
@@ -758,8 +762,10 @@ function draw() {
       if (!isRuntime) mountChat(f, r.n);
     }
     const pane = f.parentElement;
+    const multiple = !!state.tree.axis;
     pane.classList.toggle("focused", state.active === r.n.id);
-    pane.toggleAttribute("data-split", !!state.tree.axis);
+    pane.toggleAttribute("data-split", multiple);
+    f.paneClose.hidden = !multiple;
     bounds(pane, r);
     if (isRuntime) {
       $("#workspace-error")?.replaceChildren();
@@ -767,7 +773,6 @@ function draw() {
       if (!runtimeCache.has(project.id)) readRuntime(project);
       continue;
     }
-    const multiple = !!state.tree.axis;
     const drawer = needsMenu();
     if (f.layout?.multiple !== multiple || f.layout.drawer !== drawer) {
       f.layout = { multiple, drawer, contextName: contextName(project) };

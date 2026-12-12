@@ -42,10 +42,11 @@ export function mountFileLayout(surface, storageKey) {
     const header = panel.querySelector("header"), title = header.querySelector("strong");
     const tab = document.createElement("button");
     tab.textContent = labels[id]; tab.onclick = () => select(id); tabs.append(tab);
-    const focus = actionIcon(document.createElement("button"), "◫", "Focus pane");
+    const focus = document.createElement("button");
     focus.classList.add("file-layout-focus");
     focus.onclick = () => { maximized = !maximized; select(id); };
-    header.append(focus);
+    // All three headers end with their own close action.
+    header.lastElementChild.before(focus);
     controls.set(id,{tab,focus,title});
     title.title ||= labels[id];
     title.ondragstart = e => {
@@ -90,7 +91,7 @@ export function mountFileLayout(surface, storageKey) {
       const {tab,focus,title} = controls.get(id);
       tab.hidden = !visible.includes(id); tab.setAttribute("aria-pressed",String(id === focused));
       focus.hidden = !active || narrow;
-      focus.title = focus.ariaLabel = maximized ? "Restore split" : "Focus pane";
+      actionIcon(focus, maximized ? "restore" : "maximize", maximized ? "Restore split" : "Focus pane");
       title.draggable = active && !single;
       panel.classList.toggle("inactive-file-view",single && id!==focused);
       if (active && visible.includes(id)) {
