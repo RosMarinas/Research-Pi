@@ -3,13 +3,13 @@
 [English](README.md) · 简体中文
 
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.19-339933)](docs/installation.md)
-[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.9.0-0f766e)](#)
+[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.10.0-0f766e)](#)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL2-475569)](docs/installation.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > **Session is not enough for research. Project is.**
 
-面向科研的多 Agent 工作台（基于 **Pi Core 1.9.0**，支持 macOS、Linux 与 WSL2）。它关心的不只是“代码跑没跑通”，而是：**实验是否检验了预期假设、证据支持什么结论、下一步做什么最有信息量**。
+面向科研的多 Agent 工作台（基于 **Pi Core 1.10.0**，支持 macOS、Linux 与 WSL2）。它关心的不只是“代码跑没跑通”，而是：**实验是否检验了预期假设、证据支持什么结论、下一步做什么最有信息量**。
 
 ![Research Pi Web Hub](docs/assets/web-hub.png)
 
@@ -51,6 +51,10 @@ cd /path/to/your-research-project
 pi          # 启动交互式 TUI（或执行 `pi open` 后台启动并打开浏览器）
 ```
 
+Pi Core 1.10.0 在 `openai` 和 `openai-codex` 下新增了 `gpt-6.3-astra`。升级后请重启 Host 以加载新版 Core，再用 `/model` 选择模型。原有默认模型保持不变。
+
+模型面板从 Pi Core 实时读取各模型的推理档位，支持按模型设置[自适应或固定压缩阈值](docs/configuration.md#research-compact-and-projectview)，并预览软、硬阈值对应的 token 数。
+
 <details>
 <summary>Linux / WSL2 系统依赖与源码运行方式</summary>
 
@@ -58,7 +62,7 @@ pi          # 启动交互式 TUI（或执行 `pi open` 后台启动并打开浏
 - **从源码运行**：
   ```sh
   git clone https://github.com/RosMarinas/Research-Pi.git && cd Research-Pi
-  npm ci --ignore-scripts && ./run-pi.sh setup
+  npm ci && ./run-pi.sh setup
   ./run-pi.sh --workspace /path/to/your-research-project
   ```
 - 若本机同时安装过原生 Pi，入口区分与排查见 [常见问题](docs/troubleshooting.md)。

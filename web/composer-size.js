@@ -1,6 +1,8 @@
-export function mountComposerSize(host, composer, input, grip, sizeKey) {
-  let composerSize = JSON.parse(localStorage.getItem(sizeKey) || "{}");
+export function mountComposerSize(host, composer, input, grip, sizeKey, signal) {
+  const composerSize = JSON.parse(localStorage.getItem(sizeKey) || "{}");
   let drag = null;
+  let moved = false;
+  let pendingToggle;
 
   const sizeClass = () =>
     host.clientWidth <= 440 || host.clientHeight <= 300 ? "narrow" : "wide";
@@ -40,36 +42,45 @@ export function mountComposerSize(host, composer, input, grip, sizeKey) {
     }
     fitComposer();
   }
+  function finishDrag(event) {
+    if (!drag || (event.pointerId != null && event.pointerId !== drag.pointerId)) return;
+    const { pointerId } = drag;
+    drag = null;
+    if (grip.hasPointerCapture(pointerId)) grip.releasePointerCapture(pointerId);
+    if (moved) storeComposer();
+  }
   grip.onpointerdown = (event) => {
-    if (event.button !== 0) return;
-    drag = { y: event.clientY, height: input.offsetHeight, moved: false };
+    if (drag || !event.isPrimary || event.button !== 0) return;
+    event.preventDefault();
+    clearTimeout(pendingToggle);
     grip.setPointerCapture(event.pointerId);
+    moved = false;
+    drag = { pointerId: event.pointerId, y: event.clientY, height: input.offsetHeight };
   };
   grip.onpointermove = (event) => {
-    if (!drag) return;
+    if (event.pointerId !== drag?.pointerId) return;
+    // A release outside the window may never send pointerup to this grip.
+    if (!(event.buttons & 1) || !grip.hasPointerCapture(event.pointerId)) return finishDrag(event);
     const dy = drag.y - event.clientY;
-    if (!drag.moved && Math.abs(dy) < 4) return;
-    drag.moved = true;
+    if (!moved && Math.abs(dy) < 4) return;
+    moved = true;
     resizeComposer(drag.height + dy);
   };
-  let suppressClick = false;
-  grip.onpointerup = () => {
-    suppressClick = !!drag?.moved;
-    drag = null;
+  grip.onpointerup = grip.onpointercancel = grip.onlostpointercapture = finishDrag;
+  window.addEventListener("blur", finishDrag, { signal });
+  function toggleCompact() {
+    composerSize[sizeClass()] = !composer.classList.contains("compact");
+    fitComposer();
     storeComposer();
-  };
-  grip.onpointercancel = () => {
-    drag = null;
-  };
+  }
   grip.onclick = (event) => {
-    if (!(event.detail && suppressClick)) {
-      composerSize[sizeClass()] = !composer.classList.contains("compact");
-      fitComposer();
-      storeComposer();
-    }
-    suppressClick = false;
+    clearTimeout(pendingToggle);
+    if (!event.detail) return toggleCompact();
+    // Collapsing immediately would move the grip away from the second click.
+    if (!moved && event.detail === 1) pendingToggle = setTimeout(toggleCompact, 280);
   };
   grip.ondblclick = () => {
+    if (moved) return;
     delete composerSize.manual;
     delete composerSize.height;
     composerSize[sizeClass()] = false;
@@ -79,17 +90,17 @@ export function mountComposerSize(host, composer, input, grip, sizeKey) {
   grip.onkeydown = (event) => {
     if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
     event.preventDefault();
+    clearTimeout(pendingToggle);
     resizeComposer(input.offsetHeight + (event.key === "ArrowUp" ? 24 : -24));
     storeComposer();
   };
-  input.addEventListener("input", fitComposer);
+  input.addEventListener("input", fitComposer, { signal });
   const observer = new ResizeObserver(fitComposer);
   observer.observe(host);
-  const origDisconnect = observer.disconnect.bind(observer);
-  observer.disconnect = () => {
-    origDisconnect();
-    input.removeEventListener("input", fitComposer);
-  };
+  signal.addEventListener("abort", () => {
+    clearTimeout(pendingToggle);
+    observer.disconnect();
+  }, { once: true });
   fitComposer();
-  return { fitComposer, observer };
+  return fitComposer;
 }

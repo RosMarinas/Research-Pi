@@ -394,6 +394,7 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 				? "🔓 full access"
 				: `🔒 project${count ? ` · ${count} grant${count === 1 ? "" : "s"}` : ""}`
 			: "🔒 boundary failed closed";
+		pi.events.emit("research:boundary", label);
 		ctx.ui.setStatus("boundary", ctx.ui.theme.fg(runtime ? "accent" : "error", label));
 	};
 
@@ -695,6 +696,7 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 			wslIsolation = undefined;
 			capabilityContext = undefined;
 			initializationError = error instanceof Error ? error.message : String(error);
+			pi.events.emit("research:boundary", "🔒 boundary failed closed");
 			ctx.ui.setStatus("boundary", ctx.ui.theme.fg("error", "🔒 boundary failed closed"));
 			ctx.ui.notify(`Research Pi project boundary failed to initialize: ${initializationError}`, "error");
 		}

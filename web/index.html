@@ -30,28 +30,29 @@
             ◧
           </button>
         </div>
-        <button id="jump-open" aria-haspopup="dialog"><span aria-hidden="true"></span>Jump<kbd></kbd></button>
+        <button id="jump-open" aria-haspopup="dialog"><span aria-hidden="true"></span>Quick jump<kbd></kbd></button>
         <div class="navhead">
           Projects<button id="add" title="Open project" aria-label="Open project">
             ＋
           </button>
         </div>
         <nav aria-label="Projects"></nav>
-        <button id="theme-open" aria-haspopup="dialog">Theme</button>
+        <div id="host-connection" role="status" hidden></div>
+        <button id="theme-open" aria-haspopup="dialog"><span></span>Theme<span class="theme-name"></span></button>
       </aside>
       <button id="shade" aria-label="Close navigation"></button>
       <main></main>
     </div>
 
-    <dialog id="appearance">
+    <dialog id="appearance" aria-label="Appearance">
       <header>
-        <strong>Theme</strong
+        <strong>Appearance</strong
         ><button type="button" class="close" aria-label="Close appearance settings">×</button>
       </header>
       <section>
         <h3>Mode</h3>
         <div data-options="mode"></div>
-        <h3>Accent</h3>
+        <h3>Color theme</h3>
         <div data-options="palette"></div>
         <h3>Notifications</h3>
         <div data-options="notify"></div>
@@ -85,23 +86,24 @@
         <main>
           <header>
             <button class="mobile" aria-label="Open project navigation">☰</button
-            ><div class="pane-identity"><span id="projectName">Research Pi</span><strong><button id="crumb" type="button" aria-haspopup="dialog" title="Switch agent in this worktree"></button></strong></div><small id="status"></small
+            ><span class="agent-mark" aria-hidden="true"></span><div class="pane-identity"><span id="projectName">Research Pi</span><strong><button id="crumb" type="button" aria-haspopup="dialog" title="Switch agent in this worktree"></button></strong></div><small id="status"></small
             ><button id="runtime-count" hidden aria-label="Worktree agents"></button><button
               id="history"
               title="Command history · Esc Esc"
               aria-label="Command history"
             >
-              ↶</button
-            ><button id="open-analysis" type="button" title="Analysis" aria-label="Analysis"><span class="analysis-icon" aria-hidden="true"></span></button><button id="session-menu" type="button" title="Session actions" aria-label="Session actions" aria-haspopup="menu" aria-expanded="false" hidden></button><button id="split" title="Toggle split pane" aria-label="Toggle split pane">
+              ↶</button>
+            <button class="pi-artifact-button" type="button" data-icon="folder" title="Files" aria-label="Files" aria-controls="worktree-files" aria-expanded="false"></button>
+            <button id="open-analysis" type="button" title="Analysis" aria-label="Analysis"><span class="analysis-icon" aria-hidden="true"></span></button><button id="session-menu" type="button" title="Session actions" aria-label="Session actions" aria-haspopup="menu" aria-expanded="false" hidden></button><button id="split" title="Toggle split pane" aria-label="Toggle split pane">
               ◫
             </button>
           </header>
           <div id="session-menu-list" class="session-menu-list" role="menu" hidden></div>
+          <div class="feed-indexes"><small id="leader-dock" hidden></small></div>
           <section id="scroll">
             <div class="column"><div id="feed"></div></div>
           </section>
           <footer>
-            <small id="leader-dock" hidden></small>
             <div class="footer-status-row">
               <div id="working" hidden><span role="status">Working…</span></div>
               <button type="button" id="changes-bar" class="changes-bar" hidden></button>
@@ -138,15 +140,16 @@
                 <div class="controls">
                   <button id="model" aria-haspopup="dialog"></button>
                 </div>
-                <button
-                  type="button"
-                  id="context"
-                  hidden
-                  aria-haspopup="dialog"
-                ></button
-                ><button class="send composer-action" data-icon="send" aria-label="Send" title="Send" disabled>
+                <button class="send composer-action" data-icon="send" aria-label="Send" title="Send" disabled>
                 </button><button type="button" id="stop-turn" class="composer-action" data-icon="stop" title="Stop response (Esc)" hidden></button>
               </div>
+            </div>
+            <div class="session-metrics">
+              <span id="access-mode"></span>
+              <span id="speed"></span>
+              <span id="token-counts"></span>
+              <span id="cache-rate"></span>
+              <button type="button" id="context" hidden aria-haspopup="dialog"></button>
             </div>
           </footer>
         </main>
@@ -203,6 +206,18 @@
                 /><button type="button" class="reset-window">Reset</button>
               </div>
               <p id="window-hint"></p>
+              <div class="compact-controls">
+                <label>Compaction
+                  <select id="compact-mode"><option value="adaptive">Adaptive</option><option value="fixed">Fixed</option></select>
+                </label>
+                <label>Hard <span id="hard-unit"></span>
+                  <input type="number" id="compact-hard" min="0" step="any" />
+                </label>
+                <label>Soft <span>% of hard</span>
+                  <input type="number" id="compact-soft" min="0" max="100" step="any" />
+                </label>
+              </div>
+              <p id="compact-preview" aria-live="polite"></p>
             </div>
             <div class="model-apply">
               <div>

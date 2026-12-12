@@ -1,3 +1,4 @@
+import { validCompactionPolicy } from "./compaction-limits.mjs";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -113,6 +114,10 @@ export function validateResearchPiConfig(config) {
 	if (!plainObject(compact.modelOverrides)) throw new Error("research.compaction.modelOverrides must be an object");
 	for (const [model, thresholds] of Object.entries(compact.modelOverrides)) {
 		if (!plainObject(thresholds)) throw new Error(`Compaction override for ${model} must be an object`);
+		if ("mode" in thresholds) {
+			if (!validCompactionPolicy(thresholds) || "legacy" in thresholds) throw new Error(`Invalid compaction policy for ${model}`);
+			continue;
+		}
 		positiveInteger(thresholds.softTokens, `compaction ${model}.softTokens`);
 		positiveInteger(thresholds.hardTokens, `compaction ${model}.hardTokens`);
 		if (thresholds.softTokens >= thresholds.hardTokens) throw new Error(`Compaction ${model}.softTokens must be below hardTokens`);

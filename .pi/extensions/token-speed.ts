@@ -15,6 +15,7 @@ export default function researchTokenSpeed(pi: ExtensionAPI) {
 			setStatus(key: string, text: string | undefined) {
 				if (key !== "tokenSpeed") return ctx.ui.setStatus(key, text);
 				component?.update(text);
+				pi.events.emit("research:performance", component?.text);
 				requestRender?.();
 			},
 		};

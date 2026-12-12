@@ -2,13 +2,13 @@ import { starterCards, stageStarter } from "./starter-cards.js";
 import { createSidebar } from "./sidebar.js";
 import { subscribeWorkspace } from "./workspace-events.js";
 import { statusLabel } from "./status.js";
-import { skeleton } from "./ui.js";
+import { skeleton, waitFor, setText } from "./ui.js";
 import { createPanePoller } from "./pane-poll.js";
 import { removeLegacyEmptyPanes } from "./drafts.js";
 import { api, bridgeStarting } from "./api.js";
-import { mountAppearance, assignTones, notificationsEnabled } from "./appearance.js";
+import { mountAppearance, notificationsEnabled } from "./appearance.js";
 import { leaf, leaves, change, insert, moveLeaf, geometry, dropSide, splitHandle, describeHandle, placeBounds as bounds } from "./tiles.js";
-import { icon, mountIcons } from "./icons.js";
+import { icon, iconLabel, mountIcons } from "./icons.js";
 mountIcons(document);
 const $ = (s) => document.querySelector(s);
 const make = (tag, cls, text) => {
@@ -16,12 +16,14 @@ const make = (tag, cls, text) => {
   node.className = cls;
   if (text) {
     node.textContent = text;
-    icon(node, text);
+    if (text.length === 1) icon(node, text);
   }
   return node;
 };
 const analysisPane = "@analysis";
 const runtimePane = "@runtime";
+const restarts = new Map();
+let streamState = "connecting";
 const runtimeCache = new Map();
 const runtimeReads = new Set();
 const paintedRuntime = new WeakMap();
@@ -104,7 +106,7 @@ const shell = $("#app");
 shell.classList.add("workspace-shell");
 const sidebarKey = "rpi-sidebar-v1";
 const sidebar = JSON.parse(
-  localStorage.getItem(sidebarKey) || '{"width":240,"hidden":false}',
+  localStorage.getItem(sidebarKey) || '{"width":260,"hidden":false}',
 );
 function needsMenu() {
   return innerWidth <= 700 || sidebar.hidden;
@@ -177,7 +179,7 @@ grip.onkeydown = (e) => {
   localStorage.setItem(sidebarKey, JSON.stringify(sidebar));
 };
 grip.ondblclick = () => {
-  sidebar.width = 240;
+  sidebar.width = 260;
   applySidebar();
   localStorage.setItem(sidebarKey, JSON.stringify(sidebar));
 };
@@ -300,6 +302,7 @@ function openTile(p, actor, source) {
   document.body.classList.remove("open");
 }
 async function readRuntime(p, force = false) {
+  if (restarts.has(p.id)) return;
   if (
     runtimeReads.has(p.id) ||
     (!force && Date.now() - (runtimeCache.get(p.id)?.checked || 0) < 4500)
@@ -357,7 +360,13 @@ function runtimeBadge(button, p) {
   const user = rows?.filter(r => r.group === "user").length;
   const waiting = rows?.filter(r => r.group === "waiting").length;
   if (button.id === "runtime-count") button.hidden = !rows;
-  button.textContent = rows ? ["◉ " + running, user && "? " + user, waiting && "◷ " + waiting].filter(Boolean).join(" · ") : "◉";
+  if (rows) {
+    const counts = [String(running), user && "?" + user, waiting && "◷ " + waiting];
+    iconLabel(button, "agents", counts.filter(Boolean).join(" · "));
+  } else {
+    button.replaceChildren();
+    icon(button, "agents");
+  }
   button.title = treeName(p) + " · Runtime" + (rows ? " · " + running + " running · " + user + " awaiting you · " + waiting + " waiting" : "");
   button.setAttribute("aria-label", button.title);
 }
@@ -640,10 +649,11 @@ function mountChat(content, node) {
           poller,
           canReveal: sessionInfo?.localCapabilities?.revealInFinder !== false,
         });
+        if (restarts.has(workspace.id)) content.client.setRestarting(true);
         if (analysis) {
           const stream = new EventSource("/api/projects/" + paneHost.id + "/events?stream=message");
           content.analysisEvents = stream;
-          for (const type of ["changed", "notice", "delta", "model-error", "tool"])
+          for (const type of ["changed", "notice", "speed", "delta", "model-error", "tool"])
             stream.addEventListener(type, e => content.client.event(type, e.data));
           stream.onopen = () => content.client.event("changed", "{}");
         }
@@ -710,7 +720,6 @@ function draw() {
     $("#workspace-error").replaceChildren(page);
     return;
   }
-  if (assignTones(leaves(state.tree))) write();
   lastView = geometry(state.tree, board.clientWidth, board.clientHeight);
   Object.assign(canvas.style, {
     width: lastView.w + "px",
@@ -758,21 +767,10 @@ function draw() {
       if (!runtimeCache.has(project.id)) readRuntime(project);
       continue;
     }
-    const layoutKey = [
-      !!state.tree.axis,
-      needsMenu(),
-      r.n.tone,
-      document.documentElement.dataset.palette,
-      document.documentElement.dataset.mode,
-    ].join(":");
-    if (f.dataset.layout !== layoutKey) {
-      f.dataset.layout = layoutKey;
-      f.layout = {
-        multiple: !!state.tree.axis,
-        drawer: needsMenu(),
-        tone: r.n.actor === "leader" ? null : r.n.tone,
-        contextName: contextName(project),
-      };
+    const multiple = !!state.tree.axis;
+    const drawer = needsMenu();
+    if (f.layout?.multiple !== multiple || f.layout.drawer !== drawer) {
+      f.layout = { multiple, drawer, contextName: contextName(project) };
       f.client?.layout(f.layout);
     }
     f.title = title(r.n.actor);
@@ -960,22 +958,76 @@ function bindDrag(b, id, owner = project, source = null) {
     }
   };
 }
+const connection = $("#host-connection");
+const progress = make("div", "host-progress");
+progress.hidden = true;
+progress.setAttribute("aria-hidden", "true");
+board.append(progress);
+const connectionLabels = {
+  connected: "Host connected",
+  connecting: "Connecting…",
+  restarting: "Restarting Host…",
+  reconnecting: "Reconnecting…",
+  offline: "Host offline",
+  disconnected: "Disconnected",
+};
+function paintConnection() {
+  const phase = restarts.get(project?.id);
+  let state = streamState;
+  if (!project?.connected) state = "offline";
+  else if (!navigator.onLine) state = "disconnected";
+  else if (phase) state = phase;
+  connection.hidden = !project;
+  connection.dataset.connection = state;
+  setText(connection, connectionLabels[state]);
+  progress.hidden = !phase;
+}
+
 async function restartHost(p) {
+  if (restarts.has(p.id)) return;
+  restarts.set(p.id, "restarting");
+  if (project?.id === p.id) {
+    stream?.close();
+    $("#workspace-error").replaceChildren();
+    for (const frame of frames.values()) frame.client?.setRestarting(true);
+  }
+  paintConnection();
+  nav();
   try {
-    const wasActive = project?.id === p.id;
-    await api("/api/projects/" + p.id + "/restart", {});
-    await discover();
-    const updated = projects.find((x) => x.id === p.id) || projects[0];
-    if (wasActive && updated) {
-      project = null;
-      switchProject(updated);
-    } else {
-      nav();
+    const path = "/api/projects/" + p.id;
+    const { instance } = await api(path + "/restart", {});
+    restarts.set(p.id, "reconnecting");
+    paintConnection();
+    nav();
+    // A process can be running before its session bridge is ready.
+    const ready = await waitFor(async () => {
+      try {
+        const { result } = await api(path + "/command", {
+          method: "state", instance, params: { view: "actor", sharedRead: true },
+        });
+        return result?.ready && result.sessionId;
+      } catch (error) {
+        if (bridgeStarting(error) || error.message === "Project is not connected") return false;
+        throw error;
+      }
+    }, { interval: 500 });
+    if (!ready) throw Error("Timed out waiting for the new Host session");
+    p.instance = instance;
+    const listed = projects.find(item => item.id === p.id);
+    if (listed) Object.assign(listed, { instance, connected: true, running: true });
+    runtimeCache.delete(p.id);
+    actorListState(p.id).checked = 0;
+  } catch (error) {
+    $("#workspace-error").replaceChildren(make("small", "restart-error",
+      contextName(p) + " · " + error.message));
+  } finally {
+    restarts.delete(p.id);
+    if (project?.id === p.id) {
+      project.instance = p.instance;
+      for (const frame of frames.values()) frame.client?.setRestarting(false, p.instance);
+      connectProject(project, "reconnecting");
     }
-  } catch (err) {
-    $("#workspace-error").replaceChildren(
-      make("small", "", err.message || "Failed to restart Host"),
-    );
+    paintConnection();
   }
 }
 async function stopHost(p) {
@@ -1022,6 +1074,7 @@ const nav = createSidebar({
   saved,
   switchProject,
   restartHost,
+  restarts,
   stopHost,
   actorListState,
   treeName,
@@ -1050,7 +1103,7 @@ async function readRoster(p) {
   return cached.rows;
 }
 async function refreshActors() {
-  if (!project?.connected) return;
+  if (!project?.connected || restarts.has(project.id)) return;
   const p = project,
     seq = revision;
   try {
@@ -1067,7 +1120,7 @@ async function refreshActors() {
       draw();
     }
   } catch (err) {
-    if (seq === revision) {
+    if (seq === revision && !restarts.has(p.id)) {
       const items = actorListState(p.id);
       items.error = bridgeStarting(err) ? "Connecting…" : err.message;
       if (items.open) nav();
@@ -1108,9 +1161,12 @@ function switchProject(p) {
   nav();
   $("#workspace-error").replaceChildren();
   draw();
-  if (!p.connected) {
-    return;
-  }
+  connectProject(p);
+}
+function connectProject(p, initial = "connecting") {
+  streamState = initial;
+  paintConnection();
+  if (!p.connected || restarts.has(p.id)) return;
   refreshActors();
   readRuntime(p);
   stream = subscribeWorkspace(
@@ -1123,6 +1179,12 @@ function switchProject(p) {
       actorListState(p.id).checked = 0;
       refreshActors();
       readRuntime(p, true);
+    },
+    state => {
+      if (p !== project) return;
+      if (state === "connecting" && streamState === "reconnecting") return;
+      streamState = state;
+      paintConnection();
     },
   );
 }
@@ -1244,7 +1306,6 @@ $("#openProject form").onsubmit = async (e) => {
   }
 };
 new ResizeObserver(draw).observe(board);
-window.addEventListener("rpi-theme-change", draw);
 function pollWorkspace(id, delay, run) {
   const tick = () => {
     run();
@@ -1348,7 +1409,9 @@ async function bootWorkspace() {
     nav();
     const page = workspaceTitle("Research workspace");
     const start = make("button", "open-project-action", "Open project");
-    start.append(make("span", "", "next"));
+    const arrow = make("span", "");
+    icon(arrow, "next");
+    start.append(arrow);
     start.onclick = () => openDialog();
     page.append(make("p", "", "Open a project folder to work with your research agents."), start,
       starterCards((text) => openDialog("", text), "Start with a question"));

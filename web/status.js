@@ -2,6 +2,8 @@
 import { setText } from "./ui.js";
 const states = {
   connecting: ["neutral", "Connecting…"],
+  restarting: ["running", "Restarting…"],
+  reconnecting: ["running", "Reconnecting…"],
   disconnected: ["neutral", "Disconnected"],
   offline: ["neutral", "Gateway disabled"],
   connection_error: ["error", "Connection error"],

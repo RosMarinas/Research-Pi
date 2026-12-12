@@ -1,3 +1,4 @@
+import { watch as watchDirectory } from "node:fs";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
@@ -101,6 +102,7 @@ function defaultKill(pid, signal = 0) {
 function publicWatch(watch) {
 	return {
 		id: watch.id,
+		...(watch.ownerActorId ? {ownerActorId: watch.ownerActorId, ownerJobId: watch.ownerJobId, ownerThreadId: watch.ownerThreadId} : {}),
 		kind: watch.kind,
 		status: watch.status,
 		deliveryState: watch.deliveryState ?? null,
@@ -149,6 +151,7 @@ function serializePersistedWatch(watch) {
 	const record = publicWatch(watch);
 	if (watch.capabilitySessionId) record.capabilitySessionId = watch.capabilitySessionId;
 	if (watch.projectRoot) record.projectRoot = watch.projectRoot;
+	if (watch.ownerActorId) record.ownerFullAccess = watch.ownerFullAccess === true;
 	return record;
 }
 
@@ -213,7 +216,7 @@ function matchesWatchFilter(watch, filter = {}) {
  */
 export async function authorizeWatchReadPath(targetPath, watch = {}, options = {}) {
 	const env = options.env ?? process.env;
-	if (researchPiFullAccessEnabled(env)) return { allowed: true };
+	if (watch.ownerFullAccess !== false && researchPiFullAccessEnabled(env)) return { allowed: true };
 	const rawRoot = watch.projectRoot ?? watch.cwd ?? options.projectRoot ?? options.cwd;
 	if (!rawRoot) return { allowed: true };
 
@@ -332,6 +335,10 @@ function buildWatchRecord(spec, nowMs) {
 
 	const base = {
 		id,
+		ownerActorId: spec.ownerActorId ?? null,
+		ownerJobId: spec.ownerJobId ?? null,
+		ownerThreadId: spec.ownerThreadId ?? null,
+		ownerFullAccess: spec.ownerActorId ? spec.ownerFullAccess === true : undefined,
 		kind,
 		status,
 		deliveryState,
@@ -358,7 +365,7 @@ function buildWatchRecord(spec, nowMs) {
 
 	if (kind === "timer") {
 		const { at, afterMs, everyMs } = spec;
-		if (!base.label) throw new Error("timer requires a label with the task for the Leader");
+		if (!base.label) throw new Error("timer requires a label describing the scheduled task");
 		if (timeoutMs !== null) throw new Error("Use at, afterMs, or everyMs to schedule a timer");
 		if (at != null && afterMs != null) throw new Error("Specify either at or afterMs for the first firing");
 		for (const duration of [afterMs, everyMs]) {
@@ -531,7 +538,7 @@ export function createRunSupervisor(options = {}) {
 	};
 
 	const ensureTimer = () => {
-		if (disposed || timer || !hasPendingWork()) return;
+		if (options.registrationOnly || disposed || timer || !hasPendingWork()) return;
 		timer = setInterval(() => {
 			if (disposed || inFlightPoll) return;
 			void pollOnce().catch(() => undefined);
@@ -775,9 +782,9 @@ export function createRunSupervisor(options = {}) {
 			if (disposed || clock() < dueMs) return;
 			const firedAt = new Date(clock()).toISOString();
 			const fired = { ...watch, status: "completed", settledAt: firedAt, updatedAt: firedAt, summary: watch.label, lastError: null };
-			await onSettled?.(publicWatch(fired));
+			const delivery = await onSettled?.(publicWatch(fired));
 			let next = { ...fired, deliveryState: "delivered" };
-			if (watch.everyMs) {
+			if (watch.everyMs && !delivery?.retired) {
 				// Keep the original cadence and coalesce missed occurrences into this delivery.
 				const steps = Math.max(1, Math.floor((clock() - dueMs) / watch.everyMs) + 1);
 				next = { ...watch, at: new Date(dueMs + steps * watch.everyMs).toISOString(), updatedAt: firedAt, lastError: null };
@@ -797,9 +804,16 @@ export function createRunSupervisor(options = {}) {
 			(watch) => watch.status === "watching" && matchesRegisteredScopes(watch),
 		);
 		const newlySettled = [];
+		// Actor cancellation may come from a different process. Stop probing
+		// even when a cancelled file or PID would otherwise never settle.
+		const persisted = active.some(watch => watch.ownerActorId) ? await readMergedPersistedMap() : null;
 
 		for (const watch of active) {
 			if (disposed || watch.status !== "watching") continue;
+			if (watch.ownerActorId && persisted && !persisted.has(watch.id)) {
+				watches.delete(watch.id);
+				continue;
+			}
 			let outcome = { settled: false };
 			try {
 				if (watch.kind === "timer") {
@@ -1089,9 +1103,22 @@ export function createRunSupervisor(options = {}) {
 		return loaded;
 	};
 
+	let registrations;
+	const observeRegistrations = async scope => {
+		registerScope(scope);
+		await mkdir(dirname(watchesPath), { recursive: true, mode: 0o700 });
+		if (!registrations && !disposed) {
+			registrations = watchDirectory(dirname(watchesPath), { persistent: false }, (_event, name) => {
+				if (!disposed && (!name || name === "watches.json")) void rehydrate().catch(error => console.error("Watch registration:", error.message));
+			});
+		}
+		return rehydrate();
+	};
+
 	const dispose = async () => {
 		if (disposed) return;
 		disposed = true;
+		registrations?.close();
 		stopTimer();
 		if (supervisors.get(stateRoot) === api) supervisors.delete(stateRoot);
 		await pollQueue.catch(() => undefined);
@@ -1107,6 +1134,7 @@ export function createRunSupervisor(options = {}) {
 		list,
 		listAll,
 		cancel,
+		observeRegistrations,
 		rehydrate,
 		registerScope,
 		pollOnce,

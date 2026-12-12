@@ -69,11 +69,18 @@
           "properties": {
             "modelOverrides": {
               "type": "object",
-              "description": "Compaction thresholds by exact model ID or family prefix ending in *. Exact IDs take precedence; otherwise the longest prefix wins.",
+              "description": "Compaction thresholds by provider/model, exact model ID or family prefix ending in *. Exact IDs take precedence; otherwise the longest prefix wins.",
               "additionalProperties": {
                 "type": "object",
-                "required": ["softTokens", "hardTokens"],
+                "oneOf": [
+                  { "required": ["softTokens", "hardTokens"] },
+                  { "required": ["mode", "hard", "softPercent"], "properties": { "mode": { "const": "adaptive" }, "hard": { "maximum": 100 } } },
+                  { "required": ["mode", "hard", "softPercent"], "properties": { "mode": { "const": "fixed" }, "hard": { "type": "integer", "minimum": 2 } } }
+                ],
                 "properties": {
+                  "mode": { "enum": ["adaptive", "fixed"] },
+                  "hard": { "type": "number", "exclusiveMinimum": 0 },
+                  "softPercent": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 100 },
                   "softTokens": { "type": "integer", "minimum": 1 },
                   "hardTokens": { "type": "integer", "minimum": 1 }
                 },

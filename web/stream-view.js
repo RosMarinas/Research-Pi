@@ -3,13 +3,14 @@ import {disposeCodeBlocks} from "./code-blocks.js";
 import {releaseImages} from "./image-data.js";
 // Keep the unfinished block as a text node. Marked sees complete blocks once;
 // the committed Host entry resolves document-wide links and final GFM semantics.
-export function createStreamView(feed, bottom, render) {
+export function createStreamView(feed, onPaint, render) {
   let revision = 0,
     timestamp,
     article,
     tail,
     text,
     source = "",
+    trailing = "",
     pending = "",
     partial = "",
     fence = "",
@@ -19,14 +20,6 @@ export function createStreamView(feed, bottom, render) {
   const committedTimes = new Set();
   const blocks = [],
     deltas = [];
-  let following = true;
-  const observer = new IntersectionObserver(
-    ([entry]) => {
-      following = entry.isIntersecting;
-    },
-    { root: bottom.parentElement, rootMargin: "0px 0px 120px" },
-  );
-  observer.observe(bottom);
   function line(value) {
     const trimmed = value.trim();
     if (blank && trimmed && !/^\s/.test(value) && !fence && !math) {
@@ -90,8 +83,7 @@ export function createStreamView(feed, bottom, render) {
       text.data = pending + partial;
     } else if (deltas.length) text.appendData(deltas.join(""));
     deltas.length = 0;
-    if (following)
-      bottom.parentElement.scrollTop = bottom.parentElement.scrollHeight;
+    onPaint();
   }
   function clearPreview() {
     cancelAnimationFrame(frame);
@@ -103,7 +95,7 @@ export function createStreamView(feed, bottom, render) {
     }
     timestamp = undefined;
     article = null;
-    source = pending = partial = fence = math = "";
+    source = trailing = pending = partial = fence = math = "";
     blank = false;
     blocks.length = deltas.length = 0;
   }
@@ -116,6 +108,11 @@ export function createStreamView(feed, bottom, render) {
       revision++;
       if (timestamp !== messageTimestamp) clearPreview();
       timestamp = messageTimestamp;
+      // Keep trailing whitespace for the next word without growing an empty preview.
+      const chunk = trailing + delta;
+      delta = chunk.trimEnd();
+      trailing = chunk.slice(delta.length);
+      if (!delta) return;
       source += delta;
       deltas.push(delta);
       const lines = delta.split("\n");
@@ -132,6 +129,7 @@ export function createStreamView(feed, bottom, render) {
       }
       schedule();
     },
+    get visible() { return !!article?.isConnected; },
     get revision() { return revision; },
     get messageTimestamp() { return timestamp; },
     // Pi assigns the request start timestamp before the first text delta and
@@ -149,9 +147,6 @@ export function createStreamView(feed, bottom, render) {
     },
     clearPreview,
     reset() { committedTimes.clear(); clearPreview(); },
-    dispose() {
-      clearPreview();
-      observer.disconnect();
-    },
+    dispose: clearPreview,
   };
 }

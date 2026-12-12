@@ -779,6 +779,7 @@ export async function startCodexJob(options) {
 			experiment: options.experiment,
 		});
 		const request = {
+			watchStateRoot: process.env.RESEARCH_PI_STATE_DIR ?? dirname(dirname(jobRoot)),
 			...(options.imagePaths?.length ? {imagePaths:options.imagePaths} : {}),
 			version: 5,
 			dynamicToolProtocolVersion: CODEX_DYNAMIC_TOOL_PROTOCOL_VERSION,

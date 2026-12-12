@@ -272,7 +272,11 @@ function createSubagentRegistry(options = {}) {
 			cancel: async ({ jobId, actionId }) => await manager.cancel(jobId, actionId),
 			list: () => manager.list(backend),
 			dispatch: async ({ runtime, actor, message, jobId, ctx }) => {
-				const job = jobId ? manager.list(backend).find((item) => item.id === jobId) : manager.getByActor(actor.id);
+				let job = jobId ? manager.list(backend).find((item) => item.id === jobId) : manager.getByActor(actor.id);
+				if (!job && jobId && message.metadata?.watchId) {
+					const restored = await manager.rehydrate({ ...runtime, jobId });
+					job = restored.find(item => item.id === jobId && item.actorId === actor.id);
+				}
 				if (!job) return { status: "queued", detail: "The owning Pi process is not connected" };
 				if (!subagentBelongsToWorkspace(job, runtime)) throw new Error("This subagent belongs to another workspace");
 				const body = runtimeMessageText(message, (await readRuntimeSnapshot(runtime)).actors);

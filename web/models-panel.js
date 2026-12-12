@@ -1,3 +1,4 @@
+import { compactionLimits, validCompactionPolicy } from "./compaction-limits.js";
 import { actionIcon } from "./icons.js";
 import { openPaneDialog } from "./pane-dialog.js";
 import { h, reconcile, skeleton, waitFor } from "./ui.js";
@@ -84,6 +85,24 @@ export async function openModelPanel({
     limit = dlg.querySelector("#window-limit"),
     hint = dlg.querySelector("#window-hint");
   const number = new Intl.NumberFormat("en-US");
+  const mode = dlg.querySelector("#compact-mode"),
+    hard = dlg.querySelector("#compact-hard"),
+    soft = dlg.querySelector("#compact-soft"),
+    preview = dlg.querySelector("#compact-preview");
+  const policyValue = () => ({ mode: mode.value, hard: hard.valueAsNumber, softPercent: soft.valueAsNumber });
+  function policyChanged(item) {
+    if (windowBox.hidden || !item?.compaction) return false;
+    const current = policyValue();
+    return Object.keys(current).some((key) => current[key] !== item.compaction[key]);
+  }
+  mode.onchange = () => {
+    const item = contextItem();
+    const size = windowValue() ?? item.catalogWindow ?? item.contextWindow;
+    hard.value = mode.value === "adaptive" ? 90 : Math.floor(size * hard.valueAsNumber / 100);
+    if (item.compaction.legacy && soft.valueAsNumber === item.compaction.softPercent) soft.value = 90;
+    updateWindow();
+  };
+  hard.oninput = soft.oninput = updateWindow;
   let contextId = null;
   const contextItem = () =>
     catalog.find(
@@ -107,6 +126,9 @@ export async function openModelPanel({
     if (!windowBox.hidden) {
       if (contextId !== role + "|" + item.id) {
         contextId = role + "|" + item.id;
+        mode.value = item.compaction.mode;
+        hard.value = item.compaction.hard;
+        soft.value = item.compaction.softPercent;
         limit.value = item.windowOverride ?? "";
         limit.placeholder = item.catalogWindow
           ? number.format(item.catalogWindow) + " (default)"
@@ -115,6 +137,20 @@ export async function openModelPanel({
       const value = windowValue(),
         invalid = Number.isNaN(value);
       limit.setAttribute("aria-invalid", String(invalid));
+      dlg.querySelector("#hard-unit").textContent = mode.value === "adaptive" ? "% of window" : "tokens";
+      const policy = policyChanged(item) ? policyValue() : item.compaction;
+      const size = value ?? item.catalogWindow;
+      const limits = size && validCompactionPolicy(policy) && compactionLimits(policy, size);
+      preview.textContent = !validCompactionPolicy(policy)
+        ? "Use a positive hard limit (up to 100% or at least 2 tokens) and a soft percentage between 0 and 100."
+        : limits ? "Soft " + number.format(limits.softTokens) + " · Hard " + number.format(limits.hardTokens) + " tokens" +
+          (policy.legacy && limits.hardTokens < policy.hard ? " · Existing safety margin" : "")
+        : "Apply the window to see effective thresholds.";
+      if (limits && item.coreCompaction?.enabled) {
+        const boundary = Math.max(0, size - item.coreCompaction.reserveTokens);
+        if (boundary < limits.hardTokens)
+          preview.textContent += " · Pi Core may compact earlier above " + number.format(boundary);
+      }
       const info = item.contextWindow
         ? "Current " + number.format(item.contextWindow) + " tokens"
         : "";
@@ -134,8 +170,8 @@ export async function openModelPanel({
       !active() ||
       !session.idle ||
       !catalog.some((x) => x.id === model) ||
-      (!windowBox.hidden && Number.isNaN(value)) ||
-      (!changed && original.model === model && original.thinking === thinking);
+      (!windowBox.hidden && (Number.isNaN(value) || !validCompactionPolicy(policyValue()))) ||
+      (!changed && !policyChanged(item) && original.model === model && original.thinking === thinking);
     const changes = [];
     if (model !== original.model)
       changes.push((original.model || "default") + " → " + model);
@@ -143,6 +179,7 @@ export async function openModelPanel({
       changes.push((original.thinking || "default") + " → " + thinking);
     if (changed && !Number.isNaN(value))
       changes.push("Window " + (value ?? "default"));
+    if (policyChanged(item)) changes.push("Compaction " + mode.value);
     summary.textContent = changes.join(" · ");
   }
   limit.oninput = updateWindow;
@@ -335,7 +372,7 @@ export async function openModelPanel({
       (model === "inherit"
         ? contextItem()
         : catalog.find((x) => x.id === model)
-      )?.efforts || [thinking].filter(Boolean);
+      )?.efforts ?? (original.backend === "pi" ? [] : [thinking].filter(Boolean));
     const all = [
       ...new Set([...(role === "leader" ? [] : ["inherit"]), ...supported]),
     ];
@@ -414,10 +451,10 @@ export async function openModelPanel({
           : items;
       draw();
     };
-    loading = !catalogs.has(key);
+    const warm = meta.backend !== "pi" && catalogs.has(key);
+    loading = !warm;
     list.setAttribute("aria-busy", "true");
     save.disabled = true;
-    const warm = catalogs.has(key);
     if (warm) display(catalogs.get(key));
     else {
       catalog = [];
@@ -428,16 +465,10 @@ export async function openModelPanel({
     const fetchCatalog = async () => {
       let items;
       if (meta.backend === "pi") {
-        const [models, capabilities] = await Promise.all([
-          command("models"),
-          api("/api/projects/" + project.id + "/roles?backend=pi"),
-        ]);
-        const byId = new Map(capabilities.choices.map((x) => [x.id, x]));
-        items = models.map((x) => ({
-          id: x.provider + "/" + x.id,
-          ...byId.get(x.provider + "/" + x.id),
-          contextWindow: x.contextWindow,
-        }));
+        const models = await command("models");
+        if (models.some((x) => !x.compaction || !x.efforts))
+          throw Error("Restart the Research Pi Host to load the updated model settings.");
+        items = models.map((x) => ({ ...x, id: x.provider + "/" + x.id }));
       } else
         items = (
           await api(
@@ -453,11 +484,12 @@ export async function openModelPanel({
           fetchCatalog().finally(() => pending.delete(key)),
         );
       const items = await pending.get(key);
-      catalogs.set(key, items);
+      if (meta.backend !== "pi") catalogs.set(key, items);
       if (catalogs.size > 32) catalogs.delete(catalogs.keys().next().value);
       if (token !== version || !active()) return;
       loading = false;
       list.removeAttribute("aria-busy");
+      contextId = null;
       display(items);
       if (!warm && !search.value && root.activeElement === search)
         list.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
@@ -536,10 +568,11 @@ export async function openModelPanel({
     dlg.querySelector("fieldset").disabled = true;
     save.disabled = true;
     try {
+      const switchingLeader = r === "leader" && model !== original.model;
       for (const field of ["model", "thinking"]) {
         if (!valid()) throw Error("Session changed; reopen settings");
         const value = field === "model" ? model : thinking;
-        if (value === original[field]) continue;
+        if (value === original[field] && !(field === "thinking" && switchingLeader)) continue;
         if (r === "leader") {
           if (field === "model") {
             const i = value.indexOf("/");
@@ -567,7 +600,7 @@ export async function openModelPanel({
       if (
         !windowBox.hidden &&
         item &&
-        value !== (item.windowOverride ?? null)
+        (value !== (item.windowOverride ?? null) || policyChanged(item))
       ) {
         if (!valid() || Number.isNaN(value)) throw Error("Check context window value");
         const live = await command("state");
@@ -584,31 +617,32 @@ export async function openModelPanel({
           (runner && runner.backend !== "pi")
         )
           throw Error("Model or session changed; reopen settings");
-        await command("terminal.command", {
-          command: "/models " + r + " context " + (value ?? "inherit"),
-        });
-        const applied = await waitFor(
-          async () => {
-            const caps = (
-              await api("/api/projects/" + project.id + "/roles?backend=pi")
-            ).choices;
-            if (
-              (caps.find((x) => x.id === item.id)?.windowOverride ?? null) !==
-              value
-            )
-              return false;
-            const expected = value ?? item.catalogWindow;
-            return (
-              !expected ||
-              (await command("models")).find(
-                (x) => x.provider + "/" + x.id === item.id,
-              )?.contextWindow === expected
-            );
-          },
-          { signal, events: hostEvents, interval: 2000 },
+        const activeModel = async () => (await command("models")).find(
+          (x) => x.provider + "/" + x.id === item.id,
         );
-        if (!applied)
-          throw Error("Host did not confirm the new context window; reload settings");
+        if (value !== (item.windowOverride ?? null)) {
+          await command("terminal.command", {
+            command: "/models " + r + " context " + (value ?? "inherit"),
+          });
+          const applied = await waitFor(async () => {
+            const current = await activeModel();
+            const expected = value ?? item.catalogWindow;
+            return current && current.windowOverride === value && (!expected || current.contextWindow === expected);
+          }, { signal, events: hostEvents, interval: 2000 });
+          if (!applied) throw Error("Host did not confirm the new context window");
+        }
+        if (policyChanged(item)) {
+          const policy = policyValue();
+          if (!validCompactionPolicy(policy)) throw Error("Check compaction settings");
+          await command("terminal.command", {
+            command: "/models " + r + " compaction " + [policy.mode, policy.hard, policy.softPercent].join(":"),
+          });
+          const applied = await waitFor(async () => {
+            const current = (await activeModel())?.compaction;
+            return current && Object.keys(policy).every((k) => current[k] === policy[k]);
+          }, { signal, events: hostEvents, interval: 2000 });
+          if (!applied) throw Error("Host did not confirm compaction settings");
+        }
       }
       const recent = original.backend + ":" + model;
       store(

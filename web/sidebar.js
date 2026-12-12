@@ -1,4 +1,4 @@
-import { icon, actionIcon } from "./icons.js";
+import { icon, actionIcon, agentIcon } from "./icons.js";
 import { reconcile } from "./ui.js";
 import { statusLabel } from "./status.js";
 import { leaves } from "./tiles.js";
@@ -11,6 +11,7 @@ export function createSidebar({
   saved,
   switchProject,
   restartHost,
+  restarts,
   stopHost,
   actorListState,
   treeName,
@@ -26,7 +27,7 @@ export function createSidebar({
   const groupHeaders = new Map();
   const treeViews = new WeakMap();
   let activeMenuId = null;
-  let busyHostId = null;
+  const busyHosts = new Set();
   if (typeof document !== "undefined") {
     document.addEventListener("pointerdown", (event) => {
       if (activeMenuId && !event.target?.closest?.(".worktree-line")) {
@@ -89,6 +90,8 @@ export function createSidebar({
           (a.treeLabel || a.name).localeCompare(b.treeLabel || b.name),
       )) {
         const items = actorListState(p.id);
+        const busy = busyHosts.has(p.id);
+        const hostPhase = p === project ? null : restarts.get(p.id);
         const roster = p === project ? actors : items.rows;
         const currentActor =
           p === project
@@ -101,7 +104,7 @@ export function createSidebar({
           p.connected,
           p.leaderStatus,
           activeMenuId === p.id,
-          busyHostId === p.id,
+          busy, hostPhase,
           items.open,
           items.loading,
           items.error,
@@ -131,13 +134,12 @@ export function createSidebar({
         ]
           .filter(Boolean)
           .join(" · ");
-        button.append(
-          make("i", p.connected ? "live" : ""),
-          make("span", "", treeName(p)),
-        );
-        if (p.connected && p.leaderStatus) {
+        const branch = make("i", p.connected ? "live" : "");
+        icon(branch, "branch");
+        button.append(branch, make("span", "", treeName(p)));
+        if (p.connected && (hostPhase || (!busy && p.leaderStatus))) {
           const badge = make("small", "actor-status");
-          statusLabel(badge, p.leaderStatus);
+          statusLabel(badge, hostPhase || p.leaderStatus);
           button.append(badge);
         } else if (p.treeLabel && p.treeLabel !== treeName(p))
           button.append(make("small", "tree-branch", p.treeLabel));
@@ -165,9 +167,10 @@ export function createSidebar({
         bindDrag(runtime, runtimePane, p);
         line.append(button, runtime);
         if (p.connected && (restartHost || stopHost)) {
-          const actions = make("button", "worktree-toggle worktree-actions-btn", "⋯");
+          const actions = make("button", "worktree-toggle worktree-actions-btn");
+          icon(actions, "more");
           actions.type = "button";
-          actions.disabled = busyHostId === p.id;
+          actions.disabled = busy;
           actions.title = "Host actions";
           actions.setAttribute("aria-label", "Host actions for " + treeName(p));
           actions.setAttribute("aria-expanded", String(activeMenuId === p.id));
@@ -180,43 +183,25 @@ export function createSidebar({
           if (activeMenuId === p.id) {
             const menu = make("div", "worktree-menu");
             menu.setAttribute("role", "menu");
-            if (restartHost) {
-              const restartBtn = make("button", "", busyHostId === p.id ? "Restarting…" : "Restart Host");
-              restartBtn.type = "button";
-              restartBtn.setAttribute("role", "menuitem");
-              restartBtn.disabled = busyHostId === p.id;
-              restartBtn.onclick = async (event) => {
+            for (const [label, action] of [["Restart Host", restartHost], ["Stop Host", stopHost]]) {
+              if (!action) continue;
+              const item = make("button", action === stopHost ? "danger" : "", label);
+              item.type = "button";
+              item.setAttribute("role", "menuitem");
+              item.disabled = busy;
+              item.onclick = async event => {
                 event.stopPropagation();
                 activeMenuId = null;
-                busyHostId = p.id;
+                busyHosts.add(p.id);
                 nav();
                 try {
-                  await restartHost(p);
+                  await action(p);
                 } finally {
-                  busyHostId = null;
+                  busyHosts.delete(p.id);
                   nav();
                 }
               };
-              menu.append(restartBtn);
-            }
-            if (stopHost) {
-              const stopBtn = make("button", "danger", busyHostId === p.id ? "Stopping…" : "Stop Host");
-              stopBtn.type = "button";
-              stopBtn.setAttribute("role", "menuitem");
-              stopBtn.disabled = busyHostId === p.id;
-              stopBtn.onclick = async (event) => {
-                event.stopPropagation();
-                activeMenuId = null;
-                busyHostId = p.id;
-                nav();
-                try {
-                  await stopHost(p);
-                } finally {
-                  busyHostId = null;
-                  nav();
-                }
-              };
-              menu.append(stopBtn);
+              menu.append(item);
             }
             line.append(menu);
           }
@@ -261,17 +246,10 @@ export function createSidebar({
           const wrap = make("div", "actor-wrap"),
             b = make("button", "actor", null);
           b.dataset.actor = id;
-          b.classList.toggle(
-            "active",
-            id ===
-              leaves(getWorkspace().state.tree).find(
-                (n) => n.id === getWorkspace().state.active,
-              )?.actor,
-          );
-          b.append(
-            make("span", "ico", role?.[0]?.toUpperCase() || "π"),
-            make("span", "actor-name", label.replace(/^(pi|codex|antigravity) · /i, "")),
-          );
+          b.dataset.role = role || "general";
+          const mark = make("span", "agent-mark");
+          agentIcon(mark, role);
+          b.append(mark, make("span", "actor-name", label.replace(/^(pi|codex|antigravity) · /i, "")));
           b.title = [label, role].filter(Boolean).join(" · ");
           if (p === project) bindDrag(b, id);
           b.onclick = () => {
@@ -366,23 +344,6 @@ export function createSidebar({
             next.push(more);
           }
           reconcile(results, next);
-          const activeRow = results.querySelector(".actor.active");
-          if (activeRow) {
-            requestAnimationFrame(() => {
-              if (activeRow.isConnected) {
-                results.style.setProperty(
-                  "--active-top",
-                  activeRow.getBoundingClientRect().top -
-                    results.getBoundingClientRect().top +
-                    "px",
-                );
-                results.style.setProperty(
-                  "--active-height",
-                  activeRow.offsetHeight + "px",
-                );
-              }
-            });
-          } else results.style.setProperty("--active-height", "0px");
           const present = new Set(rows.map((a) => a.id));
           for (const id of rowCache.keys())
             if (!present.has(id)) rowCache.delete(id);

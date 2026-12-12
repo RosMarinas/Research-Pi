@@ -26,6 +26,7 @@ export function createHistory(options) {
   let rows = [];
   let visible = [];
   let selectedId = null;
+  let visibleLeafId = null;
   let currentLeafId = null, navigation = null, operation = null;
   const choices = h("section", { className: "history-choice", hidden: true, tabIndex: -1 });
   let filterMode = "default";
@@ -125,11 +126,9 @@ export function createHistory(options) {
 
   function activePathIds(byId) {
     const path = new Set();
-    const seen = new Set();
     let row = byId.get(currentLeafId);
-    while (row && !seen.has(row.id)) {
+    while (row && !path.has(row.id)) {
       path.add(row.id);
-      seen.add(row.id);
       row = row.parentId ? byId.get(row.parentId) : undefined;
     }
     return path;
@@ -226,6 +225,9 @@ export function createHistory(options) {
         });
       }
     }
+    // The Host leaf may be a hidden usage or settings entry. The last
+    // visible ancestor belongs to this branch even when other branches follow.
+    visibleLeafId = flattened.findLast(row => activePath.has(row.id))?.id;
     return flattened;
   }
 
@@ -283,7 +285,7 @@ export function createHistory(options) {
     if (row.label)
       preview.append(element("div", "history-label", "Label · " + row.label));
     const hasChildren = (visibleChildren.get(row.id) || []).length > 0;
-    status.textContent = isCurrentLeaf(row)
+    status.textContent = row.id === visibleLeafId
       ? "Current visible leaf"
       : hasChildren
         ? "Branch node"
@@ -293,8 +295,7 @@ export function createHistory(options) {
     updateButtons(row);
   }
 
-  function render({ focusSelected = false, opened = false } = {}) {
-    const previousId = selectedId;
+  function render({ focusSelected = false, center = false } = {}) {
     visible = makeTree();
     list.replaceChildren();
     if (!visible.length) {
@@ -310,11 +311,7 @@ export function createHistory(options) {
       return;
     }
     if (!visible.some((row) => row.id === selectedId)) {
-      const currentIndex = visible.findIndex((row) => isCurrentLeaf(row));
-      selectedId =
-        currentIndex >= 0
-          ? visible[currentIndex].id
-          : visible[visible.length - 1].id;
+      selectedId = visibleLeafId ?? visible.at(-1).id;
     }
 
     visible.forEach((row) => {
@@ -371,9 +368,9 @@ export function createHistory(options) {
       item.append(marker, button);
       list.append(item);
     });
-    renderPreview(opened);
+    renderPreview();
     const selected = list.querySelector(".history-row-main.selected");
-    selected?.scrollIntoView({ block: "nearest" });
+    selected?.parentElement.scrollIntoView({ block: center ? "center" : "nearest" });
     if (focusSelected) selected?.focus({ preventScroll: true });
   }
 
@@ -529,14 +526,14 @@ export function createHistory(options) {
       if (!active) return;
       navigation = result?.canNavigate && onNavigate ? {sessionId:result.sessionId, skipPrompt:result.skipPrompt} : null;
       rows = Array.isArray(result?.entries) ? result.entries : [];
-      currentLeafId = result?.currentLeafId ?? result?.leaf ?? null;
-      search.value = "";
+      currentLeafId = result?.currentLeafId ?? result?.leaf ?? rows.find(row => row.isCurrentLeaf)?.id ?? null;
+      searchQuery = search.value = "";
       const target =
         typeof entryId === "string" && rows.some((row) => row.id === entryId);
       filterMode = target ? "all" : (result?.filterMode || "default");
       filter.value = filterMode;
       selectedId = target ? entryId : currentLeafId;
-      render();
+      render({ center: true });
     } catch (error) {
       list.replaceChildren(
         element(

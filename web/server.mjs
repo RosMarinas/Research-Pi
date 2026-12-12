@@ -66,6 +66,13 @@ const install = await resolveInstallRoot(here);
 const root = process.env.RESEARCH_PI_STATE_DIR || join(install, ".pi");
 const highlightCode = createShikiService(install);
 const bridges = createHostBridgePool({ stateRoot: root });
+function runHostCommand(args) {
+  return run(process.execPath, [join(install, "bin", "pi.mjs"), ...args], {
+    cwd: install,
+    env: { ...process.env, RESEARCH_PI_STATE_DIR: root, RESEARCH_PI_DEV_MODE: root === join(install, ".pi") ? "1" : "0" },
+    timeout: 90000,
+  });
+}
 
 function parseServerArgs(argv) {
   let port = Number(process.env.PORT || 8174);
@@ -300,6 +307,7 @@ const files = bundleManifest
       ["/preview.js", "preview.js"],
       ["/history.js", "history.js"],
       ["/models-panel.js", "models-panel.js"],
+      ["/compaction-limits.js", "../.pi/lib/compaction-limits.mjs"],
       ["/attachments.js", "attachments.js"],
       ["/render.js", "render.js"],
       ["/commands.js", "commands.js"],
@@ -536,15 +544,7 @@ const server = http.createServer(async (req, res) => {
       if (!(await stat(cwd)).isDirectory()) throw Error("Select a directory");
       // Explicit user action; the launcher reuses the owning Host under its startup lock.
       try {
-        await run(
-          join(install, "run-pi.sh"),
-          ["runtime", "start", "--workspace", cwd],
-          {
-            cwd: install,
-            env: { ...process.env, RESEARCH_PI_STATE_DIR: root },
-            timeout: 90000,
-          },
-        );
+        await runHostCommand(["runtime", "start", "--workspace", cwd]);
       } catch {
         throw Error("Failed to start Host; check the project's Host logs");
       }
@@ -561,9 +561,7 @@ const server = http.createServer(async (req, res) => {
       let host = await projectById(id);
       if (!host && req.method === "POST") {
         // The terminal launcher serializes startup and reuses a concurrent launch.
-        await run(process.execPath, [join(install, "bin", "pi.mjs"), "runtime", "start", "--analysis", "--workspace", leader.cwd], {
-          cwd: install, env: { ...process.env, RESEARCH_PI_STATE_DIR: root, RESEARCH_PI_DEV_MODE: root === join(install, ".pi") ? "1" : "0" }, timeout: 90000,
-        });
+        await runHostCommand(["runtime", "start", "--analysis", "--workspace", leader.cwd]);
         host = await projectById(id);
       }
       if (!host || host.cwd !== leader.cwd) return output(404, { error: "Analysis Host is offline" });
@@ -582,24 +580,18 @@ const server = http.createServer(async (req, res) => {
         return output(200, { ok: true, id: project.id });
       }
       try {
-        await run(
-          join(install, "run-pi.sh"),
-          ["restart", "--workspace", project.cwd, "--background", "--no-web"],
-          {
-            cwd: install,
-            env: { ...process.env, RESEARCH_PI_STATE_DIR: root },
-            timeout: 90000,
-          },
-        );
+        await runHostCommand(["restart", "--workspace", project.cwd, "--background", "--no-web"]);
       } catch {
         throw Error("Failed to restart Host; check the project's Host logs");
       }
       const restarted = await projectById(project.id);
-      if (restarted) await bridges.ensure(restarted);
+      if (!restarted || restarted.instance === project.instance)
+        throw Error("Host restart did not produce a new instance");
+      await bridges.ensure(restarted);
       return output(200, {
         ok: true,
         id: project.id,
-        instance: restarted?.instance ?? null,
+        instance: restarted.instance,
       });
     }
     const runtimeRoute =
@@ -945,11 +937,15 @@ const server = http.createServer(async (req, res) => {
         "Content-Type": "text/event-stream",
         Connection: "keep-alive",
       });
-      res.write(": connected\n\n");
+      res.write("event: connection\ndata: " + JSON.stringify(!!bridge.state?.ready) + "\n\n");
       const previewText = createTextPreview();
       const unsubscribe = bridge.subscribe((event) => {
         try {
           if (!event) return;
+          if (event.type === "status" && event.key === "tokenSpeed") {
+            res.write("event: speed\ndata: " + JSON.stringify(event.value ?? "") + "\n\n");
+            return;
+          }
           const ended =
             event.type === "agent_event" && event.event?.type === "message_end"
               ? event.event.message

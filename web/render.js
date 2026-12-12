@@ -7,6 +7,7 @@ import { marked } from "./marked.js";
 import markedCjkFriendly from "./vendor/marked-cjk-friendly.mjs";
 import "./purify.js";
 
+const mathSelector = ".pi-inline-math, .pi-display-math";
 let mathEngine;
 function typeset(nodes, root) {
   if (!nodes.length) return;
@@ -23,7 +24,8 @@ function typeset(nodes, root) {
   mathEngine
     .then(({ default: katex }) => {
       for (const node of nodes) {
-        katex.render(node.textContent, node, {
+        node.dataset.tex = node.textContent;
+        katex.render(node.dataset.tex, node, {
           displayMode: node.classList.contains("pi-display-math"),
           throwOnError: false,
           trust: false,
@@ -130,6 +132,80 @@ const imageDimensionsRequests = new Map();
 
 function safeMathMarkdown(source) {
   return marked.parse(source, { gfm: true, breaks: true });
+}
+
+function mathSource(node) {
+  const tex = node.dataset.tex ?? node.textContent;
+  return node.classList.contains("pi-display-math") ? "\n$$\n" + tex + "\n$$\n" : "$" + tex + "$";
+}
+
+// A rendered equation contains both MathML and positioned glyphs. Treat even
+// a partial selection inside it as a single expression in the outgoing prompt.
+export function citationText(selection, body) {
+  const range = selection.getRangeAt(0).cloneRange();
+  if (![...body.querySelectorAll(mathSelector)].some(node => range.intersectsNode(node)))
+    return selection.toString();
+  const equation = node => (node.nodeType === 1 ? node : node.parentElement)?.closest(mathSelector);
+  const start = equation(range.startContainer);
+  const end = equation(range.endContainer);
+  if (start) range.setStartBefore(start);
+  if (end) range.setEndAfter(end);
+  const copy = range.cloneContents();
+  for (const node of copy.querySelectorAll(mathSelector)) node.replaceWith(mathSource(node));
+  for (const toolbar of copy.querySelectorAll(".pi-code-toolbar")) toolbar.remove();
+  for (const code of copy.querySelectorAll("code")) {
+    const text = code.textContent;
+    const block = code.closest("pre");
+    let width = block ? 3 : 1;
+    for (const [ticks] of text.matchAll(/`+/g)) width = Math.max(width, ticks.length + 1);
+    const fence = "`".repeat(width);
+    code.replaceWith(block ? "\n" + fence + "\n" + text + "\n" + fence + "\n" : fence + text + fence);
+  }
+  for (const br of copy.querySelectorAll("br")) br.replaceWith("\n");
+  for (const block of copy.querySelectorAll("li,tr")) block.append("\n");
+  return copy.textContent.trim();
+}
+
+// Older selections stored two rendered layers. Only repair a complete match
+// against the referenced equation, without changing the session record.
+export async function restoreMathCitation(button, citation, root) {
+  if (!mathEngine || !/\n\S\n\S\n/u.test(citation.text)) return;
+  if (!await mathEngine.catch(() => null)) return;
+  const css = root.querySelector("[data-math-style]");
+  if (css && !css.sheet) await new Promise(resolve => {
+    css.addEventListener("load", resolve, { once: true });
+    css.addEventListener("error", resolve, { once: true });
+  });
+  const source = root.getElementById("msg-" + citation.key);
+  if (!button.isConnected || !source) return;
+  const normalize = text => text.replace(/\u200b/g, "").split("\n").map(line => line.trim()).filter(Boolean).join("\n");
+  const original = normalize(citation.text);
+  let text = original;
+  for (const node of source.querySelectorAll(mathSelector)) {
+    const glyphs = normalize(node.innerText.trim());
+    if (glyphs.includes("\n")) text = text.replace(glyphs, () => mathSource(node));
+  }
+  if (text === original) return;
+  const preview = mathCitation(text, root);
+  if (preview) {
+    button.classList.add("rich");
+    button.replaceChildren(preview);
+  }
+}
+
+// Citation previews live inside a jump button. Keep links, media and code
+// actions out of that control, and leave ordinary selected text verbatim.
+export function mathCitation(text, root) {
+  if (!text.includes("$") && !text.includes("\\(") && !text.includes("\\[")) return null;
+  const fragment = window.DOMPurify.sanitize(safeMathMarkdown(text), {
+    RETURN_DOM_FRAGMENT: true,
+    ALLOWED_TAGS: ["p", "br", "div", "span", "strong", "em", "code", "pre", "ul", "ol", "li", "blockquote"],
+    ALLOWED_ATTR: ["class"],
+  });
+  const equations = fragment.querySelectorAll(mathSelector);
+  if (!equations.length) return null;
+  typeset(equations, root);
+  return fragment;
 }
 
 function decodedPath(source) {
@@ -285,7 +361,7 @@ export function renderMarkdown(
     link.rel = "noopener noreferrer";
     link.target = "_blank";
   });
-  typeset(fragment.querySelectorAll(".pi-inline-math, .pi-display-math"), root);
+  typeset(fragment.querySelectorAll(mathSelector), root);
   if (showDiagrams) diagrams(fragment);
   for (const table of fragment.querySelectorAll("table")) {
     const wrap = table.ownerDocument.createElement("div");

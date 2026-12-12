@@ -191,7 +191,7 @@ The field belongs to the selected **provider/model**, so every Pi role using tha
 
 Outside a session, use `pi config context openai-codex/gpt-6.1-sol 872k`, then refresh model selection or start Pi again. Values accept positive token counts, decimal `k`/`m`, or `inherit`. Existing provider authentication and other overrides are preserved.
 
-This changes Pi's context accounting, not the provider's server limit. OpenAI's public API documents [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol) and [GPT-6 Sol](https://developers.openai.com/api/docs/models/gpt-6-sol) with 1,050,000 context tokens and 128,000 maximum output tokens; this does not establish the corresponding Codex subscription route's accepted request length. Research Pi's separate soft/hard compaction thresholds still apply; increasing the model window does not increase those thresholds.
+This changes Pi's context accounting, not the provider's server limit. OpenAI's public API documents [GPT-6.1 Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol) and [GPT-6 Sol](https://developers.openai.com/api/docs/models/gpt-6-sol) with 1,050,000 context tokens and 128,000 maximum output tokens; this does not establish the corresponding Codex subscription route's accepted request length. Adaptive research compaction scales with the selected window. See [Research compact and ProjectView](#research-compact-and-projectview).
 
 Codex jobs are durable and may recover across Leader Sessions. Pi and Antigravity runners currently belong to the Pi process that started them: follow-up messages reuse their live backend Session, shutdown closes them, and a new Pi process does not automatically restore them. Runtime records remain inspectable. The shared interface does not extend Codex's scoped concurrency, resource scheduler, or host broker to the other backends.
 
@@ -262,7 +262,21 @@ Ordinary questions, fixes, probes, and successful commands need no permanent mem
 
 ## Research compact and ProjectView
 
-Gemini model IDs beginning with `gemini-` use soft/hard thresholds of **480k/540k** (491,520/552,960 tokens, using 1k = 1,024). GPT-6 Sol, GPT-5.6 Sol, GPT-6.1 Sol and GPT-6 Astra use **480k/512k** (491,520/524,288 tokens). These are `research.compaction.modelOverrides` entries. An exact model ID takes precedence over a family prefix ending in `*`; otherwise the longest matching prefix wins. Other models retain the global defaults below. A smaller model window still caps both thresholds before the window is exhausted. Runtime health and automatic scheduling use the same resolved thresholds. `/reload` loads edited threshold settings for an idle Leader. This scheduling policy does not change the independently managed Codex CLI policy or Pi RPC runners that do not load the research compaction extension.
+The Web model panel and `/models` use Pi Core’s live per-model thinking levels, including those registered by Antigravity ACP. Independent Codex and Antigravity runners use their own catalogs.
+
+Choose **Adaptive** or **Fixed** in a Pi model’s compaction settings. Both express soft pressure as a percentage of the effective hard threshold. The panel previews both counts. For example, choose one of these commands for the current Leader model.
+
+```sh
+/models leader compaction adaptive:90:90
+/models leader compaction fixed:400000:90
+```
+
+- **Adaptive** sets hard to a percentage of the context window, up to 100%. At 272,000 tokens, the first example gives 244,800 hard and 220,320 soft.
+- **Fixed** sets hard in tokens, capped at the current window. The second example gives 400,000 hard and 360,000 soft on a 512,000-token model.
+- Saved policies use `provider/model` keys in `research.compaction.modelOverrides` and take priority over the existing model and family settings. Pi roles sharing that model share the policy. The scheduler reads it at the next check.
+- Both thresholds schedule the same research summary at an idle boundary. Hard raises the warning level and prioritizes compaction in runtime advice. Neither interrupts an active run. Core’s independent reserve can trigger earlier, especially with hard at 100%. Summary budget and retained history are separate settings.
+
+Existing token pairs keep their safety margin until explicitly edited. Gemini model IDs beginning with `gemini-` use soft/hard thresholds of **480k/540k** (491,520/552,960 tokens, using 1k = 1,024). GPT-6 Sol, GPT-5.6 Sol, GPT-6.1 Sol and GPT-6 Astra use **480k/512k** (491,520/524,288 tokens). These are `research.compaction.modelOverrides` entries. An exact model ID takes precedence over a family prefix ending in `*`; otherwise the longest matching prefix wins. Other models retain the global defaults below. A smaller model window still caps both thresholds before the window is exhausted. Runtime health and automatic scheduling use the same resolved thresholds. This scheduling policy does not change the independently managed Codex CLI policy or Pi RPC runners that do not load the research compaction extension.
 
 ```json
 {
@@ -318,7 +332,7 @@ There is deliberately no global ProjectView-clear command. `/runtime new clean` 
 
 Global defaults are 360k soft / 384k hard (368,640 / 393,216 tokens, using 1k = 1,024); model overrides above take precedence. Automatic research compaction runs when the current agent run settles, without interrupting tool calls. It rechecks current usage and model settings at that boundary, discarding a pending request if context pressure has fallen. For a short-context Leader, both thresholds scale down with the same configured ratio to stay within its window. `pi.settings.compaction` remains the Pi Core fallback policy; it is not the structured research-state schema or ProjectView policy.
 
-ACP reports current context separately from cumulative input/output/cache usage across internal inferences. Research Pi retains those process statistics. For pinned Pi AI 1.9.0, `scripts/prepare-pi.mjs` corrects the native silent-overflow and zero-output length-overflow checks to bound cumulative input by a positive, finite `totalTokens`, matching Core's context accounting. Explicit overflow errors retain native recovery. Installation and `npm run check` apply this idempotent correction and reject unexpected dependency versions or source changes. Restart Research Pi after installing it; `/reload` alone cannot replace Core modules already loaded in a running Host.
+ACP reports current context separately from cumulative input/output/cache usage across internal inferences. Research Pi retains those process statistics. For pinned Pi AI 1.10.0, `scripts/prepare-pi.mjs` corrects the native silent-overflow and zero-output length-overflow checks to bound cumulative input by a positive, finite `totalTokens`, matching Core's context accounting. Explicit overflow errors retain native recovery. Installation and `npm run check` apply this idempotent correction and reject unexpected dependency versions or source changes. Restart Research Pi after installing it; `/reload` alone cannot replace Core modules already loaded in a running Host.
 
 On Pi 1.0, Core also owns the retained history boundary through `pi.settings.compaction.keepRecentTokens`. Research Pi uses the native preparation so context edits and nested tool operations survive correctly. The unused v2 `research.compaction.recentTailTokens` schedule is removed from resolved and persisted configuration during migration. Historical compaction records remain readable; no raw history is re-sliced.
 

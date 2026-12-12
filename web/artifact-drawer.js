@@ -116,12 +116,7 @@ export function mountArtifactDrawer(
 ) {
   const surface = root.querySelector(".tile-client");
   const documentRoot = surface.ownerDocument;
-  const header = surface.querySelector("main > header");
-  const button = element("button", "", "pi-artifact-button");
-  actionIcon(button, "folder", "Files");
-  button.setAttribute("aria-controls", "worktree-files");
-  button.setAttribute("aria-expanded", "false");
-  header.insertBefore(button, header.querySelector("#history")?.nextSibling || null);
+  const button = surface.querySelector(".pi-artifact-button");
 
   const panel = element("section", "", "pi-files-panel");
   panel.id = "worktree-files";
@@ -350,7 +345,6 @@ export function mountArtifactDrawer(
     historyRead = undefined;
     show(activeKind);
   };
-  button.onclick = () => panel.checkVisibility() ? hide(true) : open();
   close.onclick = () => hide(true);
   panel.onkeydown = event => {
     if (event.key === "Escape") {
@@ -373,6 +367,10 @@ export function mountArtifactDrawer(
   };
   return {
     open,
+    toggle() {
+      if (panel.checkVisibility()) hide(true);
+      else open();
+    },
     openChanged() {
       changesOnly = true;
       if (panel.hidden) open();
@@ -382,7 +380,6 @@ export function mountArtifactDrawer(
     dispose() {
       hide();
       panel.remove();
-      button.remove();
     },
   };
 }

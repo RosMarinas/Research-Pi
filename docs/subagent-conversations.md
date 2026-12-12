@@ -85,3 +85,9 @@ Explicit `/leader` and `message_leader` messages retain their body and include
 the source job identity. They are directed discussion, not legacy job-status
 requests. Busy Leaders receive them as follow-ups without aborting active work.
 Unsolicited private user discussion is still not forwarded automatically.
+
+## Let a worker monitor its own experiment
+
+After launching a Slurm job, the worker can call `watch_run` with `{"action":"start","kind":"slurm","jobId":"8596","label":"training"}` and finish its current turn. The resident Host polls Slurm and sends the outcome back to the registering conversation. If the worker is busy, the result waits for its next turn. File, PID, and timer watches follow the same routing. Slurm commands, paths and PIDs are resolved on the supervisor Host. A worker can list its outstanding watches or cancel one by its watch ID.
+
+Pi and new Codex worker threads expose a function named `watch_run`. Codex retains the tool catalog it received when its thread started. Antigravity stream-json workers invoke the Host operation by returning a single JSON object, for example `{"watch_run":{"action":"start","kind":"file","path":"output/metrics.json","nonEmpty":true}}`. The Host returns the receipt to the same conversation. This adapter requires no workspace MCP configuration. Watches created by the Leader still deliver to the Leader.

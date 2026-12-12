@@ -3,7 +3,7 @@
 English · [简体中文](README.zh-CN.md)
 
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.19-339933)](docs/installation.md)
-[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.9.0-0f766e)](#)
+[![Pi Core](https://img.shields.io/badge/Pi%20Core-1.10.0-0f766e)](#)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL2-475569)](docs/installation.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -51,6 +51,10 @@ cd /path/to/your-research-project
 pi          # interactive TUI (or `pi open` for background Host + browser)
 ```
 
+Pi Core 1.10.0 adds `gpt-6.3-astra` for `openai` and `openai-codex`. After upgrading, restart the Host to load the new Core, then use `/model` to select it. Existing model defaults stay unchanged.
+
+The model panel uses Pi Core’s live thinking levels and previews [Adaptive and Fixed research compaction](docs/configuration.md#research-compact-and-projectview) for each Pi model.
+
 <details>
 <summary>Linux / WSL2 dependencies & running from source</summary>
 
@@ -58,7 +62,7 @@ pi          # interactive TUI (or `pi open` for background Host + browser)
 - **Source checkout**:
   ```sh
   git clone https://github.com/RosMarinas/Research-Pi.git && cd Research-Pi
-  npm ci --ignore-scripts && ./run-pi.sh setup
+  npm ci && ./run-pi.sh setup
   ./run-pi.sh --workspace /path/to/your-research-project
   ```
 - See [Installation](docs/installation.md) and [Troubleshooting](docs/troubleshooting.md) if you also have native Pi installed.

@@ -3,7 +3,7 @@ import { mountResearchCards } from "./research-cards.js";
 import { mountFeedNav } from "./feed-nav.js";
 import { starterCards, takeStarter } from "./starter-cards.js";
 import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./status.js";
-import { mountIcons, actionIcon, icon } from "./icons.js";
+import { mountIcons, actionIcon, agentIcon, icon, iconLabel } from "./icons.js";
 import { mountComposerSize } from "./composer-size.js";
 import { disposeCodeBlocks } from "./code-blocks.js";
 import { setText, waitFor } from "./ui.js";
@@ -17,9 +17,8 @@ import { api, bridgeStarting, createHostCommand } from "./api.js";
 import { createCommands, isPaneCommand, webCoreCommands } from "./commands.js";
 import { createMentionPicker } from "./mention-picker.js";
 import { activityInfo } from "./tool-activity.js";
-import { setPaneTone } from "./appearance.js";
 import { researchEventRows } from "./research-events.js";
-import { renderMarkdown } from "./render.js";
+import { citationText, mathCitation, renderMarkdown } from "./render.js";
 import { stage, imageURL, visionAttachments } from "./attachments.js";
 
 export function mountConversation(
@@ -35,6 +34,12 @@ export function mountConversation(
   mountIcons(root);
   const $ = (selector) => root.querySelector(selector);
   const surface = $(".tile-client");
+  function showRole(role) {
+    if (host.dataset.role === role) return;
+    host.dataset.role = role;
+    agentIcon($(".agent-mark"), role);
+  }
+  showRole(analysis ? "analysis" : actorId === "leader" ? "leader" : "general");
   const abort = new AbortController(),
     signal = abort.signal;
   const getSelection = () => root.getSelection?.() || window.getSelection();
@@ -47,23 +52,28 @@ export function mountConversation(
     feed = $("#feed"),
     scroll = $("#scroll");
   const setObservations = mountResearchCards(root, () => project, signal);
-  const refreshNav = mountFeedNav(scroll, feed, signal);
+  const refreshNav = mountFeedNav(scroll, feed, signal, () => {
+    if (following) scroll.scrollTop = scroll.scrollHeight;
+  });
   const storageKey =
     paneId === "main" ? "rpi-live-v1" : "rpi-live-pane-" + paneId;
   const composer = $("#composer");
   const grip = $("#composer-grip");
+  const model = $("#model");
+  icon(model, "model");
+  const modelText = el("span");
+  model.append(modelText);
 
   const sizeKey = storageKey + ":composer:" + workspace.id;
-  const { fitComposer, observer } = mountComposerSize(
+  const fitComposer = mountComposerSize(
     host,
     composer,
     input,
     grip,
     sizeKey,
+    signal,
   );
-  const bottom = el("div", "feed-bottom");
-  feed.parentElement.after(bottom);
-  const streamView = createStreamView(feed, bottom, (value) =>
+  const streamView = createStreamView(feed, syncReadingPosition, (value) =>
     renderMarkdown(value, {
       root,
       projectId: project.id,
@@ -145,7 +155,6 @@ export function mountConversation(
     surface.toggleAttribute("data-split", data.multiple);
     $("#projectName").title = data.contextName;
     $("#projectName").textContent = [data.contextName, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · ");
-    setPaneTone(data.tone, host);
     $(".mobile").hidden = !data.drawer;
   }
   const memory = JSON.parse(localStorage.getItem(storageKey) || "{}");
@@ -175,7 +184,6 @@ export function mountConversation(
     epoch = 0,
     events,
     timer,
-    selected,
     catalogSession = null;
   const liveTools = new Map();
   let pendingToolPaint = false;
@@ -187,6 +195,9 @@ export function mountConversation(
     busy = false,
     runtimeNoticePending = false,
     refreshing = false,
+    restarting = false,
+    hostRevision = 0,
+    emptySessionDraft = null,
     dirty = false;
   let commandUI,
     mentionUI,
@@ -205,6 +216,8 @@ export function mountConversation(
     return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
   }
   function paintWorking(status = previousStatus) {
+    for (const timer of feed.querySelectorAll("[data-tool-start]"))
+      setText(timer, formatElapsed(Date.now() - Number(timer.dataset.toolStart)));
     const workingNode = $("#working");
     if (!isWorking(status)) {
       workingNode.hidden = true;
@@ -290,6 +303,7 @@ export function mountConversation(
       input,
       getProject: () => project,
       name,
+      formatElapsed,
       actorLabel,
       currentActor: () => actor,
       reply: () => input.focus(),
@@ -454,6 +468,10 @@ export function mountConversation(
     return previewPromise;
   }
   const closePreview = () => previewCtrl?.();
+  $(".pi-artifact-button").onclick = async () => {
+    try { (await ensurePreview())?.toggleFiles(); }
+    catch (error) { notice(error.message, "error"); }
+  };
   root.addEventListener("click", (event) => {
     if (previewCtrl) return;
     const img = event.target.closest?.("img");
@@ -527,8 +545,8 @@ export function mountConversation(
     $("#pending").replaceChildren();
     $("#turn-queue").hidden = true;
     $("#turn-queue").open = false;
-    $("#context").textContent = "";
-    $("#model").textContent = "";
+    for (const item of $(".session-metrics").children) item.textContent = "";
+    modelText.textContent = "";
     scopeSignature = "";
     commandUI?.updateCommands([]);
     commandUI?.updateContextUsage(null);
@@ -555,6 +573,9 @@ export function mountConversation(
     }
     try {
       events = liveEvents;
+      events.addEventListener("speed", e => {
+        if (turn === epoch && actor === "leader") showSpeed(JSON.parse(e.data));
+      }, { signal });
       let eventState;
       events.addEventListener("changed", (e) => {
         if (turn !== epoch) return;
@@ -654,21 +675,32 @@ export function mountConversation(
   latest.hidden = true;
   $("footer").prepend(latest);
   let unread = 0;
-  const nearBottom = () =>
-    scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 110;
-  const showLatest = () => {
-    latest.hidden = nearBottom();
-    if (latest.hidden) unread = 0;
-    unreadCount.textContent = unread ? String(unread) : "";
-    latest.title = latest.ariaLabel = unread
-      ? unread + " new messages · Jump to latest"
-      : "Jump to latest";
-  };
-  latest.onclick = () => {
-    scroll.scrollTop = scroll.scrollHeight;
+  let readRevision = 0;
+  let following = true;
+  let previousMessages = new Set();
+  function showLatest() {
+    latest.hidden = following;
+    if (following) {
+      unread = 0;
+      readRevision = streamView.revision;
+    }
+    const count = unread + Number(streamView.visible && streamView.revision !== readRevision);
+    const label = count ? count + (count === 1 ? " new message" : " new messages") : "Jump to latest";
+    setText(unreadCount, label);
+    latest.title = latest.ariaLabel = count ? label + " · Jump to latest" : label;
+  }
+  function syncReadingPosition() {
+    if (following) scroll.scrollTop = scroll.scrollHeight;
     showLatest();
+  }
+  latest.onclick = () => {
+    following = true;
+    syncReadingPosition();
   };
-  scroll.addEventListener("scroll", showLatest, { passive: true, signal });
+  scroll.addEventListener("scroll", () => {
+    following = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 1;
+    showLatest();
+  }, { passive: true, signal });
   let waitingForSelection = false,
     previousStatus,
     actorUsage;
@@ -695,6 +727,7 @@ export function mountConversation(
           phase: live.phase,
           isError: live.isError,
           durationMs: live.durationMs,
+          started: live.started,
         });
     }
     for (const [id, row] of liveTools)
@@ -705,6 +738,9 @@ export function mountConversation(
   }
   function render(rows) {
     lastReply = rows.findLast(r => r.kind === "assistant" && r.text)?.text || "";
+    rows = rows.filter(row => !["assistant", "user"].includes(row.kind) ||
+      row.text?.trim() || row.error || row.isError || row.mail || row.event ||
+      row.blocks?.some(block => block.type === "image" || block.text?.trim()));
     rows = researchEventRows(rows, analysis ? "Analysis" : actor === "leader" ? "Leader" : actorInfo?.label || actor);
     starters.hidden = rows.length > 0;
     if (
@@ -715,14 +751,21 @@ export function mountConversation(
       return false;
     }
     waitingForSelection = false;
-    const atBottom =
-      !rendered.size ||
-      scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 110;
-    const next = new Map(),
-      expanded = new Set(
-        [...feed.querySelectorAll("details[open][id]")].map((d) => d.id),
-      );
-    let cursor = feed.firstElementChild;
+    if (!rendered.size && !streamView.visible) {
+      following = true;
+      previousMessages.clear();
+    }
+    const messageIds = new Set();
+    const atBottom = following;
+    // A sliding history window can drop entries above the reader.
+    const top = scroll.getBoundingClientRect().top;
+    const anchor = !atBottom && [...rendered.values()].find(({node}) =>
+      node.getBoundingClientRect().bottom > top);
+    const anchorTop = anchor && anchor.node.getBoundingClientRect().top;
+    const next = new Map();
+    const expanded = new Map();
+    for (const detail of feed.querySelectorAll("details[open][id]"))
+      expanded.set(detail.id, detail.hasAttribute("data-running"));
     for (let i = 0; i < rows.length; ) {
       const start = i,
         m = rows[i++];
@@ -738,6 +781,13 @@ export function mountConversation(
       const key = activityKey(m, start);
       let identity = m.kind + ":" + key;
       if (next.has(identity)) identity += ":" + start;
+      const replacesPreview = m.kind === "assistant" && Number.isFinite(m.timestamp) &&
+        m.timestamp === streamView.messageTimestamp;
+      if (!isActivity(m) && !m.event?.receipt) {
+        messageIds.add(identity);
+        if (!following && !previousMessages.has(identity) &&
+            !(replacesPreview && streamView.revision === readRevision)) unread++;
+      }
       const version = group
         .map((r) =>
           r.rowVersion
@@ -752,17 +802,11 @@ export function mountConversation(
           : isActivity(m)
             ? activityList(group, start, expanded)
             : messageArticle(m, key, expanded);
-      if (old && old.node !== node && old.node === cursor)
-        cursor = cursor.nextElementSibling;
       if (old && old.node !== node) {
         disposeCodeBlocks(old.node);
         releaseImages(old.node);
         old.node.remove();
       }
-      if (node !== cursor) feed.insertBefore(node, cursor);
-      cursor = node.nextElementSibling;
-      const replacesPreview = m.kind === "assistant" && Number.isFinite(m.timestamp) &&
-        m.timestamp === streamView.messageTimestamp;
       if (!old && rendered.size && start >= renderedCount && !replacesPreview)
         node.classList.add("new-message");
       next.set(identity, { version, node });
@@ -773,12 +817,20 @@ export function mountConversation(
         releaseImages(old.node);
         old.node.remove();
       }
+    // Remove expired rows first so a sliding window leaves surviving nodes mounted.
+    let cursor = feed.firstElementChild;
+    for (const { node } of next.values()) {
+      if (node !== cursor) feed.insertBefore(node, cursor);
+      cursor = node.nextElementSibling;
+    }
     if (actor === "leader") streamView.committed(session.entries);
-    if (!atBottom) unread += Math.max(0, rows.length - renderedCount);
+    previousMessages = messageIds;
     rendered = next;
     setObservations(rows);
     renderedCount = rows.length;
     if (atBottom) scroll.scrollTop = scroll.scrollHeight;
+    else if (anchor?.node.isConnected)
+      scroll.scrollTop += anchor.node.getBoundingClientRect().top - anchorTop;
     showLatest();
     refreshNav();
     return true;
@@ -801,7 +853,8 @@ export function mountConversation(
     container.replaceChildren();
     for (const citation of d.citations || []) {
       const card = el("details"), summary = el("summary");
-      const excerpt = el("span", "", citation.text);
+      const preview = mathCitation(citation.text, root);
+      const excerpt = el("span", "", preview ? "Citation · " + citation.source : citation.text);
       excerpt.title = citation.source + " · " + citation.text;
       const remove = actionIcon(el("button"), "close", "Remove citation");
       remove.onclick = e => {
@@ -821,7 +874,13 @@ export function mountConversation(
         draftTimer = setTimeout(save, 300);
         $(".send").disabled = busy || !canSend();
       };
-      card.append(summary, comment);
+      card.append(summary);
+      if (preview) {
+        const quote = el("div", "rich citation-preview");
+        quote.append(preview);
+        card.append(quote);
+      }
+      card.append(comment);
       card.open = editing === citation;
       container.append(card);
       if (card.open) comment.focus();
@@ -994,12 +1053,13 @@ export function mountConversation(
     eventState,
     fromEvent = false,
   ) {
-    if (turn !== epoch) return;
+    if (turn !== epoch || restarting) return;
     if (refreshing) {
       dirty = true;
       return;
     }
     refreshing = true;
+    const revision = hostRevision;
     const streamRevision = streamView.revision;
     let delay = actor === "leader" ? 12000 : 4500;
     try {
@@ -1019,7 +1079,7 @@ export function mountConversation(
           ? null
           : command("actor.read", { actorId: actor, ...observation }),
       ]);
-      if (turn !== epoch) return;
+      if (turn !== epoch || restarting || revision !== hostRevision) return;
       const unchanged =
         (view || s).transcriptVersion === transcriptVersion &&
         (view ? !view.rows : !s.entries);
@@ -1028,7 +1088,7 @@ export function mountConversation(
       const catalogId = s.webCatalogId || s.sessionId;
       if (catalogSession !== catalogId) {
         const catalog = await command("commands");
-        if (turn !== epoch) return;
+        if (turn !== epoch || restarting || revision !== hostRevision) return;
         commandUI.updateCommands([
           ...webCoreCommands,
           ...(catalog || []).filter(
@@ -1047,6 +1107,7 @@ export function mountConversation(
       const historySession = view ? view.job?.nativeSessionId : s.sessionId;
       nativeHistoryQuery = historySession ? "session=" + encodeURIComponent(historySession) + (view ? "&source=pi-actor" : "") : "";
       actorInfo = view?.actor;
+      if (actorInfo) showRole(actorInfo.role || "general");
       actorUsage = view?.job?.usage;
       const key = JSON.stringify([
         project.id,
@@ -1056,11 +1117,20 @@ export function mountConversation(
       const switching = currentKey && currentKey !== key;
       const firstReady = !currentKey;
       if (switching) liveTools.clear();
+      // An empty session has no file to resume, so restart gives it a new ID.
+      if (switching && currentKey === emptySessionDraft && !s.entries?.length &&
+          hasDraft(draft()) && !draft().pending && !memory.drafts[key]) {
+        memory.drafts[key] = draft();
+        delete memory.drafts[currentKey];
+        save();
+      }
+      emptySessionDraft = null;
       if (currentKey !== key) {
         if (draftTimer) save();
 
         currentKey = key;
         input.value = draft().text;
+        fitComposer();
         showQuote();
         rendered = new Map();
         commandUI.updateScope({
@@ -1081,13 +1151,14 @@ export function mountConversation(
       $("#attach").disabled = false;
       $(".send").disabled = busy || !canSend();
       const fullName = name();
-      setText($("#crumb"), actor === "leader" ? fullName : fullName.replace(/^(pi|codex|antigravity) · /i, ""));
+      const shortName = actor === "leader" ? fullName : fullName.replace(/^(pi|codex|antigravity) · /i, "");
+      setText($("#crumb"), shortName);
       $("#crumb").title = fullName + " · Switch agent";
       $("#crumb").setAttribute("aria-label", "Switch agent · " + fullName);
       setText($("#projectName"), [host.layout?.contextName || workspace.name, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · "));
-      setText($("#to"), "→ " + name());
-      if (input.dataset.destination !== "Message " + fullName) {
-        input.dataset.destination = "Message " + fullName;
+      setText($("#to"), shortName);
+      if (input.dataset.destination !== "Message " + shortName) {
+        input.dataset.destination = "Message " + shortName;
         fitComposer();
       }
       const status = view?.needsUser && !["cancelling","cancelled"].includes(view.job?.status) ? "user" : view?.job?.status || leaderStatus(s);
@@ -1166,12 +1237,14 @@ export function mountConversation(
           rows?.some((r) => r.error === banner.textContent))
       )
         notice("");
-      if (!view && !waitingForSelection && s.idle && streamRevision === streamView.revision)
+      if (!view && !waitingForSelection && s.idle && streamRevision === streamView.revision) {
         streamView.clearPreview();
+        showLatest();
+      }
       streamView.resume();
       updateCommands(view);
     } catch (e) {
-      if (turn === epoch) {
+      if (turn === epoch && !restarting && revision === hostRevision) {
         const connecting = bridgeStarting(e);
         if (connecting) delay = 1000;
         notice(connecting ? "" : e.message, connecting ? "info" : "error");
@@ -1212,6 +1285,38 @@ export function mountConversation(
     commit();
     feed.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150 });
   }
+  function showSpeed(value = "") {
+    const speed = $("#speed");
+    const tps = value.match(/TPS:\s*([\d.]+)/)?.[1];
+    iconLabel(speed, "pulse", tps ? tps + " tok/s" : "TPS —");
+    speed.title = value || "Generation speed unavailable";
+  }
+  const compactTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+  function updateMetrics(view) {
+    const access = $("#access-mode");
+    const boundary = view ? "" : session.statuses?.boundary || "";
+    const label = boundary.replace(/^[🔓🔒]\s*/u, "");
+    iconLabel(access, label === "full access" ? "unlock" : "lock", analysis && label === "project" ? "Read only" : label);
+    access.dataset.full = String(label === "full access");
+    access.title = boundary;
+    if (!view) showSpeed(session.statuses?.tokenSpeed);
+    const usage = view ? actorUsage : session.tokens;
+    const input = usage?.input ?? usage?.inputTokens;
+    const output = usage?.output ?? usage?.outputTokens;
+    const cached = usage?.cacheRead ?? usage?.cachedInputTokens;
+    const counts = $("#token-counts");
+    const format = n => Number.isFinite(n) ? compactTokens.format(n) : "—";
+    setText(counts, Number.isFinite(input) || Number.isFinite(output)
+      ? "↑ " + format(input) + "   ↓ " + format(output) : "");
+    counts.title = [view ? "Current actor" : "Full session", "Input " + (input ?? "—"), "Output " + (output ?? "—")].join(" · ");
+    counts.setAttribute("aria-label", counts.title);
+    // Codex inputTokens includes cached tokens. Pi reports reads and writes separately.
+    const total = usage?.input == null ? input : input + cached + (usage.cacheWrite ?? 0);
+    const cache = $("#cache-rate");
+    iconLabel(cache, "cache", Number.isFinite(cached) && total > 0
+      ? "Cache " + Math.round(100 * cached / total) + "%" : "");
+    cache.title = cache.textContent ? cached + " / " + total + " input tokens served from cache" : "";
+  }
   function updateCommands(view) {
     const scope = {
       kind: actor === "leader" ? "leader" : "actor",
@@ -1233,11 +1338,12 @@ export function mountConversation(
       actor === "leader"
         ? session.thinking
         : view?.job?.thinking || actorInfo?.thinking;
-    setText($("#model"), [shown?.split("/").at(-1) || "Model", effort].filter(Boolean).join(" · ") +
-      " ⌄");
-    $("#model").disabled = false;
-    $("#model").title = "Model & thinking level";
+    setText(modelText, [shown?.split("/").at(-1) || "Model", effort].filter(Boolean).join(" · "));
+    model.disabled = false;
+    model.title = "Model & thinking level · " + modelText.textContent;
+    model.setAttribute("aria-label", model.title);
     const usage = actor === "leader" ? session?.usage : view?.job?.contextUsage;
+    updateMetrics(view);
     commandUI.updateContextUsage(usage);
   }
   input.oninput = () => {
@@ -1271,7 +1377,7 @@ export function mountConversation(
       .map((n) => n.textContent?.trim())
       .filter(Boolean);
   }
-  let selectionFrame;
+  let selectionFrame, selectionBody;
   document.addEventListener(
     "selectionchange",
     () => {
@@ -1290,6 +1396,7 @@ export function mountConversation(
     const s = getSelection(),
       b = $(".selection");
     b.hidden = true;
+    selectionBody = null;
     if (!s.rangeCount || s.isCollapsed) return;
     const r = s.getRangeAt(0),
       n = r.commonAncestorContainer;
@@ -1297,7 +1404,7 @@ export function mountConversation(
       "article:not(.mine) .rich[data-key], .research-event .event-detail[data-key]",
     );
     if (!body || body.getRootNode() !== root) return;
-    selected = { key: body.dataset.key, text: s.toString() };
+    selectionBody = body;
     const rect = r.getBoundingClientRect();
     const bounds = host.getBoundingClientRect();
     b.style.left =
@@ -1307,8 +1414,10 @@ export function mountConversation(
   }
   $(".selection").onpointerdown = (e) => e.preventDefault();
   $(".selection").onclick = () => {
-    setQuote(selected);
-    getSelection().removeAllRanges();
+    const selection = getSelection();
+    if (!selection.rangeCount || selection.isCollapsed || !selectionBody?.isConnected) return;
+    setQuote({ key: selectionBody.dataset.key, text: citationText(selection, selectionBody) });
+    selection.removeAllRanges();
   };
   const uploads = new Map();
   function canSend() {
@@ -1454,6 +1563,7 @@ export function mountConversation(
       }
       if (turn === epoch) {
         input.value = draft().text;
+        fitComposer();
         showQuote();
         if (method === "prompt" && result?.status === "started") {
           stopTarget = {actorId:"leader"};
@@ -1845,7 +1955,7 @@ export function mountConversation(
       refresh: () => refresh(turn),
     }).catch((e) => notice(e.message, "error"));
   }
-  $("#model").onclick = () => showModels();
+  model.onclick = () => showModels();
   const openUsage = async () => {
     if (!session) return;
     const { showUsage } = await import("./usage.js");
@@ -1875,6 +1985,27 @@ export function mountConversation(
   );
   return {
     layout,
+    setRestarting(active, instance) {
+      if (analysis) return;
+      restarting = active;
+      hostRevision++;
+      $("main > header").inert = $("main > footer").inert = active;
+      if (active) {
+        emptySessionDraft = actor === "leader" && !session?.entries?.length ? currentKey : null;
+        poller.cancel(paneId);
+        stopWorkingTimer();
+        $("#working").hidden = true;
+        statusLabel($("#status"), "restarting");
+        if ($("#notice").dataset.source === "connection") notice("");
+      } else {
+        project.instance = instance;
+        catalogSession = null;
+        liveTools.clear();
+        streamView.clearPreview();
+        statusLabel($("#status"), "connecting");
+        void refresh();
+      }
+    },
     handleWorkspaceEscape(event) {
       interruptOnEscape(event);
       historyUI.handleShortcut(event);
@@ -1907,7 +2038,6 @@ export function mountConversation(
       clearTimeout(timer);
       stopWorkingTimer();
       cancelAnimationFrame(selectionFrame);
-      observer.disconnect();
       abort.abort();
       previewCtrl?.dispose();
       streamView.dispose();
