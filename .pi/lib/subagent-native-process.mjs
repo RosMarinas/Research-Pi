@@ -54,7 +54,7 @@ async function close() {
  process.exit(0);
 }
 function sessionState(session) {
- return { model: session.model, thinkingLevel: session.thinkingLevel, contextUsage: session.getContextUsage() };
+ return { sessionFile: session.sessionFile, model: session.model, thinkingLevel: session.thinkingLevel, contextUsage: session.getContextUsage() };
 }
 async function dispatch(line) {
  let command;

@@ -1,12 +1,23 @@
-export function subscribeWorkspace(p, frames, current, roster, notify, onReconnect) {
+export function subscribeWorkspace(p, frames, current, roster, notify, onReconnect, onConnection) {
   const stream = new EventSource("/api/projects/" + p.id + "/events?stream=message");
-  for (const event of ["changed", "notice", "model-error", "delta", "tool"])
+  let ready = false;
+  function hostReady(value) {
+    ready = value;
+    onConnection(ready ? "connected" : "connecting");
+  }
+  stream.addEventListener("connection", e => hostReady(JSON.parse(e.data)));
+  stream.addEventListener("changed", e => {
+    const { ready } = JSON.parse(e.data);
+    if (typeof ready === "boolean") hostReady(ready);
+  });
+  for (const event of ["changed", "notice", "model-error", "speed", "delta", "tool"])
     stream.addEventListener(event, (e) => {
       if (current()?.id === p.id)
         for (const f of frames.values()) {
           if (f.dataset.actor === "@analysis") continue;
           if (
             (event === "notice" ||
+              event === "speed" ||
               event === "delta" ||
               event === "model-error" ||
               event === "tool") &&
@@ -19,15 +30,20 @@ export function subscribeWorkspace(p, frames, current, roster, notify, onReconne
   // SSE carries deltas without a replay cursor. After a gap, fetch each
   // visible pane's authoritative snapshot even if no new event is emitted.
   let connectedBefore = false, interrupted = false;
-  const interrupt = () => { interrupted = true; };
+  const interrupt = () => {
+    interrupted = true;
+    onConnection(stream.readyState === EventSource.CLOSED ? "disconnected" : "reconnecting");
+  };
   const reconnect = () => {
     if (!interrupted || current()?.id !== p.id) return;
     interrupted = false;
+    if (stream.readyState === EventSource.OPEN) hostReady(ready);
     for (const frame of frames.values()) if (frame.dataset.actor !== "@analysis") frame.client?.event("changed", "{}");
     onReconnect?.();
   };
   stream.addEventListener("error", interrupt);
   stream.addEventListener("open", () => {
+    ready = false;
     interrupted ||= connectedBefore;
     connectedBefore = true;
     reconnect();

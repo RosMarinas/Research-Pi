@@ -1,3 +1,6 @@
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
+import { modelCompactionPolicy, readResearchCompactionConfig } from "../lib/research-compaction-policy.mjs";
+import { readModelConfig } from "../lib/model-context.mjs";
 import { isUploadPath } from "../lib/workspace-uploads.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { webTree } from "../lib/web-tree.mjs";
@@ -40,13 +43,27 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 	let generation = 0;
 	let webCatalogId = "";
 	const publish = (event: any) => { if (socket && !socket.destroyed) socket.write(JSON.stringify(event) + "\n"); };
+	pi.events.on("research:boundary", value => statuses.set("boundary", text(value)));
+	pi.events.on("research:performance", value => {
+		const speed = text(value);
+		if (statuses.get("tokenSpeed") === speed) return;
+		statuses.set("tokenSpeed", speed);
+		publish({ type: "status", key: "tokenSpeed", value: speed });
+	});
+	let statsLeaf: string | null | undefined;
+	let tokens: unknown;
 	const state = () => {
 		const ctx = context;
 		if (!ctx) return { ready: false };
+		const leafId = ctx.sessionManager.getLeafId();
+		if (statsLeaf !== leafId || !tokens) {
+			tokens = webTree()?.stats()?.tokens;
+			statsLeaf = leafId;
+		}
 		return {
 			ready: true, sessionId: ctx.sessionManager.getSessionId(), name: pi.getSessionName() ?? "Research Pi",
 			cwd: ctx.cwd, idle: ctx.isIdle(), model: modelView(ctx.model), thinking: pi.getThinkingLevel(),
-			leafId: ctx.sessionManager.getLeafId(), webCatalogId, preferences:webTree()?.preferences(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
+			leafId, tokens, webCatalogId, preferences:webTree()?.preferences(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
 			turn: webTree()?.turnState(), usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch()),
 			dialogs: dialogs?.list() ?? [], nativePrompt, statuses: Object.fromEntries(statuses),
 		};
@@ -67,7 +84,24 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		}
 		switch (method) {
 			case "state": return state();
-			case "models": return (await ctx.modelRegistry.getAvailable()).map(modelView);
+			case "models": {
+				const compact = readResearchCompactionConfig();
+				const config = process.env.PI_CODING_AGENT_DIR ? await readModelConfig(process.env.PI_CODING_AGENT_DIR) : {};
+				return (await ctx.modelRegistry.getAvailable()).map(model => {
+					const provider = config.providers?.[model.provider];
+					const windowOverride = provider?.modelOverrides?.[model.id]?.contextWindow ?? null;
+					return {
+						...modelView(model),
+						efforts: getSupportedThinkingLevels(model),
+						reasoning: model.reasoning,
+						vision: model.input?.includes("image") === true,
+						windowOverride,
+						catalogWindow: windowOverride == null ? model.contextWindow : provider?.models?.find((m: any) => m.id === model.id)?.contextWindow,
+						coreCompaction: sessionHost?.compactionSettings(model),
+						compaction: modelCompactionPolicy(model, compact),
+					};
+				});
+			}
 			case "commands": return pi.getCommands();
 			case "catalog.command": {
 				if (!ctx.isIdle() || nativePrompt || dialogs?.list().length) throw Error("Finish the current turn or dialog first");
@@ -172,7 +206,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				sendState(); return { changed: true };
 			}
 			case "thinking.set": {
-				if (!["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(params.level)) throw new Error("Invalid thinking level");
+				if (!ctx.model || !getSupportedThinkingLevels(ctx.model).includes(params.level)) throw new Error("Invalid thinking level");
 				if (!ctx.isIdle() || nativePrompt) throw new Error("Wait until the current turn and dialog finish");
 				pi.setThinkingLevel(params.level); sendState(); return { changed: true };
 			}
@@ -318,6 +352,6 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		patchedUi = undefined;
 		publish({ type: "state", state: { ready: false } });
 		socket?.end(); socket = undefined;
-		context = undefined; watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); seenEvents.clear();
+		context = undefined; watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); tokens = undefined; seenEvents.clear();
 	});
 }

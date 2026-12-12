@@ -22,7 +22,7 @@ import {
 	selectResearchCompactionPolicy,
 } from "../lib/research-compact.mjs";
 import { readRuntimeSnapshot, resolveResearchRuntime, runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
-import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
+import { researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 import { DEFAULT_WORKSTREAM_ID, resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
 
 import { reserveRuntimeCompaction } from "../lib/runtime-compaction-gate.mjs";
@@ -44,7 +44,6 @@ function fileLists(fileOps: { read: Set<string>; written: Set<string>; edited: S
 export { researchCompactionThresholds };
 
 export default function (pi: ExtensionAPI) {
-	const compactConfig = readResearchCompactionConfig();
 	let compactionRunning = false;
 	let releaseCompaction: (() => void) | undefined;
 	let compactTimer: ReturnType<typeof setTimeout> | undefined;
@@ -82,7 +81,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("turn_end", (_event, ctx) => {
 		const usage = contextUsage(ctx);
-		const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
+		const thresholds = researchCompactionThresholds(ctx.model);
 		if (compactionRunning) return;
 		if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
 			scheduledCompaction = undefined;
@@ -125,7 +124,7 @@ export default function (pi: ExtensionAPI) {
 			// A native ACP compaction or model switch can lower context pressure
 			// after a tool turn scheduled this request. Use the settled context.
 			const usage = contextUsage(ctx);
-			const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
+			const thresholds = researchCompactionThresholds(ctx.model);
 			if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
 				finish();
 				return;
@@ -160,7 +159,7 @@ export default function (pi: ExtensionAPI) {
 			// raw entries here would reintroduce omitted/replaced messages.
 			const preparation = event.preparation;
 			const policy = selectResearchCompactionPolicy(branchEntries, preparation.settings.keepRecentTokens);
-			const thresholds = researchCompactionThresholds(ctx.model, compactConfig);
+			const thresholds = researchCompactionThresholds(ctx.model);
 			policy.softTriggerTokens = thresholds.softTokens;
 			policy.hardTriggerTokens = thresholds.hardTokens;
 			const sessionId = ctx.sessionManager.getSessionId();

@@ -547,7 +547,6 @@ function projectViewReceipt(view: Awaited<ReturnType<typeof buildProjectView>>, 
 }
 
 export default function researchRuntimeExtension(pi: ExtensionAPI) {
-	const compactConfig = readResearchCompactionConfig();
 	let runtime: RuntimeContext | undefined;
 	let runtimeInputCwd: string | undefined;
 	let localSessionId: string | undefined;
@@ -765,7 +764,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		view: Awaited<ReturnType<typeof buildProjectView>>,
 	) => {
 		const sessionId = ctx.sessionManager.getSessionId();
-		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model, compactConfig);
+		const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model);
 		const model = buildRuntimeBoardModel({
 			runtime: activeRuntime,
 			snapshot,
@@ -2096,7 +2095,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				}
 				if (mode === "view") ctx.ui.notify(renderProjectView(view, { includeDirectedMessages: !isAnalysisSession() }), "info");
 				else {
-					const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model, compactConfig);
+					const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model);
 					ctx.ui.notify(mode === "recommend" ? `${health.recommendation}: ${health.reason}\nNo lifecycle action was taken.` : formatRuntimeHealth(health), health.unknown ? "warning" : "info");
 				}
 				await refreshStatus(ctx);

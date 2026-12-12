@@ -1,3 +1,4 @@
+import { actorWatchTool, executeActorWatch } from "./subagent-run-watch.mjs";
 import performanceExtension from "../extensions/runtime-performance.ts";
 import { createSubagentWatchClient } from "./subagent-watch.mjs";
 import { Type } from "typebox";
@@ -25,6 +26,13 @@ export function subagentConversationExtension(pi, options) {
   ctx.ui.notify(`User → Leader queued (${receipt.id})`, "info");
  }});
  pi.registerCommand("agents", { description: "Search and switch conversations", handler: async () => options.navigate("agents") });
+ pi.registerTool({
+  name: actorWatchTool.name, label: "Watch run", description: actorWatchTool.description, parameters: actorWatchTool.inputSchema,
+  async execute(_id, params, _signal, _update, ctx) {
+   const result = await executeActorWatch(options.stateRoot, { ...options, cwd: ctx.cwd }, params);
+   return { content: [{type:"text", text:JSON.stringify(result)}], details:result };
+  },
+ });
  pi.registerTool({ name: "message_leader", label: "Message Leader", description: "Send decision-relevant information to the Leader. Defaults to notify: progress does not wake the Leader and needs no acknowledgement. Use ask only for a blocking question or decision. Your final result is reported automatically; do not also send it here. During a user discussion, use only if the user asks you to contact the Leader. A necessary reply arrives as a subsequent directed message.",
   parameters: Type.Object({ message: Type.String(), type: Type.Optional(Type.Union([Type.Literal("ask"), Type.Literal("notify")])) }),
   async execute(_id, args) { const receipt = await send(args.message, options.actorId, args.type ?? "notify"); return { content: [{ type: "text", text: `Queued to Leader: ${receipt.id}` }], details: { messageId: receipt.id } }; }

@@ -1,3 +1,4 @@
+import { modelCompactionPolicy, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 import {
 	DynamicBorder,
 	SettingsManager,
@@ -132,18 +133,28 @@ export function registerModelSettings(pi: ExtensionAPI, {
 		if (backend === "antigravity") return await listAntigravity({ cwd: ctx.cwd });
 		return await listModels({ cwd: ctx.cwd });
 	};
-	const thinkingChoices = (backend: string, modelId: string, catalog: any[], config: ResearchConfig) => {
+	const thinkingChoices = (backend: string, modelId: string, catalog: any[], config: ResearchConfig, leader?: ExtensionContext["model"]) => {
 		if (backend === "antigravity") return ["inherit", "low", "medium", "high", "max"];
 		if (backend === "pi") {
-			if (modelId === "inherit") return ["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
-			const model = catalog.find((item) => item.model === modelId)?.native;
+			const model = modelId === "inherit" ? leader : catalog.find((item) => item.model === modelId)?.native;
 			return ["inherit", ...(model ? getSupportedThinkingLevels(model) : [])];
 		}
 		return ["inherit", ...codexReasoningChoices(config, catalog, modelId)];
 	};
 	const apply = async (role: Role, field: string, value: string, ctx: ExtensionContext, catalog?: any[]) => {
 		const config = load();
-		if (!["backend", "model", "thinking", "speed", "context"].includes(field)) throw new Error("Setting must be backend, model, thinking, speed, or context");
+		if (!["backend", "model", "thinking", "speed", "context", "compaction"].includes(field)) throw new Error("Setting must be backend, model, thinking, speed, context, or compaction");
+		if (field === "compaction") {
+			const model = await contextModel(role, ctx);
+			if (!model || !ctx.isIdle()) throw new Error("Select a Pi model and wait for the Leader to be idle");
+			const [mode, hard, softPercent] = value.split(":");
+			const key = model.provider + "/" + model.id;
+			config.research.compaction.modelOverrides[key] = { mode, hard: Number(hard), softPercent: Number(softPercent) };
+			save(config);
+			const limits = researchCompactionThresholds(model, config.research.compaction);
+			ctx.ui.notify(`${key}: research compaction soft ${limits.softTokens}, hard ${limits.hardTokens} tokens`, "info");
+			return;
+		}
 		if (field === "context") {
 			const model = await contextModel(role, ctx);
 			if (!model) throw new Error("Select an authenticated Pi model first");
@@ -152,7 +163,7 @@ export function registerModelSettings(pi: ExtensionAPI, {
 			await ctx.modelRegistry.refresh({ allowNetwork: false });
 			const refreshed = ctx.modelRegistry.find(model.provider, model.id);
 			if (ctx.model?.provider === model.provider && ctx.model.id === model.id && refreshed && !await pi.setModel(refreshed)) throw new Error("Saved context override; reselect the model to apply it");
-			ctx.ui.notify(`${model.provider}/${model.id}: context ${refreshed?.contextWindow ?? value} tokens. Saved in native models.json; new Pi jobs share it. Server limits and compaction thresholds remain independently configured.`, "info");
+			ctx.ui.notify(`${model.provider}/${model.id}: context ${refreshed?.contextWindow ?? value} tokens. Saved in native models.json; new Pi jobs share it. Server limits still apply. Adaptive compaction follows the window.`, "info");
 			return;
 		}
 		if (role === "leader") {
@@ -190,7 +201,7 @@ export function registerModelSettings(pi: ExtensionAPI, {
 				if (value !== "inherit" && !models.some((item) => item.model === value)) throw new Error(`Codex model is not in the current catalog: ${value}`);
 				current.model = value;
 			} else {
-				const choices = thinkingChoices("codex", current.model, models, config);
+				const choices = thinkingChoices("codex", current.model, models, config, ctx.model);
 				if (!choices.includes(value)) throw new Error(`Unsupported reasoning effort for ${current.model}: ${value}`);
 				current.thinking = value;
 			}
@@ -223,7 +234,7 @@ export function registerModelSettings(pi: ExtensionAPI, {
 					if (value === "inherit" && current.backend === "codex") throw new Error("A Codex runner must name its model");
 					current.model = value;
 				} else {
-					const choices = thinkingChoices(current.backend, current.model, models, config);
+					const choices = thinkingChoices(current.backend, current.model, models, config, ctx.model);
 					if (!choices.includes(value)) throw new Error(`Unsupported thinking level for ${current.model}: ${value}`);
 					current.thinking = value;
 				}
@@ -239,14 +250,14 @@ export function registerModelSettings(pi: ExtensionAPI, {
 			if (parts[0] === "show" || (!parts.length && !ctx.hasUI)) { ctx.ui.notify(summary(ctx), "info"); return; }
 			if (!parts.length) { await showModelPanel(ctx); return; }
 			const role = parts[0] as Role;
-			if (!roleNames.includes(role!)) throw new Error("Usage: /models [show|leader|advisor|executor|systems-optimizer|environment|general|internal] [backend|model|thinking|speed|context] [value]");
+			if (!roleNames.includes(role!)) throw new Error("Usage: /models [show|leader|advisor|executor|systems-optimizer|environment|general|internal] [backend|model|thinking|speed|context|compaction] [value]");
 			let field = parts[1];
 			if (!field) {
-				if (role === "leader") field = await ctx.ui.select(`${role}: setting`, ["model", "thinking", "speed", "context"]);
+				if (role === "leader") field = await ctx.ui.select(`${role}: setting`, ["model", "thinking", "speed", "context", "compaction"]);
 				else if (role === "internal") field = await ctx.ui.select(`${role}: setting`, ["model", "thinking"]);
 				else {
 					const runner = load().subagents[role!];
-					field = await ctx.ui.select(`${role}: setting`, ["backend", "model", "thinking", ...(runner.backend === "codex" ? ["speed"] : runner.backend === "pi" ? ["context"] : [])]);
+					field = await ctx.ui.select(`${role}: setting`, ["backend", "model", "thinking", ...(runner.backend === "codex" ? ["speed"] : runner.backend === "pi" ? ["context", "compaction"] : [])]);
 				}
 			}
 			if (!field) return;
@@ -255,6 +266,20 @@ export function registerModelSettings(pi: ExtensionAPI, {
 			if (!value) {
 				const config = load();
 				let choices: string[];
+				if (field === "compaction") {
+					const model = await contextModel(role, ctx);
+					if (!model) throw new Error("Select a Pi model first");
+					const policy = modelCompactionPolicy(model, config.research.compaction);
+					const mode = await ctx.ui.select("Research compaction", ["Adaptive", "Fixed"]);
+					if (!mode) return;
+					const adaptive = mode === "Adaptive";
+					const hard = await ctx.ui.input(adaptive ? "Hard (% of context, up to 100)" : "Hard (tokens)",
+						String(policy.mode === mode.toLowerCase() ? policy.hard : adaptive ? 90 : researchCompactionThresholds(model, config.research.compaction).hardTokens));
+					if (!hard) return;
+					const soft = await ctx.ui.input("Soft (% of hard, below 100)", String(policy.legacy ? 90 : policy.softPercent));
+					if (soft) await apply(role, field, [mode.toLowerCase(), hard, soft].join(":"), ctx);
+					return;
+				}
 				if (field === "context") {
 					const model = await contextModel(role, ctx);
 					if (!model) throw new Error("Select an authenticated Pi model first");
@@ -272,7 +297,7 @@ export function registerModelSettings(pi: ExtensionAPI, {
 					const runner = role === "internal" ? { backend: "codex", ...config.codex.internalSubagent } : config.subagents[role!];
 					ctx.ui.notify(`Reading ${runner.backend} model catalog (no model turn).`, "info");
 					catalog = await modelChoices(runner.backend, ctx);
-					choices = field === "model" ? catalog.map((item) => item.model) : thinkingChoices(runner.backend, runner.model, catalog, config);
+					choices = field === "model" ? catalog.map((item) => item.model) : thinkingChoices(runner.backend, runner.model, catalog, config, ctx.model);
 					if (field === "model" && runner.backend !== "codex") choices.unshift("inherit");
 				}
 				if (!choices.length) throw new Error("No choices available; check the selected backend login");
@@ -289,11 +314,12 @@ export function registerModelSettings(pi: ExtensionAPI, {
 			const runner = role === "leader"
 				? { model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "not selected", thinking: pi.getThinkingLevel(), speed: config.pi.modelServiceTiers[`${ctx.model?.provider}/${ctx.model?.id}`] ?? "inherit" }
 				: role === "internal" ? config.codex.internalSubagent : config.subagents[role];
-			const fields = role === "leader" ? ["model", "thinking", ...(ctx.model && supportsLeaderSpeed(ctx.model) ? ["speed"] : []), "context"]
-				: role === "internal" ? ["model", "thinking"] : ["backend", "model", "thinking", ...(runner.backend === "codex" ? ["speed"] : runner.backend === "pi" ? ["context"] : [])];
+			const fields = role === "leader" ? ["model", "thinking", ...(ctx.model && supportsLeaderSpeed(ctx.model) ? ["speed"] : []), "context", "compaction"]
+				: role === "internal" ? ["model", "thinking"] : ["backend", "model", "thinking", ...(runner.backend === "codex" ? ["speed"] : runner.backend === "pi" ? ["context", "compaction"] : [])];
 			const effectiveModel = role === "leader" || runner.model === "inherit" ? ctx.model
 				: ctx.modelRegistry.getAvailable().find((model) => `${model.provider}/${model.id}` === runner.model);
-			const rows = fields.map((field) => `${field}  ·  ${field === "context" ? `${effectiveModel?.contextWindow ?? "unknown"} tokens` : runner[field] ?? "inherit"}`);
+			const limits = effectiveModel && researchCompactionThresholds(effectiveModel, config.research.compaction);
+			const rows = fields.map((field) => `${field}  ·  ${field === "context" ? `${effectiveModel?.contextWindow ?? "unknown"} tokens` : field === "compaction" && limits ? `soft ${limits.softTokens} / hard ${limits.hardTokens}` : runner[field] ?? "inherit"}`);
 			const chosen = await ctx.ui.select(`Config / Models / ${role} — Esc: back`, rows);
 			if (!chosen) return;
 			await handler(`${role} ${fields[rows.indexOf(chosen)]}`, ctx);
@@ -317,7 +343,7 @@ export function registerModelSettings(pi: ExtensionAPI, {
 			}
 		}
 	};
-	pi.registerCommand("models", { description: "Configure Leader and subagent model, thinking, speed and Pi context window", handler });
+	pi.registerCommand("models", { description: "Configure Leader and subagent model, thinking, speed, Pi context window and research compaction", handler });
 	pi.registerCommand("fast", {
 		description: "Configure GPT Leader Fast mode (extra quota): /fast [on|off|status|inherit]",
 		handler: async (args, ctx) => {

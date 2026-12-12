@@ -1,8 +1,8 @@
-import { actionIcon } from "./icons.js";
+import { actionIcon, iconLabel } from "./icons.js";
 import { openPaneDialog } from "./pane-dialog.js";
 import { element } from "./ui.js";
 
-export function mountFeedNav(scroll, feed, signal) {
+export function mountFeedNav(scroll, feed, signal, onResize) {
   const nav = document.createElement("nav");
   nav.className = "feed-nav";
   nav.ariaLabel = "Conversation navigation";
@@ -13,9 +13,8 @@ export function mountFeedNav(scroll, feed, signal) {
   const mailButton = element("button", "", "turn-index-button");
   mailButton.hidden = true;
   mailButton.setAttribute("aria-haspopup", "dialog");
-  const indexes = element("div", "", "feed-indexes");
-  indexes.append(turnsButton, mailButton);
-  scroll.before(indexes);
+  const indexes = scroll.parentElement.querySelector(".feed-indexes");
+  indexes.prepend(turnsButton, mailButton);
   const dialog = element("dialog", "", "turn-index-dialog");
   dialog.setAttribute("aria-label", "Conversation turns");
   const header = element("header");
@@ -52,7 +51,7 @@ export function mountFeedNav(scroll, feed, signal) {
     search.setAttribute("aria-label", search.placeholder);
     records = [];
     turnList.replaceChildren(...turns.map((turn, i) => {
-      const text = (mail && turn.querySelector(".event-excerpt")?.textContent) ||
+      const text = (mail && (turn.querySelector(".event-excerpt")?.textContent || turn.communicationText)) ||
         turn.querySelector(".body")?.textContent.trim() || "User message";
       const button = element("button");
       button.dataset.turn = turn.id;
@@ -122,12 +121,12 @@ export function mountFeedNav(scroll, feed, signal) {
     nav.style.height = clientHeight + "px";
     const mailCount = feed.querySelectorAll(":scope > [data-communication]").length;
     mailButton.hidden = !mailCount;
-    const mailLabel = mailCount + " messages";
-    if (mailButton.textContent !== mailLabel) mailButton.textContent = mailLabel;
+    const mailLabel = mailCount + (mailCount === 1 ? " message" : " messages");
+    if (mailButton.textContent !== mailLabel) iconLabel(mailButton, "message", mailLabel);
     const count = feed.querySelectorAll(":scope > article.mine").length;
     turnsButton.hidden = count < 2;
     const label = count + " turns";
-    if (turnsButton.textContent !== label) turnsButton.textContent = label;
+    if (turnsButton.textContent !== label) iconLabel(turnsButton, "turns", label);
     if (height <= clientHeight + 32) {
       nav.hidden = true;
       return;
@@ -191,7 +190,10 @@ export function mountFeedNav(scroll, feed, signal) {
     attributes: true,
     attributeFilter: ["data-project-file", "data-file-chip", "data-phase"],
   });
-  const observer = new ResizeObserver(schedule);
+  const observer = new ResizeObserver(entries => {
+    if (entries.some(entry => entry.target === scroll)) onResize();
+    schedule();
+  });
   observer.observe(scroll);
   observer.observe(feed);
   signal.addEventListener(

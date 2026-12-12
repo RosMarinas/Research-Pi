@@ -1069,11 +1069,20 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				leaderActorId: owner.leaderActorId,
 				actorId: actor.id,
 			});
-			const latest = selectCodexMailboxJob(jobs, jobId, message.metadata?.requestId);
+			const ownerCheck = projectJobManagementScope(ctx, owner);
+			let latest = selectCodexMailboxJob(jobs, jobId, message.metadata?.requestId);
+			if (message.metadata?.watchId && message.metadata.watchThreadId && jobId) {
+				// The registering turn may already be archived. Never move a watch
+				// to another thread, even if that thread has inherited the mission.
+				const originalThread = message.metadata.watchThreadId;
+				latest = jobs.findLast(job => job.threadId === originalThread && job.researchTrackRef === message.trackRef)
+					?? await readCodexJob(jobId, ownerCheck);
+				if (latest.actorId !== actor.id || latest.threadId !== originalThread || latest.researchTrackRef !== message.trackRef)
+					return { status: "superseded", detail: "Original Codex watch conversation is unavailable" };
+			}
 			if (!latest) return { status: "queued", detail: `${actor.label} has no resumable Codex thread yet` };
 			if (latest.status === "outcome_unknown") return { status: "queued", detail: "Worker outcome needs reconciliation; message retained without resuming" };
 			if (!TERMINAL_JOB_STATUSES.has(latest.status) && latest.workerResponsive === false) return { status: "queued", detail: "Worker heartbeat is temporarily unavailable; message retained for recovery" };
-			const ownerCheck = projectJobManagementScope(ctx, owner);
 			const live = !TERMINAL_JOB_STATUSES.has(latest.status);
 			if (live && message.metadata?.afterTurn) return { status: "queued", detail: "Waiting for the current Codex turn" };
 			const instruction = runtimeMessageText(message, (await readRuntimeSnapshot(runtime)).actors);
@@ -1108,9 +1117,9 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 							leaderActorId: owner.leaderActorId,
 							actorId: actor.id,
 							projectRevision: owner.projectRevision,
-							researchTrackRef: owner.researchTrackRef,
-							researchTrackLabel: owner.researchTrackLabel,
-							workstreamId: latest.workstreamId ?? owner.workstreamId,
+							researchTrackRef: message.metadata?.watchId ? latest.researchTrackRef : owner.researchTrackRef,
+							researchTrackLabel: message.metadata?.watchId ? latest.researchTrackLabel : owner.researchTrackLabel,
+							workstreamId: message.metadata?.watchId ? message.metadata.workstreamId : latest.workstreamId ?? owner.workstreamId,
 							background: true,
 							...ownerCheck,
 						});

@@ -4,9 +4,13 @@
 
 Research Pi helps with research: reading code, designing and running experiments, and interpreting results. It can also assign independent tasks to other models. Goals, decisions, and experiment records stay with the project, so a new session does not have to start from scratch.
 
-**This branch runs directly on Windows with PowerShell. WSL is not required.** It uses Pi Core 1.9.0.
+**This branch runs directly on Windows with PowerShell. WSL is not required.** It uses Pi Core 1.10.0.
 
 The bundled Systems Optimizer starts with available CPU, memory, GPU and VRAM resources; configure its model through `/models`. `/skill:research-html` creates offline research documents with diagrams and LaTeX.
+
+Pi Core 1.10.0 adds `gpt-6.3-astra` for `openai` and `openai-codex`. After upgrading, restart the Host to load the new Core, then use `/model` to select it. Existing model defaults stay unchanged.
+
+The model panel uses Pi Core’s live thinking levels and previews [Adaptive and Fixed research compaction](docs/configuration.md#research-compact-and-projectview) for each Pi model.
 
 | Environment | Branch |
 | --- | --- |

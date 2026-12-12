@@ -1,17 +1,18 @@
 import { messageCopyButton } from "./clipboard.js";
 import { parseMessage } from "./drafts.js";
 import { addFileChip } from "./file-links.js";
-import { actionIcon } from "./icons.js";
+import { actionIcon, icon } from "./icons.js";
 import { decorateResearch } from "./research-cards.js";
 import { activityInfo, activitySummary } from "./tool-activity.js";
 import { setImageData } from "./image-data.js";
-import { renderMarkdown } from "./render.js";
+import { mathCitation, renderMarkdown, restoreMathCitation } from "./render.js";
 export function createFeedRenderer({
   root,
   el,
   input,
   getProject,
   name,
+  formatElapsed,
   actorLabel,
   currentActor,
   reply,
@@ -35,7 +36,11 @@ export function createFeedRenderer({
     if (citations.length) {
       const fragment = document.createDocumentFragment();
       for (const citation of citations) {
-        const b = el("button", "cite", "↳ " + citation.text);
+        const b = el("button", "cite");
+        const preview = mathCitation(citation.text, root);
+        if (preview) b.classList.add("rich");
+        b.append(preview || citation.text);
+        if (!preview) void restoreMathCitation(b, citation, root);
         b.onclick = () => {
           const src = root.getElementById("msg-" + citation.key);
           if (src) {
@@ -119,7 +124,27 @@ export function createFeedRenderer({
       ].join("-")
     );
   }
+  function toolTimer(row) {
+    const timer = el("small", "tool-elapsed");
+    const stamp = row.started ?? row.timestamp;
+    const start = typeof stamp === "number" ? stamp : Date.parse(stamp);
+    timer.dataset.toolStart = String(Number.isFinite(start) ? start : Date.now());
+    timer.textContent = formatElapsed(Date.now() - Number(timer.dataset.toolStart));
+    return timer;
+  }
+  function errorSummary(row) {
+    const text = String(row.output || row.text || "").trim();
+    const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    return lines.find(line => /error|failed|denied|not found/i.test(line)) ||
+      lines.at(-1) || (row.exitCode != null ? "Exit " + row.exitCode : "Tool failed");
+  }
+  function keepOpen(detail, phase, expanded) {
+    detail.toggleAttribute("data-running", phase === "running");
+    return expanded.has(detail.id) && !(phase === "completed" && expanded.get(detail.id));
+  }
   function activityList(rows, offset, expanded) {
+    const failed = rows.find(row => activityInfo(row).phase === "failed");
+    const running = rows.find(row => row.phase === "running");
     function buildList() {
       const list = el("div", "activity-list");
       for (let i = 0; i < rows.length; i++) {
@@ -133,7 +158,7 @@ export function createFeedRenderer({
           "activity-mark",
           { running: "", completed: "✓", failed: "!", unconfirmed: "·" }[
             info.phase
-          ] || "·",
+          ] ?? "·",
         );
         mark.dataset.phase = info.phase;
         mark.title =
@@ -149,6 +174,13 @@ export function createFeedRenderer({
           el("span", "activity-object", info.object),
           el("small", "activity-meta", info.extra),
         );
+        if (info.phase === "running") summary.append(toolTimer(row));
+        if (info.phase === "failed") {
+          detail.dataset.error = "";
+          const error = el("span", "tool-failure", errorSummary(row));
+          error.title = error.textContent;
+          summary.querySelector(".activity-object").after(error);
+        }
         if (row.resultId && row.resultId !== row.id)
           summary.id = "msg-" + row.resultId;
         const path =
@@ -168,7 +200,7 @@ export function createFeedRenderer({
           .join(" · ");
         detail.append(summary);
         list.append(detail);
-        fillOnOpen(detail, expanded.has(detail.id), () => {
+        fillOnOpen(detail, keepOpen(detail, info.phase, expanded), () => {
           const command = row.command || row.args?.command;
           if (command)
             detail.append(el("code", "tool-command", "$ " + command));
@@ -236,22 +268,26 @@ export function createFeedRenderer({
     if (rows.length === 1) return buildList();
     const group = el("details", "activity-group");
     group.id = "group-" + activityKey(rows[0], offset);
-    if (rows.some((r) => r.isError)) group.dataset.error = "";
-    const summary = el(
-      "summary",
-      "activity-group-label",
-      activitySummary(rows),
-    );
-    const running = rows.some((r) => r.phase === "running");
+    if (failed) group.dataset.error = "";
+    const summary = el("summary", "activity-group-label");
+    summary.append(el("span", "activity-object", activitySummary(rows)));
     const phase = running ? "running"
-      : rows.some((r) => r.isError) ? "failed"
+      : failed ? "failed"
       : rows.every((r) => r.kind === "tool" && r.phase !== "unconfirmed") ? "completed"
       : "recorded";
     const mark = el("span", "activity-mark", { completed: "✓", failed: "!" }[phase] || "");
     mark.dataset.phase = phase;
     summary.prepend(mark);
+    if (running) summary.append(toolTimer(running));
+    else if (rows.every(row => Number.isFinite(row.durationMs))) {
+      const total = rows.reduce((sum, row) => sum + row.durationMs, 0);
+      const duration = el("small", "activity-meta", (total / 1000).toFixed(1) + "s");
+      duration.title = "Combined tool time";
+      summary.append(duration);
+    }
+    if (failed) summary.append(el("span", "tool-failure", errorSummary(failed)));
     group.append(summary);
-    fillOnOpen(group, expanded.has(group.id), () => group.append(buildList()));
+    fillOnOpen(group, keepOpen(group, phase, expanded), () => group.append(buildList()));
     return group;
   }
   function fillOnOpen(detail, open, fill) {
@@ -312,7 +348,7 @@ export function createFeedRenderer({
       const card = m.event, box = el("details", "research-event");
       box.id = "msg-" + key;
       const head = el("summary");
-      const symbol = {experiment:"◇", analysis:"⇢", dispatch:"↗", message:"↔", result:"↩"}[card.kind];
+      box.dataset.kind = card.kind;
       const title = el("span", "event-title", [card.label, card.title].filter(Boolean).join(" · "));
       if (card.from || card.to) {
         title.replaceChildren(el("strong", "mail-purpose", intentName[card.messageType] || card.label), routeNode(card.from, card.to));
@@ -329,13 +365,24 @@ export function createFeedRenderer({
           time.title = stamp.toLocaleString();
           head.append(time);
         }
-      } else head.append(el("span", "event-icon", symbol));
-      head.append(title, excerpt);
+      } else {
+        const symbol = el("span", "event-icon");
+        icon(symbol, "pulse");
+        head.append(symbol);
+      }
+      head.append(title);
+      if (card.receipt) box.dataset.receipt = "";
+      else head.append(excerpt);
       if (card.status) head.append(el("small", "mail-status", card.status));
       if (m.phase === "running" || m.isError)
         head.append(el("small", "event-state", m.isError ? "Failed" : "Running"));
+      if (m.phase === "running") head.querySelector(".event-state")?.append(toolTimer(m));
+      if (m.isError) {
+        excerpt.classList.add("tool-failure");
+        excerpt.textContent = errorSummary(m);
+      }
       box.append(head);
-      fillOnOpen(box, expanded.has(box.id), () => {
+      fillOnOpen(box, keepOpen(box, m.phase, expanded), () => {
         const body = el("div", "body rich event-detail"), project = getProject();
         body.dataset.key = key;
         body.append(messageText(card.body || card.summary, {root, projectId:project.id, cwd:project.cwd}, false));
@@ -399,8 +446,20 @@ export function createFeedRenderer({
         receipt.append(el("strong", "mail-purpose", intentName[m.mail.type] || "Message"),
           routeNode(m.mail.from, m.mail.to), el("small", "mail-status", m.mail.status || m.label));
         article.append(receipt);
-      } else if (m.kind !== "user" || m.label)
-        article.append(el("div", "who", m.label || name()));
+      } else if (m.kind !== "user" || m.label) {
+        const who = el("div", "who");
+        const label = (m.label || name()).replace(/^(pi|codex|antigravity) · /i, "");
+        if (m.kind === "assistant") who.append(root.querySelector(".agent-mark").cloneNode(true));
+        who.append(el("span", "author", label));
+        const stamp = new Date(m.timestamp);
+        if (m.timestamp && Number.isFinite(stamp.getTime())) {
+          const time = el("time", "", clock.format(stamp));
+          time.dateTime = stamp.toISOString();
+          time.title = stamp.toLocaleString();
+          who.append(time);
+        }
+        article.append(who);
+      }
       const body = el("div", "body rich");
       body.dataset.key = key;
       if (m.blocks?.some((b) => b.type === "image")) {

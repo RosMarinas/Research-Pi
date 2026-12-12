@@ -1,5 +1,6 @@
 import {evidenceList} from "./evidence.js";
 import { skeleton } from "./ui.js";
+import { actionIcon } from "./icons.js";
 import { drawTracks, compareExperiments } from "./experiment-views.js";
 function node(tag, text, className) {
   const el = document.createElement(tag);
@@ -21,9 +22,7 @@ export function mountExperimentHistory(root, fetchHistory, context) {
   search.type = "search";
   search.placeholder = "Search question, conclusion, or run ID";
   search.setAttribute("aria-label", search.placeholder);
-  const refresh = node("button", "↻");
-  refresh.title = "Refresh experiments";
-  refresh.setAttribute("aria-label", refresh.title);
+  const refresh = actionIcon(node("button"), "refresh", "Refresh experiments");
   const list = node("div", "", "experiment-list");
   const mode = node("select");
   mode.setAttribute("aria-label", "Ledger view");
@@ -88,6 +87,16 @@ export function mountExperimentHistory(root, fetchHistory, context) {
       );
       if (takeaway)
         summary.append(node("span", takeaway[1], "experiment-takeaway"));
+      const metrics = Object.entries(r.metrics || {}).filter(([, value]) => Number.isFinite(value));
+      if (metrics.length) {
+        const values = node("span", "", "experiment-metrics");
+        for (const [label, value] of metrics.slice(0, 4)) {
+          const field = node("span", label + " ");
+          field.append(node("b", String(value)));
+          values.append(field);
+        }
+        summary.append(values);
+      }
       const content = node("dl");
       function fill() {
         if (content.childElementCount) return;

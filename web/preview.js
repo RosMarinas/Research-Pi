@@ -1060,6 +1060,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
 
   const fileLayout = mountFileLayout(surface, layoutKey);
   close.openFiles = () => artifactDrawer.open();
+  close.toggleFiles = artifactDrawer.toggle;
   close.openChangedFiles = () => artifactDrawer.openChanged();
   close.dispose = () => {
     close();

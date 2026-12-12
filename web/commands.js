@@ -498,15 +498,19 @@ export function createCommands({
       " / " +
       number.format(usage.contextWindow) +
       " tokens";
-    const text = label + "\n" + info + (usage.estimated ? " (estimated)" : "");
+    const remaining = known ? Math.max(0, usage.contextWindow - usage.tokens) : null;
+    const text = label + "\n" + info + (usage.estimated ? " (estimated)" : "") +
+      (known ? "\n" + number.format(remaining) + " remaining" : "");
     if (tooltip.textContent !== text) tooltip.textContent = text;
+    const value = known ? (usage.estimated ? "≈" : "") + Math.round(percent) + "%" : "—";
+    if (contextMeter.textContent !== value) contextMeter.textContent = value;
     contextMeter.removeAttribute("title");
     contextMeter.style.setProperty("--used", (percent ?? 0) + "%");
     contextMeter.dataset.unknown = String(!known);
-    contextMeter.dataset.high = String(known && percent >= 90);
+    contextMeter.dataset.level = percent >= 90 ? "high" : percent >= 75 ? "elevated" : "normal";
     contextMeter.setAttribute(
       "aria-label",
-      label + ", " + info + ", view usage",
+      text.replaceAll("\n", ", ") + ", view usage",
     );
     contextMeter.hidden = false;
     if (!tooltip.hidden) showUsage();

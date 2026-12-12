@@ -9,13 +9,19 @@ export function parseContextWindow(value) {
 	return tokens;
 }
 
-export async function setModelContextWindow(agentDir, provider, modelId, tokens) {
+export async function readModelConfig(agentDir) {
 	const { stripJsonComments } = await import(new URL("./utils/json.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
-	if (!provider || !modelId || provider === "__proto__" || modelId === "__proto__") throw new Error("A provider/model ID is required");
 	const path = join(agentDir, "models.json");
 	let config;
 	try { config = JSON.parse(stripJsonComments((await readFile(path, "utf8")).replace(/^\uFEFF/, ""))); }
 	catch (error) { if (error.code !== "ENOENT") throw error; config = { providers: {} }; }
+	return config;
+}
+
+export async function setModelContextWindow(agentDir, provider, modelId, tokens) {
+	if (!provider || !modelId || provider === "__proto__" || modelId === "__proto__") throw new Error("A provider/model ID is required");
+	const path = join(agentDir, "models.json");
+	const config = await readModelConfig(agentDir);
 	config.providers ??= {};
 	if (tokens !== null) {
 		if (!Number.isSafeInteger(tokens) || tokens <= 0) throw new Error("Invalid context window");

@@ -1,4 +1,5 @@
 import { nativeInvocation, terminateOwnedProcess } from "./windows-native.mjs";
+import { actorWatchTool, executeActorWatch } from "./subagent-run-watch.mjs";
 import { uploadedImages } from "./workspace-uploads.mjs";
 import { spawn } from "node:child_process";
 import { codexModelConfigArgs, codexServiceTierParams } from "./model-settings.mjs";
@@ -410,6 +411,14 @@ async function main() {
 		const params = message.params ?? {};
 		const id = requestId(request.jobId, message.id, method);
 		try {
+			if (method === "item/tool/call" && params.tool === "watch_run") {
+				if (submittedResult) throw Error("A final handoff was already submitted");
+				if (messageIdentity(message).thread !== threadId) throw Error("Create this watch from the Research Pi worker's own thread");
+				const stateRoot = request.watchStateRoot ?? dirname(dirname(dirname(jobDir)));
+				const result = await executeActorWatch(stateRoot, { ...request, threadId }, params.arguments);
+				send({ id: message.id, result: { success: true, contentItems: [{type: "inputText", text: JSON.stringify(result)}] } });
+				return;
+			}
 			if (method === "item/tool/call" && params.tool === "research_pi_run") {
 				if (request.mode !== "executor" || submittedResult) throw new Error("External-run tools require an active executor before final handoff");
 				const args = params.arguments ?? {};
@@ -973,6 +982,7 @@ async function main() {
 		}
 
 		const dynamicTools = [
+			actorWatchTool,
 			CODEX_COLLABORATION_TOOL,
 			...(request.mode === "executor" ? [CODEX_RUN_TOOL] : []),
 			{

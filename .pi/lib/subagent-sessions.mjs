@@ -1,4 +1,5 @@
 import { nativeInvocation, terminateOwnedProcess } from "./windows-native.mjs";
+import { executeActorWatch } from "./subagent-run-watch.mjs";
 import { runtimePerformance } from "./runtime-performance.mjs";
 import { buildSubagentSystemPrompt } from "./research-prompts.mjs";
 import { spawn } from "node:child_process";
@@ -426,7 +427,7 @@ export function createSubagentSessionManager(options = {}) {
 		const child = spawnProcess(process.execPath, [options.piRunner ?? fileURLToPath(new URL("./subagent-native-process.mjs", import.meta.url)), ...args], {
 			cwd: job.cwd,
 			env: { ...(options.environment ?? process.env),
-				RESEARCH_PI_SUBAGENT: JSON.stringify({ id: job.id, actorId: job.actorId, mission: job.mission, role: job.role, stateRoot, workstreamId: job.workstreamId ?? null }),
+				RESEARCH_PI_SUBAGENT: JSON.stringify({ id: job.id, actorId: job.actorId, mission: job.mission, role: job.role, fullAccess: job.fullAccess, stateRoot, projectKey: job.projectKey, branchId: job.branchId, workspaceKey: job.workspaceKey, researchTrackRef: job.researchTrackRef, leaderSessionId: job.leaderSessionId, workstreamId: job.workstreamId ?? null }),
 				RESEARCH_PI_FULL_ACCESS: job.fullAccess ? "1" : "0",
 				RESEARCH_PI_INITIAL_SESSION_MODE: job.role === "advisor" ? "analysis" : "project",
 				RESEARCH_PI_CAPABILITY_SESSION_ID: job.leaderSessionId ?? job.sessionId,
@@ -474,6 +475,15 @@ export function createSubagentSessionManager(options = {}) {
 		writeRecord(child, { id: "initial-state", type: "get_state" });
 	};
 
+	const verifiedSessionFile = async (job, file) => {
+		const path = file && await realpath(file);
+		const inside = path && relative(await realpath(sessionDir), path);
+		const header = inside && !inside.startsWith("..") && !isAbsolute(inside) && readSessionIdentity(path);
+		if (!header || header.id !== job.sessionId || await realpath(header.cwd) !== await realpath(job.cwd))
+			throw Error("Saved Session identity changed before wake");
+		return path;
+	};
+
 	const handlePiRecord = async (job, line) => {
 		let record;
 		try { record = JSON.parse(line); } catch { return; }
@@ -482,12 +492,7 @@ export function createSubagentSessionManager(options = {}) {
 			if (!request || request.id !== record.id || request.turn !== job.turn) return;
 			if (!record.accepted) { finishHibernate(job); job.idleSince = clock(); return; }
 			try {
-				const path = record.sessionFile && await realpath(record.sessionFile);
-				const header = path && readSessionIdentity(path);
-				const inside = path && relative(await realpath(sessionDir), path);
-				if (!header || header.id !== job.sessionId || await realpath(header.cwd) !== await realpath(job.cwd) || !inside || inside.startsWith("..") || isAbsolute(inside)) {
-					throw new Error("Hibernation did not preserve this job's Session identity");
-				}
+				const path = await verifiedSessionFile(job, record.sessionFile);
 				await saveResult(job);
 				job.resumeSessionFile = path;
 				if (options.canHibernate && !await options.canHibernate(publicJob(job))) { finishHibernate(job); job.idleSince = clock(); return; }
@@ -537,6 +542,10 @@ export function createSubagentSessionManager(options = {}) {
 				await emit(job, { type: update.type === "text_delta" ? "assistant_delta" : "thinking_delta", text: update.delta });
 			}
 		} else if (record.type === "response" && record.command === "get_state" && record.success) {
+			if (!job.resumeSessionFile && record.data?.sessionFile) {
+				// A newly created session has a filename before its first persisted turn.
+				job.resumeSessionFile = await verifiedSessionFile(job, record.data.sessionFile).catch(() => null);
+			}
 			const model = record.data?.model;
 			const nextModel = model?.id ? (model.provider ? `${model.provider}/${model.id}` : model.id) : job.model;
 			const nextThinking = record.data?.thinkingLevel ?? job.thinking;
@@ -616,10 +625,13 @@ export function createSubagentSessionManager(options = {}) {
 		}
 	};
 
-	const startAntigravity = async (job, task) => {
+	const startAntigravity = async (job, task, resumeMessage) => {
 		job.closed = false; job.residency = "warm";
 		await persistJob(job);
-		const invocation = nativeInvocation(process.platform === "win32" ? await resolveExecutablePath(agyBin, { cwd: job.cwd }) : agyBin, buildAntigravityRunnerArgs(job));
+		const args = buildAntigravityRunnerArgs(job);
+		if (resumeMessage) args.push("--conversation", job.conversationId);
+		const executable = process.platform === "win32" ? await resolveExecutablePath(agyBin, { cwd: job.cwd }) : agyBin;
+		const invocation = nativeInvocation(executable, args);
 		const child = spawnProcess(invocation.executable, invocation.args, {
 			windowsHide: true,
 			cwd: job.cwd,
@@ -651,7 +663,12 @@ export function createSubagentSessionManager(options = {}) {
 				await emit(job, { type: "residency", summary: "Backend process closed" });
 			});
 		});
-		await beginTurn(job, `${buildWorkerPrompt(job)}\n\nTask: ${task}`);
+		if (resumeMessage) await beginTurn(job, task, resumeMessage.from, resumeMessage.id, false);
+		else await beginTurn(job, `${buildWorkerPrompt(job)}
+
+Research Pi Host tool: watch_run monitors a file, pid, slurm job or timer and returns the eventual result to this conversation. Invoke the tool by returning exactly one JSON object as your entire response, for example {"watch_run":{"action":"start","kind":"slurm","jobId":"12345","label":"training"}}. For a file use path and optional matchPattern/nonEmpty; for a pid use pid; for a timer use afterMs, at or everyMs. Use {"watch_run":{"action":"list"}} or {"watch_run":{"action":"cancel","id":"watch-..."}} for your own watches. The Host will give you a tool receipt in this conversation; finish your current turn when waiting for a watch. Only emit this envelope when you intend to call the tool.
+
+Task: ${task}`);
 	};
 
 	const handleAntigravityRecord = async (job, line) => {
@@ -683,6 +700,20 @@ export function createSubagentSessionManager(options = {}) {
 		const result = record.result ?? {};
 		job.conversationId = result.conversation_id ?? job.conversationId;
 		job.backendSessionId = job.conversationId;
+		// stream-json has no function-call response channel. Only an explicit,
+		// complete response envelope invokes a Host tool; step output is never parsed.
+		if (!job.cancelling && ["SUCCESS", "WAITING"].includes(result.status) && typeof result.response === "string") {
+			let envelope;
+			try { envelope = JSON.parse(result.response); } catch { /* ordinary final answer */ }
+			if (envelope && Object.keys(envelope).length === 1 && Object.hasOwn(envelope, "watch_run")) {
+				let receipt;
+				try { receipt = await executeActorWatch(stateRoot, job, envelope.watch_run); }
+				catch (error) { receipt = { error: error.message }; }
+				await emit(job, { type:"tool", tool:"watch_run", phase:"completed", args:envelope.watch_run, result:receipt, isError:Boolean(receipt.error) });
+				writeRecord(job.child, {event:"user", message:{content:"Research Pi watch_run tool result:\n" + JSON.stringify(receipt)}});
+				return;
+			}
+		}
 		if (result.status === "SUCCESS") await settle(job, "completed", parseTextSubagentResult(String(result.response ?? "").trim(), { usage: result.usage ?? null }));
 		else if (result.status === "WAITING") await settle(job, "input_required", parseTextSubagentResult(String(result.response ?? "").trim()), result.error ?? null);
 		else if (["CANCELED", "INTERRUPTED"].includes(result.status)) await settle(job, "cancelled", null, result.error ?? result.status);
@@ -777,15 +808,16 @@ export function createSubagentSessionManager(options = {}) {
 		if (!body) throw new Error("Subagent message body is required");
 		if (job.hibernateRequest) await job.hibernateRequest.promise;
 		if (job.waking) await job.waking;
+		if (job.closed && message.metadata?.watchId) await job.records;
 		// Bind the caller only after the old process's final callback released
 		// its context. This hook is synchronous and precedes any restored prompt.
 		onReady?.();
 		if (message.metadata?.afterTurn && (["running", "starting", "cancelling"].includes(job.status) || job.nativeBlocked))
 			return { status: "queued", detail: "Waiting for the current Actor turn" };
-		if (job.residency === "cold" && !job.retired) {
+		const restoreForWatch = message.metadata?.watchId && job.closed && !job.retired;
+		if (!job.retired && (job.residency === "cold" || (restoreForWatch && job.backend === "pi" && job.resumeSessionFile))) {
 			job.waking = (async () => {
-				const header = readSessionIdentity(job.resumeSessionFile);
-				if (header?.id !== job.sessionId || await realpath(header.cwd) !== await realpath(job.cwd)) throw new Error("Saved Session identity changed before wake");
+				await verifiedSessionFile(job, job.resumeSessionFile);
 				const saved = job.resultPath ? JSON.parse(await readFile(job.resultPath, "utf8")) : {};
 				job.systemPrompt = saved.systemPrompt;
 				job.task = saved.task;
@@ -794,6 +826,10 @@ export function createSubagentSessionManager(options = {}) {
 			})();
 			try { await job.waking; } finally { job.waking = null; }
 			return { status: "delivered", detail: `restored saved Pi Session ${job.sessionId}` };
+		}
+		if (restoreForWatch && job.backend === "antigravity" && job.conversationId) {
+			await startAntigravity(job, body, message);
+			return { status: "delivered", detail: `resumed Antigravity conversation ${job.conversationId}` };
 		}
 		if (job.closed) return { status: "queued", detail: "The backend process has closed; start a new subagent" };
 		if (job.status === "cancelling") return { status: "queued", detail: "Waiting for cancellation to settle" };
@@ -895,7 +931,7 @@ export function createSubagentSessionManager(options = {}) {
 		jobs.clear(); actorJobs.clear();
 	};
 
-	const rehydrate = async ({ projectKey, branchId, workspaceKey, cwd } = {}) => {
+	const rehydrate = async ({ projectKey, branchId, workspaceKey, cwd, jobId } = {}) => {
 		if (disposed) return [];
 		const subagentsRoot = join(stateRoot, "subagents");
 		let entries;
@@ -907,7 +943,7 @@ export function createSubagentSessionManager(options = {}) {
 		}
 		const loaded = [];
 		for (const entry of entries) {
-			if (!entry.isDirectory()) continue;
+			if (!entry.isDirectory() || (jobId && entry.name !== jobId)) continue;
 			const jobPath = join(subagentsRoot, entry.name, "job.json");
 			let data;
 			try {
@@ -916,23 +952,27 @@ export function createSubagentSessionManager(options = {}) {
 				continue;
 			}
 			if (!data || typeof data !== "object") continue;
-			if (data.backend !== "pi") continue;
-			if (data.retired || data.residency !== "cold") continue;
-			if (!data.id || !data.actorId || !data.sessionId || !data.resumeSessionFile || !data.cwd) continue;
+			if (data.retired || !data.id || !data.actorId || !data.cwd) continue;
+			const watchWake = jobId && FINAL_STATUSES.has(data.status);
+			const savedAgy = watchWake && data.backend === "antigravity" && data.conversationId;
+			const savedPi = data.backend === "pi" && (data.residency === "cold" || watchWake) && data.sessionId && data.resumeSessionFile;
+			if (!savedAgy && !savedPi) continue;
 			if (projectKey !== undefined && data.projectKey && data.projectKey !== projectKey) continue;
 			if (branchId !== undefined && (data.branchId ?? null) !== (branchId ?? null)) continue;
 			if (workspaceKey !== undefined && data.workspaceKey && data.workspaceKey !== workspaceKey) continue;
 			if (!data.workspaceKey && cwd && resolve(data.cwd) !== resolve(cwd)) continue;
 			if (jobs.has(data.id) || actorJobs.has(data.actorId)) continue;
-			const resumeInfo = await stat(data.resumeSessionFile).catch(() => null);
-			if (!resumeInfo?.isFile()) continue;
+			if (savedPi) {
+				const info = await stat(data.resumeSessionFile).catch(() => null);
+				if (!info?.isFile()) continue;
+			}
 			if (jobs.has(data.id) || actorJobs.has(data.actorId)) continue;
 			const role = data.role ?? "general";
 			const job = {
 				id: data.id,
 				actionId: data.actionId ?? `action:${data.id}:turn-${data.turn ?? 1}`,
 				actorId: data.actorId,
-				backend: "pi",
+				backend: data.backend,
 				role,
 				fullAccess: Boolean(data.fullAccess),
 				leaderSessionId: data.leaderSessionId ?? null,
@@ -977,7 +1017,7 @@ export function createSubagentSessionManager(options = {}) {
 				conversationId: data.conversationId ?? null,
 				sessionId: data.sessionId,
 				resumeSessionFile: data.resumeSessionFile,
-				residency: "cold",
+				residency: savedAgy ? "closed" : "cold",
 				closed: true,
 				retired: false,
 				idleSince: data.idleSince ?? null,
