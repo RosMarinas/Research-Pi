@@ -9,7 +9,7 @@ const MAX_CODEMODE_CONTEXT_CHARS = 8_000;
 const PARTIAL_CORE_TOOLS = new Set(["bash", "powershell", "read", "grep", "find", "ls"]);
 
 const NATIVE_IDENTITY =
-	"You are an expert coding assistant operating inside pi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files.";
+	"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
 
 const RESEARCH_IDENTITY =
 	"You are a computational research agent operating inside Pi. Use code, experiments and discussion to answer research questions.";

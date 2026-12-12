@@ -1,4 +1,4 @@
-// Pi AI 1.9.0 uses input + cacheRead to infer silent context overflow, while
+// Pi AI 1.10.0 uses input + cacheRead to infer silent context overflow, while
 // calculateContextTokens() uses totalTokens. ACP retains cumulative billing
 // counters but reports its current context in totalTokens. Use that same upper
 // bound here, without changing the provider's usage or cancelling compaction.
@@ -63,14 +63,14 @@ function prepareSteering(coreDir) {
 
 export function preparePi() {
 	const coreManifest = realpathSync(findPackageJSON("@earendil-works/pi-agent-core", import.meta.resolve("@earendil-works/pi-coding-agent")));
-	if (JSON.parse(readFileSync(coreManifest, "utf8")).version !== "1.9.0")
+	if (JSON.parse(readFileSync(coreManifest, "utf8")).version !== "1.10.0")
 		throw Error("Review the Pi sampling integration before updating Agent Core.");
 	prepareSteering(dirname(coreManifest));
 	const parents = [import.meta.url, import.meta.resolve("@earendil-works/pi-coding-agent"), import.meta.resolve("@earendil-works/pi-agent-core")];
 	const manifests = new Set(parents.map(parent => realpathSync(findPackageJSON("@earendil-works/pi-ai", parent))));
 	for (const manifest of manifests) {
 		const { version } = JSON.parse(readFileSync(manifest, "utf8"));
-		if (version !== "1.9.0") throw new Error(`Review the Pi AI context-usage correction for version ${version}.`);
+		if (version !== "1.10.0") throw new Error(`Review the Pi AI context-usage correction for version ${version}.`);
 		const path = join(dirname(manifest), "dist", "utils", "overflow.js");
 		const source = readFileSync(path, "utf8");
 		const prepared = prepareOverflowSource(source);
