@@ -11,6 +11,7 @@ export function createSidebar({
   saved,
   switchProject,
   restartHost,
+  restarts,
   stopHost,
   actorListState,
   treeName,
@@ -26,7 +27,7 @@ export function createSidebar({
   const groupHeaders = new Map();
   const treeViews = new WeakMap();
   let activeMenuId = null;
-  let busyHostId = null;
+  const busyHosts = new Set();
   if (typeof document !== "undefined") {
     document.addEventListener("pointerdown", (event) => {
       if (activeMenuId && !event.target?.closest?.(".worktree-line")) {
@@ -89,6 +90,8 @@ export function createSidebar({
           (a.treeLabel || a.name).localeCompare(b.treeLabel || b.name),
       )) {
         const items = actorListState(p.id);
+        const busy = busyHosts.has(p.id);
+        const hostPhase = p === project ? null : restarts.get(p.id);
         const roster = p === project ? actors : items.rows;
         const currentActor =
           p === project
@@ -101,7 +104,7 @@ export function createSidebar({
           p.connected,
           p.leaderStatus,
           activeMenuId === p.id,
-          busyHostId === p.id,
+          busy, hostPhase,
           items.open,
           items.loading,
           items.error,
@@ -134,9 +137,9 @@ export function createSidebar({
         const branch = make("i", p.connected ? "live" : "");
         icon(branch, "branch");
         button.append(branch, make("span", "", treeName(p)));
-        if (p.connected && p.leaderStatus) {
+        if (p.connected && (hostPhase || (!busy && p.leaderStatus))) {
           const badge = make("small", "actor-status");
-          statusLabel(badge, p.leaderStatus);
+          statusLabel(badge, hostPhase || p.leaderStatus);
           button.append(badge);
         } else if (p.treeLabel && p.treeLabel !== treeName(p))
           button.append(make("small", "tree-branch", p.treeLabel));
@@ -167,7 +170,7 @@ export function createSidebar({
           const actions = make("button", "worktree-toggle worktree-actions-btn");
           icon(actions, "more");
           actions.type = "button";
-          actions.disabled = busyHostId === p.id;
+          actions.disabled = busy;
           actions.title = "Host actions";
           actions.setAttribute("aria-label", "Host actions for " + treeName(p));
           actions.setAttribute("aria-expanded", String(activeMenuId === p.id));
@@ -180,43 +183,25 @@ export function createSidebar({
           if (activeMenuId === p.id) {
             const menu = make("div", "worktree-menu");
             menu.setAttribute("role", "menu");
-            if (restartHost) {
-              const restartBtn = make("button", "", busyHostId === p.id ? "Restarting…" : "Restart Host");
-              restartBtn.type = "button";
-              restartBtn.setAttribute("role", "menuitem");
-              restartBtn.disabled = busyHostId === p.id;
-              restartBtn.onclick = async (event) => {
+            for (const [label, action] of [["Restart Host", restartHost], ["Stop Host", stopHost]]) {
+              if (!action) continue;
+              const item = make("button", action === stopHost ? "danger" : "", label);
+              item.type = "button";
+              item.setAttribute("role", "menuitem");
+              item.disabled = busy;
+              item.onclick = async event => {
                 event.stopPropagation();
                 activeMenuId = null;
-                busyHostId = p.id;
+                busyHosts.add(p.id);
                 nav();
                 try {
-                  await restartHost(p);
+                  await action(p);
                 } finally {
-                  busyHostId = null;
+                  busyHosts.delete(p.id);
                   nav();
                 }
               };
-              menu.append(restartBtn);
-            }
-            if (stopHost) {
-              const stopBtn = make("button", "danger", busyHostId === p.id ? "Stopping…" : "Stop Host");
-              stopBtn.type = "button";
-              stopBtn.setAttribute("role", "menuitem");
-              stopBtn.disabled = busyHostId === p.id;
-              stopBtn.onclick = async (event) => {
-                event.stopPropagation();
-                activeMenuId = null;
-                busyHostId = p.id;
-                nav();
-                try {
-                  await stopHost(p);
-                } finally {
-                  busyHostId = null;
-                  nav();
-                }
-              };
-              menu.append(stopBtn);
+              menu.append(item);
             }
             line.append(menu);
           }

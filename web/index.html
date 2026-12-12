@@ -37,6 +37,7 @@
           </button>
         </div>
         <nav aria-label="Projects"></nav>
+        <div id="host-connection" role="status" hidden></div>
         <button id="theme-open" aria-haspopup="dialog"><span></span>Theme<span class="theme-name"></span></button>
       </aside>
       <button id="shade" aria-label="Close navigation"></button>
@@ -91,8 +92,9 @@
               title="Command history · Esc Esc"
               aria-label="Command history"
             >
-              ↶</button
-            ><button id="open-analysis" type="button" title="Analysis" aria-label="Analysis"><span class="analysis-icon" aria-hidden="true"></span></button><button id="session-menu" type="button" title="Session actions" aria-label="Session actions" aria-haspopup="menu" aria-expanded="false" hidden></button><button id="split" title="Toggle split pane" aria-label="Toggle split pane">
+              ↶</button>
+            <button class="pi-artifact-button" type="button" data-icon="folder" title="Files" aria-label="Files" aria-controls="worktree-files" aria-expanded="false"></button>
+            <button id="open-analysis" type="button" title="Analysis" aria-label="Analysis"><span class="analysis-icon" aria-hidden="true"></span></button><button id="session-menu" type="button" title="Session actions" aria-label="Session actions" aria-haspopup="menu" aria-expanded="false" hidden></button><button id="split" title="Toggle split pane" aria-label="Toggle split pane">
               ◫
             </button>
           </header>

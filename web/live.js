@@ -195,6 +195,9 @@ export function mountConversation(
     busy = false,
     runtimeNoticePending = false,
     refreshing = false,
+    restarting = false,
+    hostRevision = 0,
+    emptySessionDraft = null,
     dirty = false;
   let commandUI,
     mentionUI,
@@ -465,6 +468,10 @@ export function mountConversation(
     return previewPromise;
   }
   const closePreview = () => previewCtrl?.();
+  $(".pi-artifact-button").onclick = async () => {
+    try { (await ensurePreview())?.toggleFiles(); }
+    catch (error) { notice(error.message, "error"); }
+  };
   root.addEventListener("click", (event) => {
     if (previewCtrl) return;
     const img = event.target.closest?.("img");
@@ -1046,12 +1053,13 @@ export function mountConversation(
     eventState,
     fromEvent = false,
   ) {
-    if (turn !== epoch) return;
+    if (turn !== epoch || restarting) return;
     if (refreshing) {
       dirty = true;
       return;
     }
     refreshing = true;
+    const revision = hostRevision;
     const streamRevision = streamView.revision;
     let delay = actor === "leader" ? 12000 : 4500;
     try {
@@ -1071,7 +1079,7 @@ export function mountConversation(
           ? null
           : command("actor.read", { actorId: actor, ...observation }),
       ]);
-      if (turn !== epoch) return;
+      if (turn !== epoch || restarting || revision !== hostRevision) return;
       const unchanged =
         (view || s).transcriptVersion === transcriptVersion &&
         (view ? !view.rows : !s.entries);
@@ -1080,7 +1088,7 @@ export function mountConversation(
       const catalogId = s.webCatalogId || s.sessionId;
       if (catalogSession !== catalogId) {
         const catalog = await command("commands");
-        if (turn !== epoch) return;
+        if (turn !== epoch || restarting || revision !== hostRevision) return;
         commandUI.updateCommands([
           ...webCoreCommands,
           ...(catalog || []).filter(
@@ -1109,6 +1117,14 @@ export function mountConversation(
       const switching = currentKey && currentKey !== key;
       const firstReady = !currentKey;
       if (switching) liveTools.clear();
+      // An empty session has no file to resume, so restart gives it a new ID.
+      if (switching && currentKey === emptySessionDraft && !s.entries?.length &&
+          hasDraft(draft()) && !draft().pending && !memory.drafts[key]) {
+        memory.drafts[key] = draft();
+        delete memory.drafts[currentKey];
+        save();
+      }
+      emptySessionDraft = null;
       if (currentKey !== key) {
         if (draftTimer) save();
 
@@ -1228,7 +1244,7 @@ export function mountConversation(
       streamView.resume();
       updateCommands(view);
     } catch (e) {
-      if (turn === epoch) {
+      if (turn === epoch && !restarting && revision === hostRevision) {
         const connecting = bridgeStarting(e);
         if (connecting) delay = 1000;
         notice(connecting ? "" : e.message, connecting ? "info" : "error");
@@ -1969,6 +1985,27 @@ export function mountConversation(
   );
   return {
     layout,
+    setRestarting(active, instance) {
+      if (analysis) return;
+      restarting = active;
+      hostRevision++;
+      $("main > header").inert = $("main > footer").inert = active;
+      if (active) {
+        emptySessionDraft = actor === "leader" && !session?.entries?.length ? currentKey : null;
+        poller.cancel(paneId);
+        stopWorkingTimer();
+        $("#working").hidden = true;
+        statusLabel($("#status"), "restarting");
+        if ($("#notice").dataset.source === "connection") notice("");
+      } else {
+        project.instance = instance;
+        catalogSession = null;
+        liveTools.clear();
+        streamView.clearPreview();
+        statusLabel($("#status"), "connecting");
+        void refresh();
+      }
+    },
     handleWorkspaceEscape(event) {
       interruptOnEscape(event);
       historyUI.handleShortcut(event);

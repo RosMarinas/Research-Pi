@@ -274,7 +274,57 @@ nav { overflow: auto; scrollbar-width: thin; }
 .actor[draggable]:active { cursor: grabbing; }
 
 .dot { width: 7px; height: 7px; background: var(--surface-container); border-radius: 50%; display: inline-block; }
-#theme-open { margin-block: auto 13px; flex-shrink: 0; color: var(--ink); }
+#theme-open { margin-block: 0 13px; flex-shrink: 0; color: var(--ink); }
+#host-connection[hidden] + #theme-open { margin-top: auto; }
+#host-connection {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: auto 14px 0;
+  padding: 12px 12px 6px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
+#host-connection::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--outline);
+}
+#host-connection[data-connection="connected"]::before { background: var(--success-ink); }
+#host-connection[data-connection="disconnected"]::before { background: var(--error); }
+#host-connection:is([data-connection="connecting"], [data-connection="restarting"], [data-connection="reconnecting"])::before {
+  content: "";
+  background: transparent;
+  width: 13px;
+  height: 13px;
+  border: 2px solid;
+  border-color: var(--primary) var(--ring-track) var(--ring-track);
+  border-radius: 50%;
+  animation: rpi-spin 0.9s linear infinite;
+}
+.host-progress {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  z-index: 3;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--primary-container) 25%, var(--primary) 50%, var(--primary-container) 75%);
+  background-size: 200% 100%;
+  animation: host-sweep 1.35s ease-in-out infinite alternate;
+}
+@keyframes host-sweep { to { background-position: 100% 0; } }
+.restart-error {
+  display: block;
+  padding: 8px 14px;
+  background: var(--theme-compose);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  box-shadow: var(--elevation);
+  color: var(--error);
+}
 #theme-open:hover { background: var(--surface-container); }
 .theme-name { display: flex; align-items: center; gap: 7px; margin-left: auto; color: var(--muted); font-size: 12px; }
 .theme-name::before { content: ""; width: 11px; height: 11px; border-radius: 50%; background: var(--primary); }
