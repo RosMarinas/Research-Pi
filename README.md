@@ -18,6 +18,18 @@ The model panel uses Pi Core’s live thinking levels and previews [Adaptive and
 | Windows + WSL2 | `windows-wsl-research-pi` |
 | Linux / macOS | `main` |
 
+<details>
+<summary>Preview Web Hub on Windows (requires the WSL2 branch)</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-dark.png">
+  <img alt="Research Pi Web Hub with the Leader’s wind power forecast table and the Analysis error chart side by side" src="docs/assets/web-hub.png">
+</picture>
+
+*In the Wind Atlas demo, Leader delegates the forecast comparison while Analysis reviews the results using simulated data.*
+
+</details>
+
 ## Install and start
 
 Install **PowerShell 7.6+, Node.js 22.19+, and Git**. Open the built-in Windows PowerShell and run these commands one at a time:

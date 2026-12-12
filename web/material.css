@@ -350,6 +350,8 @@ footer .jump-latest:hover { background: var(--primary-container); }
 details[open] > :is(.activity-line, .activity-group-label)::after { transform: rotate(45deg); }
 .tool-elapsed, .activity-meta { flex: none; color: var(--muted); font: 11.5px var(--mono-font); font-variant-numeric: tabular-nums; }
 .activity-meta { margin-left: auto; }
+.activity-count { flex: none; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.activity-mark[data-phase="mixed"] { font-size: 14px; }
 .tool-failure, .activity-object { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-failure { color: var(--error); font-weight: 500; }
 [data-error] > summary .activity-object { max-width: 35%; }
@@ -377,13 +379,19 @@ details[open] > :is(.activity-line, .activity-group-label)::after { transform: r
 .turn-index-button::after { margin-left: 1px; }
 .turn-index-button:hover { background: var(--surface-low); color: var(--ink); }
 #leader-dock { margin-left: auto; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
-.mail-index-route { display: block; color: var(--primary); font-size: 12px; }
+.mail-index-route { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 600; }
+:is(.research-event, .mail-index-route)[data-kind="dispatch"] { --mail-ink: var(--warning-ink); }
+:is(.research-event, .mail-index-route)[data-kind="message"] { --mail-ink: light-dark(#265bb0, #95bdff); }
 .index-empty { padding: 6px 18px 14px; }
 #feed details.research-event[data-communication] {
   margin-block: 10px;
   border-radius: 0 8px 8px 0;
   border-left: 2px solid color-mix(in srgb, var(--identity) 42%, var(--line));
   background: var(--surface-low);
+}
+#feed details.research-event:is([data-kind="dispatch"], [data-kind="message"]) {
+  border-color: color-mix(in srgb, var(--mail-ink) 68%, var(--line));
+  background: color-mix(in srgb, var(--mail-ink) 6%, var(--surface));
 }
 #feed details.research-event[data-communication] > summary { grid-template-columns: auto minmax(0, 1fr) auto 1em; align-items: baseline; gap: 4px 10px; padding: 9px 13px; }
 #feed details.research-event[data-receipt] { background: none; border: 0; }
@@ -393,13 +401,23 @@ details[open] > :is(.activity-line, .activity-group-label)::after { transform: r
 #feed details[data-communication] .event-time { grid-column: 1; grid-row: 1; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #feed .research-event[data-communication] .event-title { display: flex; gap: 8px; align-items: baseline; grid-column: 2; grid-row: 1; max-width: none; }
 .mail-purpose { font-size: 12px; color: var(--identity); }
+:is([data-kind="dispatch"], [data-kind="message"]) .mail-purpose {
+  flex: none;
+  font-weight: 650;
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--mail-ink);
+  background: color-mix(in srgb, currentColor 12%, var(--surface));
+  line-height: 1.4;
+}
+.mail-purpose .ui-icon { margin-inline-end: 4px; font-size: 14px; }
 .mail-route { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mail-status { font-size: 11px; color: var(--muted); font-weight: 450; }
 #feed .research-event[data-communication] :is(.mail-status, .event-state) { grid-column: 3; grid-row: 1; }
 #feed .research-event[data-communication] .event-excerpt { grid-column: 2 / -1; grid-row: 2; color: var(--ink); font-size: 13.5px; }
 #feed .research-event[data-communication] .event-excerpt.tool-failure { color: var(--error); }
 #feed .research-event[data-communication] > summary::after { grid-column: 4; grid-row: 1; }
-#feed details[data-communication][open] { border-color: var(--identity); background: var(--surface-low); }
+#feed details[data-communication][open] { border-color: var(--mail-ink, var(--identity)); }
 #feed details[data-communication][open] > summary { padding-inline-start: 12px; }
 #feed details[data-communication][open] .event-excerpt { display: none; }
 #feed details[data-communication] .event-detail { margin: 0; padding: 4px 18px 0; border: 0; font-size: 15px; line-height: 1.7; }
