@@ -1,12 +1,13 @@
 export function subscribeWorkspace(p, frames, current, roster, notify, onReconnect) {
   const stream = new EventSource("/api/projects/" + p.id + "/events?stream=message");
-  for (const event of ["changed", "notice", "model-error", "delta", "tool"])
+  for (const event of ["changed", "notice", "model-error", "speed", "delta", "tool"])
     stream.addEventListener(event, (e) => {
       if (current()?.id === p.id)
         for (const f of frames.values()) {
           if (f.dataset.actor === "@analysis") continue;
           if (
             (event === "notice" ||
+              event === "speed" ||
               event === "delta" ||
               event === "model-error" ||
               event === "tool") &&

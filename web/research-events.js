@@ -57,6 +57,8 @@ function digestRows(row) {
   });
 }
 
+const normalize = value => String(value || "").replace(/\s+/g, " ").trim();
+
 export function researchEventRows(rows, actor) {
   const output = [], seen = new Map();
   for (const original of rows) {
@@ -91,12 +93,28 @@ export function researchEventRows(rows, actor) {
   }
   const delivered = new Set(output.filter(r => r.event?.kind === "result" && !r.event.lookup).map(r => r.event.jobId).filter(Boolean));
   const reads = new Map();
-  return output.filter(r => {
+  const unique = output.filter(r => {
     const e = r.event;
     if (!e?.lookup || !e.jobId) return true;
     if (delivered.has(e.jobId) || reads.get(e.jobId) === e.body) return false;
     reads.set(e.jobId, e.body);
     return true;
+  });
+  // Compare only within a turn, after merging lookup, digest and mailbox copies.
+  let lastAnswer = "";
+  return unique.flatMap(row => {
+    if (row.kind === "user") lastAnswer = "";
+    if (row.kind === "assistant") lastAnswer = normalize(row.text);
+    const card = row.event;
+    if (card?.kind !== "result" || card.lookup || row.isError) return [row];
+    const body = normalize(card.body);
+    const duplicate = body && (lastAnswer === body || lastAnswer.startsWith(body + " Outcome:"));
+    if (!duplicate && !card.terminal) return [row];
+    const receipt = {...row, id:"receipt-" + (row.id || card.jobId || row.timestamp),
+      event:{...card, receipt:true}};
+    if (duplicate) return [receipt];
+    lastAnswer = body;
+    return [{...row, kind:"assistant", event:undefined}, receipt];
   });
 }
 
@@ -111,11 +129,10 @@ export function actorEventMetadata(view) {
     deliveries.get(key).push({type:m.type,status:m.status,kind:m.metadata?.kind,from:m.from,to:m.to,messageId:m.id,jobId:m.metadata?.jobId,secret:m.metadata?.secret});
   }
   const summary = view.job.result?.summary || view.job.result?.working_synthesis;
-  const normalize = s => String(s || "").replace(/\s+/g," ").trim();
   const terminal = summary && ["completed","failed","cancelled"].includes(view.job.status)
     ? view.rows.findLast(r => r.kind === "assistant" && normalize(r.text) === normalize(summary)) : null;
   return row => {
-    if (row === terminal) return {event:{...event("result",route(view.actor.label || view.actor.id,"Leader"),row.text),jobId:view.job.id}};
+    if (row === terminal) return {event:{...event("result",route(view.actor.label || view.actor.id,"Leader"),row.text),jobId:view.job.id,terminal:true,from:view.actor.id,to:"research-leader",messageType:"result"}};
     if (row.kind === "user") {
       const mail = deliveries.get(row.timestamp + "|" + row.label)?.shift();
       if (mail) return {mail,id:"mail-" + mail.messageId};

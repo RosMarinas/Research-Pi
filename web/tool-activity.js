@@ -82,7 +82,7 @@ export function activityInfo(row) {
     unit = "file";
     object = path;
   } else if (tool === "bash" || row.command) {
-    verb = "Ran";
+    verb = row.phase === "running" ? "Running" : "Ran";
     unit = "command";
     object = row.command || args.command;
   } else if (tool === "research_memory_read") {

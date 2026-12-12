@@ -43,13 +43,27 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 	let generation = 0;
 	let webCatalogId = "";
 	const publish = (event: any) => { if (socket && !socket.destroyed) socket.write(JSON.stringify(event) + "\n"); };
+	pi.events.on("research:boundary", value => statuses.set("boundary", text(value)));
+	pi.events.on("research:performance", value => {
+		const speed = text(value);
+		if (statuses.get("tokenSpeed") === speed) return;
+		statuses.set("tokenSpeed", speed);
+		publish({ type: "status", key: "tokenSpeed", value: speed });
+	});
+	let statsLeaf: string | null | undefined;
+	let tokens: unknown;
 	const state = () => {
 		const ctx = context;
 		if (!ctx) return { ready: false };
+		const leafId = ctx.sessionManager.getLeafId();
+		if (statsLeaf !== leafId || !tokens) {
+			tokens = webTree()?.stats()?.tokens;
+			statsLeaf = leafId;
+		}
 		return {
 			ready: true, sessionId: ctx.sessionManager.getSessionId(), name: pi.getSessionName() ?? "Research Pi",
 			cwd: ctx.cwd, idle: ctx.isIdle(), model: modelView(ctx.model), thinking: pi.getThinkingLevel(),
-			leafId: ctx.sessionManager.getLeafId(), webCatalogId, preferences:webTree()?.preferences(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
+			leafId, tokens, webCatalogId, preferences:webTree()?.preferences(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
 			turn: webTree()?.turnState(), usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch()),
 			dialogs: dialogs?.list() ?? [], nativePrompt, statuses: Object.fromEntries(statuses),
 		};
@@ -338,6 +352,6 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		patchedUi = undefined;
 		publish({ type: "state", state: { ready: false } });
 		socket?.end(); socket = undefined;
-		context = undefined; watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); seenEvents.clear();
+		context = undefined; watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); tokens = undefined; seenEvents.clear();
 	});
 }

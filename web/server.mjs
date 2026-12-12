@@ -951,6 +951,10 @@ const server = http.createServer(async (req, res) => {
       const unsubscribe = bridge.subscribe((event) => {
         try {
           if (!event) return;
+          if (event.type === "status" && event.key === "tokenSpeed") {
+            res.write("event: speed\ndata: " + JSON.stringify(event.value ?? "") + "\n\n");
+            return;
+          }
           const ended =
             event.type === "agent_event" && event.event?.type === "message_end"
               ? event.event.message

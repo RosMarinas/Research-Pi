@@ -1,4 +1,4 @@
-import { icon, actionIcon } from "./icons.js";
+import { icon, actionIcon, agentIcon } from "./icons.js";
 import { reconcile } from "./ui.js";
 import { statusLabel } from "./status.js";
 import { leaves } from "./tiles.js";
@@ -131,10 +131,9 @@ export function createSidebar({
         ]
           .filter(Boolean)
           .join(" · ");
-        button.append(
-          make("i", p.connected ? "live" : ""),
-          make("span", "", treeName(p)),
-        );
+        const branch = make("i", p.connected ? "live" : "");
+        icon(branch, "branch");
+        button.append(branch, make("span", "", treeName(p)));
         if (p.connected && p.leaderStatus) {
           const badge = make("small", "actor-status");
           statusLabel(badge, p.leaderStatus);
@@ -165,7 +164,8 @@ export function createSidebar({
         bindDrag(runtime, runtimePane, p);
         line.append(button, runtime);
         if (p.connected && (restartHost || stopHost)) {
-          const actions = make("button", "worktree-toggle worktree-actions-btn", "⋯");
+          const actions = make("button", "worktree-toggle worktree-actions-btn");
+          icon(actions, "more");
           actions.type = "button";
           actions.disabled = busyHostId === p.id;
           actions.title = "Host actions";
@@ -261,17 +261,10 @@ export function createSidebar({
           const wrap = make("div", "actor-wrap"),
             b = make("button", "actor", null);
           b.dataset.actor = id;
-          b.classList.toggle(
-            "active",
-            id ===
-              leaves(getWorkspace().state.tree).find(
-                (n) => n.id === getWorkspace().state.active,
-              )?.actor,
-          );
-          b.append(
-            make("span", "ico", role?.[0]?.toUpperCase() || "π"),
-            make("span", "actor-name", label.replace(/^(pi|codex|antigravity) · /i, "")),
-          );
+          b.dataset.role = role || "general";
+          const mark = make("span", "agent-mark");
+          agentIcon(mark, role);
+          b.append(mark, make("span", "actor-name", label.replace(/^(pi|codex|antigravity) · /i, "")));
           b.title = [label, role].filter(Boolean).join(" · ");
           if (p === project) bindDrag(b, id);
           b.onclick = () => {
@@ -366,23 +359,6 @@ export function createSidebar({
             next.push(more);
           }
           reconcile(results, next);
-          const activeRow = results.querySelector(".actor.active");
-          if (activeRow) {
-            requestAnimationFrame(() => {
-              if (activeRow.isConnected) {
-                results.style.setProperty(
-                  "--active-top",
-                  activeRow.getBoundingClientRect().top -
-                    results.getBoundingClientRect().top +
-                    "px",
-                );
-                results.style.setProperty(
-                  "--active-height",
-                  activeRow.offsetHeight + "px",
-                );
-              }
-            });
-          } else results.style.setProperty("--active-height", "0px");
           const present = new Set(rows.map((a) => a.id));
           for (const id of rowCache.keys())
             if (!present.has(id)) rowCache.delete(id);

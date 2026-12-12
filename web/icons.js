@@ -1,4 +1,20 @@
 const shapes = {
+  system: "M3 4h18v13H3zM8 21h8m-4-4v4",
+  light: "M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+  dark: "M20.6 14.5A9 9 0 0 1 9.5 3.4a9 9 0 1 0 11.1 11.1z",
+  palette: "M12 3a9 9 0 0 0 0 18c3 0 3-2 2-3.5S14 15 16 15h2c5 0 4-12-6-12zM7 10h.2m3-3h.2m4 0h.2m2.5 3h.2",
+  branch: "M6 3v13m3 3a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm12-13a3 3 0 1 1-6 0 3 3 0 0 1 6 0zm-3 3c0 7-12 2-12 7",
+  agents: "M14 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM3 20c0-7 14-7 14 0m0-15a3.5 3.5 0 0 1 0 7m1 3q4 1 4 5",
+  terminal: "m4 6 6 6-6 6m9 0h7",
+  compass: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zm-5-4-2.5 5.5L8 16l2.5-5.5z",
+  pulse: "M2 12h5l3-8 4 16 3-8h5",
+  cache: "M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0",
+  lock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2",
+  unlock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8-1m-4 9v2",
+  message: "M4 4h16v13H9l-5 4zM8 9h8m-8 4h4",
+  turns: "M6 5h14m-14 7h14M6 19h14M2 5h.1M2 12h.1M2 19h.1",
+  leader: "M3 9q1-3 5-3h13M9 6c0 8-1 11-4 13M16 6l-1 10q0 5 5 2",
+  model: "m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10",
   play: "m7 4 14 8-14 8z",
   pause: "M8 4v16M16 4v16",
   previous: "M20 12H5m6-6-6 6 6 6",
@@ -42,7 +58,7 @@ const shapes = {
 };
 const ns = "http://www.w3.org/2000/svg";
 export function icon(node, glyph) {
-  if (!shapes[glyph]) return;
+  if (!Object.hasOwn(shapes, glyph)) return;
   const id = "rpi-symbol-" + Object.keys(shapes).indexOf(glyph);
   let use = node.firstElementChild?.firstElementChild;
   if (use?.localName !== "use") {
@@ -54,6 +70,21 @@ export function icon(node, glyph) {
     node.replaceChildren(svg);
   }
   use.setAttribute("href", "#" + id);
+}
+export function iconLabel(node, glyph, label) {
+  if (!label) {
+    node.replaceChildren();
+    return;
+  }
+  icon(node, glyph);
+  if (node.textContent !== label) node.replaceChildren(node.firstElementChild, label);
+}
+const roleIcons = {
+  leader: "leader", analysis: "layers", executor: "terminal", advisor: "compass",
+  researcher: "search", environment: "model", "systems-optimizer": "pulse",
+};
+export function agentIcon(node, role) {
+  icon(node, roleIcons[role] || "layers");
 }
 export function actionIcon(node, glyph, label) {
   node.title = label;

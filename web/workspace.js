@@ -6,9 +6,9 @@ import { skeleton } from "./ui.js";
 import { createPanePoller } from "./pane-poll.js";
 import { removeLegacyEmptyPanes } from "./drafts.js";
 import { api, bridgeStarting } from "./api.js";
-import { mountAppearance, assignTones, notificationsEnabled } from "./appearance.js";
+import { mountAppearance, notificationsEnabled } from "./appearance.js";
 import { leaf, leaves, change, insert, moveLeaf, geometry, dropSide, splitHandle, describeHandle, placeBounds as bounds } from "./tiles.js";
-import { icon, mountIcons } from "./icons.js";
+import { icon, iconLabel, mountIcons } from "./icons.js";
 mountIcons(document);
 const $ = (s) => document.querySelector(s);
 const make = (tag, cls, text) => {
@@ -16,7 +16,7 @@ const make = (tag, cls, text) => {
   node.className = cls;
   if (text) {
     node.textContent = text;
-    icon(node, text);
+    if (text.length === 1) icon(node, text);
   }
   return node;
 };
@@ -104,7 +104,7 @@ const shell = $("#app");
 shell.classList.add("workspace-shell");
 const sidebarKey = "rpi-sidebar-v1";
 const sidebar = JSON.parse(
-  localStorage.getItem(sidebarKey) || '{"width":240,"hidden":false}',
+  localStorage.getItem(sidebarKey) || '{"width":260,"hidden":false}',
 );
 function needsMenu() {
   return innerWidth <= 700 || sidebar.hidden;
@@ -177,7 +177,7 @@ grip.onkeydown = (e) => {
   localStorage.setItem(sidebarKey, JSON.stringify(sidebar));
 };
 grip.ondblclick = () => {
-  sidebar.width = 240;
+  sidebar.width = 260;
   applySidebar();
   localStorage.setItem(sidebarKey, JSON.stringify(sidebar));
 };
@@ -357,7 +357,13 @@ function runtimeBadge(button, p) {
   const user = rows?.filter(r => r.group === "user").length;
   const waiting = rows?.filter(r => r.group === "waiting").length;
   if (button.id === "runtime-count") button.hidden = !rows;
-  button.textContent = rows ? ["◉ " + running, user && "? " + user, waiting && "◷ " + waiting].filter(Boolean).join(" · ") : "◉";
+  if (rows) {
+    const counts = [String(running), user && "?" + user, waiting && "◷ " + waiting];
+    iconLabel(button, "agents", counts.filter(Boolean).join(" · "));
+  } else {
+    button.replaceChildren();
+    icon(button, "agents");
+  }
   button.title = treeName(p) + " · Runtime" + (rows ? " · " + running + " running · " + user + " awaiting you · " + waiting + " waiting" : "");
   button.setAttribute("aria-label", button.title);
 }
@@ -643,7 +649,7 @@ function mountChat(content, node) {
         if (analysis) {
           const stream = new EventSource("/api/projects/" + paneHost.id + "/events?stream=message");
           content.analysisEvents = stream;
-          for (const type of ["changed", "notice", "delta", "model-error", "tool"])
+          for (const type of ["changed", "notice", "speed", "delta", "model-error", "tool"])
             stream.addEventListener(type, e => content.client.event(type, e.data));
           stream.onopen = () => content.client.event("changed", "{}");
         }
@@ -710,7 +716,6 @@ function draw() {
     $("#workspace-error").replaceChildren(page);
     return;
   }
-  if (assignTones(leaves(state.tree))) write();
   lastView = geometry(state.tree, board.clientWidth, board.clientHeight);
   Object.assign(canvas.style, {
     width: lastView.w + "px",
@@ -758,21 +763,10 @@ function draw() {
       if (!runtimeCache.has(project.id)) readRuntime(project);
       continue;
     }
-    const layoutKey = [
-      !!state.tree.axis,
-      needsMenu(),
-      r.n.tone,
-      document.documentElement.dataset.palette,
-      document.documentElement.dataset.mode,
-    ].join(":");
-    if (f.dataset.layout !== layoutKey) {
-      f.dataset.layout = layoutKey;
-      f.layout = {
-        multiple: !!state.tree.axis,
-        drawer: needsMenu(),
-        tone: r.n.actor === "leader" ? null : r.n.tone,
-        contextName: contextName(project),
-      };
+    const multiple = !!state.tree.axis;
+    const drawer = needsMenu();
+    if (f.layout?.multiple !== multiple || f.layout.drawer !== drawer) {
+      f.layout = { multiple, drawer, contextName: contextName(project) };
       f.client?.layout(f.layout);
     }
     f.title = title(r.n.actor);
@@ -1244,7 +1238,6 @@ $("#openProject form").onsubmit = async (e) => {
   }
 };
 new ResizeObserver(draw).observe(board);
-window.addEventListener("rpi-theme-change", draw);
 function pollWorkspace(id, delay, run) {
   const tick = () => {
     run();
@@ -1348,7 +1341,9 @@ async function bootWorkspace() {
     nav();
     const page = workspaceTitle("Research workspace");
     const start = make("button", "open-project-action", "Open project");
-    start.append(make("span", "", "next"));
+    const arrow = make("span", "");
+    icon(arrow, "next");
+    start.append(arrow);
     start.onclick = () => openDialog();
     page.append(make("p", "", "Open a project folder to work with your research agents."), start,
       starterCards((text) => openDialog("", text), "Start with a question"));
