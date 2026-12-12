@@ -300,6 +300,7 @@ const files = bundleManifest
       ["/preview.js", "preview.js"],
       ["/history.js", "history.js"],
       ["/models-panel.js", "models-panel.js"],
+      ["/compaction-limits.js", "../.pi/lib/compaction-limits.mjs"],
       ["/attachments.js", "attachments.js"],
       ["/render.js", "render.js"],
       ["/commands.js", "commands.js"],

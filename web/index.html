@@ -203,6 +203,18 @@
                 /><button type="button" class="reset-window">Reset</button>
               </div>
               <p id="window-hint"></p>
+              <div class="compact-controls">
+                <label>Compaction
+                  <select id="compact-mode"><option value="adaptive">Adaptive</option><option value="fixed">Fixed</option></select>
+                </label>
+                <label>Hard <span id="hard-unit"></span>
+                  <input type="number" id="compact-hard" min="0" step="any" />
+                </label>
+                <label>Soft <span>% of hard</span>
+                  <input type="number" id="compact-soft" min="0" max="100" step="any" />
+                </label>
+              </div>
+              <p id="compact-preview" aria-live="polite"></p>
             </div>
             <div class="model-apply">
               <div>

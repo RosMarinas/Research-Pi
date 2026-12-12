@@ -673,6 +673,9 @@ dialog :is(input, select, textarea):focus-visible { outline: 2px solid var(--pri
 .window-settings :is(label span, p) { font-size: 11px; font-weight: 400; color: var(--muted); margin: 4px 0 0; }
 .window-settings > div { display: flex; gap: 7px; align-items: center; margin-top: 5px; }
 #models-panel .window-settings input { width: 13em; max-width: 60%; font-variant-numeric: tabular-nums; }
+#models-panel .compact-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; margin-top: 10px; }
+#models-panel .compact-controls :is(input, select) { display: block; box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; margin-top: 4px; height: 32px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; }
+#models-panel #compact-preview { font-variant-numeric: tabular-nums; }
 .window-settings input[aria-invalid="true"] { border-color: var(--error); }
 .model-apply { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.5rem; padding-top: 10px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .changes { font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }

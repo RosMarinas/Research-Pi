@@ -13,7 +13,7 @@ async function collectSourceFiles(webDir) {
     .filter((d) => d.isFile() && d.name.endsWith(".js") && !d.name.endsWith(".test.js"))
     .map((d) => d.name)
     .sort();
-  return [...jsFiles, ...STYLE_SOURCES, ...EXTRA_HASH_FILES];
+  return ["../.pi/lib/compaction-limits.mjs", ...jsFiles, ...STYLE_SOURCES, ...EXTRA_HASH_FILES];
 }
 
 export async function computeWebSourceHash(webDir = HERE) {
@@ -60,6 +60,14 @@ export async function buildWebBundle({ webDir = HERE, outDir = join(webDir, "dis
   const result = await esbuild.build({
     entryPoints: { entry: join(webDir, "entry.js") },
     bundle: true,
+    plugins: [{
+      name: "research-compaction",
+      setup(build) {
+        build.onResolve({ filter: /^\.\/compaction-limits\.js$/ }, () => ({
+          path: resolve(webDir, "../.pi/lib/compaction-limits.mjs"),
+        }));
+      },
+    }],
     splitting: true,
     format: "esm",
     minify: true,

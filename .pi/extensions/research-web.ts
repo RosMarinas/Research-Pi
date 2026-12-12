@@ -1,3 +1,6 @@
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
+import { modelCompactionPolicy, readResearchCompactionConfig } from "../lib/research-compaction-policy.mjs";
+import { readModelConfig } from "../lib/model-context.mjs";
 import { isUploadPath } from "../lib/workspace-uploads.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { webTree } from "../lib/web-tree.mjs";
@@ -67,7 +70,24 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		}
 		switch (method) {
 			case "state": return state();
-			case "models": return (await ctx.modelRegistry.getAvailable()).map(modelView);
+			case "models": {
+				const compact = readResearchCompactionConfig();
+				const config = process.env.PI_CODING_AGENT_DIR ? await readModelConfig(process.env.PI_CODING_AGENT_DIR) : {};
+				return (await ctx.modelRegistry.getAvailable()).map(model => {
+					const provider = config.providers?.[model.provider];
+					const windowOverride = provider?.modelOverrides?.[model.id]?.contextWindow ?? null;
+					return {
+						...modelView(model),
+						efforts: getSupportedThinkingLevels(model),
+						reasoning: model.reasoning,
+						vision: model.input?.includes("image") === true,
+						windowOverride,
+						catalogWindow: windowOverride == null ? model.contextWindow : provider?.models?.find((m: any) => m.id === model.id)?.contextWindow,
+						coreCompaction: sessionHost?.compactionSettings(model),
+						compaction: modelCompactionPolicy(model, compact),
+					};
+				});
+			}
 			case "commands": return pi.getCommands();
 			case "catalog.command": {
 				if (!ctx.isIdle() || nativePrompt || dialogs?.list().length) throw Error("Finish the current turn or dialog first");
@@ -172,7 +192,7 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				sendState(); return { changed: true };
 			}
 			case "thinking.set": {
-				if (!["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(params.level)) throw new Error("Invalid thinking level");
+				if (!ctx.model || !getSupportedThinkingLevels(ctx.model).includes(params.level)) throw new Error("Invalid thinking level");
 				if (!ctx.isIdle() || nativePrompt) throw new Error("Wait until the current turn and dialog finish");
 				pi.setThinkingLevel(params.level); sendState(); return { changed: true };
 			}

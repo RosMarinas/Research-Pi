@@ -51,6 +51,8 @@ pi          # 启动交互式 TUI（或执行 `pi open` 后台启动并打开浏
 
 Pi Core 1.10.0 在 `openai` 和 `openai-codex` 下新增了 `gpt-6.3-astra`。升级后请重启 Host 以加载新版 Core，再用 `/model` 选择模型。原有默认模型保持不变。
 
+模型面板从 Pi Core 实时读取各模型的推理档位，支持按模型设置[自适应或固定压缩阈值](docs/configuration.md#research-compact-and-projectview)，并预览软、硬阈值对应的 token 数。
+
 <details>
 <summary>Linux / WSL2 系统依赖与源码运行方式</summary>
 

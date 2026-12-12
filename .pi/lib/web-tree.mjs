@@ -90,6 +90,7 @@ export function bindWebTree(runtime, mode) {
       return op;
     },
     controls: (name, change) => webControls(runtime,mode,name,change),
+    compactionSettings: model => runtime.session.settingsManager.getCompactionSettings(model),
     preferences: () => ({doubleEscape:runtime.session.settingsManager.getDoubleEscapeAction(), historyFilter:runtime.session.settingsManager.getTreeFilterMode()}),
     stats: () => runtime.session.getSessionStats(),
     get skipPrompt() { return mode.settingsManager.getBranchSummarySkipPrompt(); },

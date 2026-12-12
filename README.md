@@ -51,6 +51,8 @@ pi          # interactive TUI (or `pi open` for background Host + browser)
 
 Pi Core 1.10.0 adds `gpt-6.3-astra` for `openai` and `openai-codex`. After upgrading, restart the Host to load the new Core, then use `/model` to select it. Existing model defaults stay unchanged.
 
+The model panel uses Pi Core’s live thinking levels and previews [Adaptive and Fixed research compaction](docs/configuration.md#research-compact-and-projectview) for each Pi model.
+
 <details>
 <summary>Linux / WSL2 dependencies & running from source</summary>
 
