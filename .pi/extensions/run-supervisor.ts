@@ -1,12 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolve } from "node:path";
-import { Type } from "typebox";
+import { watchRunParameters } from "../lib/subagent-run-watch.mjs";
 import {
 	RESEARCH_LEADER_ACTOR_ID,
 	createRuntimeMessage,
 	readRuntimeSnapshot,
 	resolveResearchRuntime,
 	runtimeActorAttachment,
+	runtimeActorRetired,
 	runtimeResearchTrack,
 	runtimeScopeOptions,
 	runtimeSessionInheritancePolicy,
@@ -31,7 +32,7 @@ function formatSettledMessageBody(watch: any): string {
 	return lines.join("\n");
 }
 
-async function recordWatchSettledMessage(watch: any, fallbackCwd?: string): Promise<void> {
+async function recordWatchSettledMessage(watch: any, fallbackCwd?: string) {
 	const targetCwd = watch.cwd ?? fallbackCwd;
 	if (!targetCwd) return;
 	const runtime = await resolveResearchRuntime(
@@ -40,16 +41,21 @@ async function recordWatchSettledMessage(watch: any, fallbackCwd?: string): Prom
 			? runtimeScopeOptions(watch)
 			: (watch.runtimeRoot ? { runtimeRoot: watch.runtimeRoot } : {}),
 	);
+	if (watch.ownerActorId) {
+		const { actors } = await readRuntimeSnapshot(runtime);
+		if (runtimeActorRetired(actors.find(actor => actor.id === watch.ownerActorId))) return { retired: true };
+	}
 	await createRuntimeMessage(runtime, {
 		id: watch.kind === "timer"
 			? `msg-supervisor-${watch.id}-${Date.parse(watch.at)}`
 			: `msg-supervisor-${watch.id}`,
-		type: "result",
+		type: watch.ownerActorId ? "notify" : "result",
 		from: RUN_SUPERVISOR_ACTOR_ID,
-		to: RESEARCH_LEADER_ACTOR_ID,
-		body: formatSettledMessageBody(watch),
+		to: watch.ownerActorId ?? RESEARCH_LEADER_ACTOR_ID,
+		body: formatSettledMessageBody(watch) + (watch.ownerActorId ? "\nContinue your analysis in this conversation using the observed result." : ""),
 		metadata: {
 			watchId: watch.id,
+			...(watch.ownerActorId ? { jobId: watch.ownerJobId, watchThreadId: watch.ownerThreadId, afterTurn: true, workspaceKey: watch.workspaceKey } : {}),
 			kind: watch.kind,
 			status: watch.status,
 			label: watch.label ?? null,
@@ -78,9 +84,7 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 	let lastCwd: string | undefined;
 	const supervisor = getRunSupervisor({
 		stateRoot,
-		onSettled: async (watch: any) => {
-			await recordWatchSettledMessage(watch, lastCwd);
-		},
+		onSettled: (watch: any) => recordWatchSettledMessage(watch, lastCwd),
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -88,7 +92,7 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 			lastCwd = ctx.cwd;
 			try {
 				const runtime = await resolveResearchRuntime(ctx.cwd);
-				await supervisor.rehydrate({
+				await supervisor.observeRegistrations({
 					projectKey: runtime.projectKey,
 					branchId: runtime.branchId ?? null,
 					workspaceKey: runtime.workspaceKey,
@@ -112,33 +116,7 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 			"For reminders and scheduled tasks, use kind=timer with the task in label. Set afterMs for a delay, at for a timestamp, or everyMs for a fixed interval. Missed intervals produce one catch-up when the Host resumes.",
 			"start and cancel require the attached Leader Session; list is read-only and allowed from Analysis Sessions too.",
 		],
-		parameters: Type.Object({
-			action: Type.Union([Type.Literal("start"), Type.Literal("list"), Type.Literal("cancel")]),
-			kind: Type.Optional(Type.Union([Type.Literal("file"), Type.Literal("pid"), Type.Literal("slurm"), Type.Literal("timer")])),
-			id: Type.Optional(Type.String({ maxLength: 120, description: "Watch ID for cancel" })),
-			label: Type.Optional(Type.String({ maxLength: 200 })),
-			afterMs: Type.Optional(Type.Integer({ minimum: 1, description: "Delay before the first timer firing in milliseconds" })),
-			at: Type.Optional(Type.String({ description: "First firing as an ISO timestamp with a time zone, e.g. 2026-11-29T09:00:00+09:00" })),
-			everyMs: Type.Optional(Type.Integer({ minimum: 1, description: "Repeat interval in milliseconds; defaults the first firing to one interval from now" })),
-			workstreamId: Type.Optional(Type.String({ maxLength: 120 })),
-			timeoutMs: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
-			path: Type.Optional(Type.String({ maxLength: 1000, description: "File path for kind='file'" })),
-			nonEmpty: Type.Optional(Type.Boolean({ description: "Wait for non-empty file for kind='file'" })),
-			matchPattern: Type.Optional(Type.String({ maxLength: 500, description: "Regex pattern for kind='file'" })),
-			pid: Type.Optional(Type.Integer({ minimum: 1, description: "Process ID for kind='pid'" })),
-			exitCodeFile: Type.Optional(Type.String({ maxLength: 1000, description: "Optional exit code file for kind='pid'" })),
-			successFile: Type.Optional(Type.String({ maxLength: 1000, description: "Optional success marker file for kind='pid'" })),
-			jobId: Type.Optional(Type.String({ maxLength: 120, description: "Slurm job ID for kind='slurm'" })),
-			status: Type.Optional(Type.Union([
-				Type.Literal("all"),
-				Type.Literal("watching"),
-				Type.Literal("completed"),
-				Type.Literal("failed"),
-				Type.Literal("timed_out"),
-				Type.Literal("cancelled"),
-			])),
-			allScopes: Type.Optional(Type.Boolean({ description: "For list: include watches across all branches in stateRoot" })),
-		}, { additionalProperties: false }),
+		parameters: watchRunParameters,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (ctx?.cwd) lastCwd = ctx.cwd;
