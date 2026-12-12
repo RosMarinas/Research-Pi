@@ -65,12 +65,13 @@ export function mountConversation(
   model.append(modelText);
 
   const sizeKey = storageKey + ":composer:" + workspace.id;
-  const { fitComposer, observer } = mountComposerSize(
+  const fitComposer = mountComposerSize(
     host,
     composer,
     input,
     grip,
     sizeKey,
+    signal,
   );
   const streamView = createStreamView(feed, syncReadingPosition, (value) =>
     renderMarkdown(value, {
@@ -1113,6 +1114,7 @@ export function mountConversation(
 
         currentKey = key;
         input.value = draft().text;
+        fitComposer();
         showQuote();
         rendered = new Map();
         commandUI.updateScope({
@@ -1545,6 +1547,7 @@ export function mountConversation(
       }
       if (turn === epoch) {
         input.value = draft().text;
+        fitComposer();
         showQuote();
         if (method === "prompt" && result?.status === "started") {
           stopTarget = {actorId:"leader"};
@@ -1998,7 +2001,6 @@ export function mountConversation(
       clearTimeout(timer);
       stopWorkingTimer();
       cancelAnimationFrame(selectionFrame);
-      observer.disconnect();
       abort.abort();
       previewCtrl?.dispose();
       streamView.dispose();
