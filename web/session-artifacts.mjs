@@ -8,15 +8,26 @@ import {
   sep,
 } from "node:path";
 import { imageType, mediaType } from "./files.mjs";
+
 const indexes = new Map();
+const pathCache = new Map();
+const MAX_INDEXES = 8;
+const MAX_PATH_CACHE = 128;
+const LINK_RE =
+  /!?\[[^\]\n]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)|<(?:img|video|source)\b[^>]*?\bsrc=["']([^"']+)["']/gi;
+const CODE_PATH_RE =
+  /`([^`\n]{1,384}\.[\w]{1,10})`|(?:^|\n)(tmp\/research-pi-uploads\/[^\n]+)/g;
 
 // Track byte offsets while scanning so opening an inline image only rereads
 // its own JSONL entry. The cache holds references, never decoded images.
-async function* lines(file) {
-  let offset = 0,
+async function* lines(file, startOffset = 0) {
+  let offset = startOffset,
     len = 0,
     parts = [];
-  for await (const chunk of file.createReadStream({ autoClose: false })) {
+  for await (const chunk of file.createReadStream({
+    start: startOffset,
+    autoClose: false,
+  })) {
     let start = 0;
     for (
       let end = chunk.indexOf(10);
@@ -26,12 +37,19 @@ async function* lines(file) {
       const part = chunk.subarray(start, end);
       parts.push(part);
       len += part.length;
+      const lineLen = len;
+      const text =
+        parts.length === 1
+          ? parts[0].toString("utf8")
+          : Buffer.concat(parts, lineLen).toString("utf8");
       yield {
         offset,
-        length: len,
-        text: Buffer.concat(parts, len).toString("utf8"),
+        length: lineLen,
+        nextOffset: offset + lineLen + 1,
+        terminated: true,
+        text,
       };
-      offset += len + 1;
+      offset += lineLen + 1;
       start = end + 1;
       len = 0;
       parts = [];
@@ -42,106 +60,22 @@ async function* lines(file) {
       len += tail.length;
     }
   }
-  if (len)
+  if (len) {
     yield {
       offset,
       length: len,
-      text: Buffer.concat(parts, len).toString("utf8"),
+      nextOffset: offset,
+      terminated: false,
+      text:
+        parts.length === 1
+          ? parts[0].toString("utf8")
+          : Buffer.concat(parts, len).toString("utf8"),
     };
-}
-async function scan(path, cwd, sessionId, projectId, source) {
-  const file = await open(path, "r"),
-    paths = new Map(),
-    images = new Map(),
-    refs = [];
-  const candidate = (raw, entryId) => {
-    if (typeof raw !== "string" || raw.length > 2048) return;
-    let target = raw.replace(/#L\d+(?:-L?\d+)?$|:\d+$/, "");
-    try {
-      target = decodeURIComponent(target);
-    } catch {
-      return;
-    }
-    if (
-      !target ||
-      /^[\w+.-]+:\/\/|^\/\/|^data:/i.test(target) ||
-      target.includes("\0")
-    )
-      return;
-    const rel = relative(cwd, resolve(cwd, target));
-    if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel))
-      return;
-    if (!paths.has(rel)) paths.set(rel, { entryId, path: rel });
-  };
-  try {
-    let header = false;
-    for await (const { offset, length, text } of lines(file)) {
-      let e;
-      try {
-        e = JSON.parse(text);
-      } catch {
-        if (!header) throw Error("Session header is unavailable");
-        continue;
-      }
-      if (!header) {
-        if (
-          e.type !== "session" ||
-          e.id !== sessionId ||
-          (await realpath(e.cwd)) !== cwd
-        )
-          throw Error("Session does not belong to this worktree");
-        header = true;
-        continue;
-      }
-      if (
-        !e.id ||
-        (e.type !== "message" &&
-          !(e.type === "custom_message" && e.display !== false))
-      )
-        continue;
-      const m = e.message || e,
-        blocks = Array.isArray(m.content) ? m.content : [{ text: m.content }];
-      for (const [index, b] of blocks.entries()) {
-        if (b.type === "image" && typeof b.data === "string") {
-          const key = e.id + "." + index;
-          images.set(key, { offset, length, index, id: e.id });
-          refs.push({
-            kind: "image",
-            sessionImage: key,
-            path: "",
-            entryId: e.id,
-            label: "Image · " + e.id.slice(-6) + " · " + (index + 1),
-            url:
-              "/api/projects/" +
-              projectId +
-              "/session-image?session=" +
-              encodeURIComponent(sessionId) + source +
-              "&image=" +
-              encodeURIComponent(key),
-          });
-        }
-        if (b.type === "toolCall") {
-          for (const k of ["path", "filePath", "file_path"])
-            candidate(b.arguments?.[k], e.id);
-        }
-        if (typeof b.text !== "string") continue;
-        for (const hit of b.text.matchAll(
-          /!?\[[^\]\n]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+["'][^"]*?["'])?\s*\)|<(?:img|video|source)\b[^>]*?\bsrc=["']([^"']+)["']/gi,
-        ))
-          candidate(hit[1] || hit[2] || hit[3], e.id);
-        for (const hit of b.text.matchAll(
-          /`([^`\n]{1,384}\.[\w]{1,10})`|(?:^|\n)(tmp\/research-pi-uploads\/[^\n]+)/g,
-        ))
-          candidate(hit[1] || hit[2], e.id);
-      }
-    }
-    if (!header) throw Error("Session header is unavailable");
-  } finally {
-    await file.close();
   }
-  const base = cwd,
-    entries = [...paths.values()];
-  // Resolve candidates in batches, including symlinks, before publishing chips.
+}
+
+async function resolveCandidates(base, entries, seenPaths) {
+  const resolved = [];
   for (let i = 0; i < entries.length; i += 24) {
     const batch = await Promise.all(
       entries.slice(i, i + 24).map(async (item) => {
@@ -163,38 +97,228 @@ async function scan(path, cwd, sessionId, projectId, source) {
             : [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)
               ? "image"
               : "file";
+        seenPaths?.add(item.path);
         return { ...item, label: basename(rel), kind };
       }),
     );
-    refs.push(...batch.filter(Boolean));
+    resolved.push(...batch.filter(Boolean));
   }
-  return { refs, images };
+  return resolved;
 }
+
+async function scanIncremental(path, cwd, sessionId, projectId, source, existing) {
+  const file = await open(path, "r");
+  try {
+    const info = await file.stat();
+    const canResume =
+      existing &&
+      existing.headerOk &&
+      existing.ino === info.ino &&
+      (info.size > existing.offset ||
+        (info.size === existing.offset && info.mtimeMs === existing.mtimeMs));
+    const state = canResume
+      ? existing
+      : {
+          ino: info.ino,
+          mtimeMs: info.mtimeMs,
+          offset: 0,
+          headerOk: false,
+          refs: [],
+          images: new Map(),
+          seenPaths: new Set(),
+        };
+    state.mtimeMs = info.mtimeMs;
+
+    if (canResume && info.size === state.offset) {
+      return { state, refs: state.refs, images: state.images };
+    }
+
+    const deltaPaths = new Map();
+    const extraPaths = new Map();
+    const extraRefs = [];
+    const extraImages = new Map();
+    const candidate = (raw, entryId, terminated) => {
+      if (typeof raw !== "string" || raw.length > 2048) return;
+      let target = raw.replace(/#L\d+(?:-L?\d+)?$|:\d+$/, "");
+      try {
+        target = decodeURIComponent(target);
+      } catch {
+        return;
+      }
+      if (
+        !target ||
+        /^[\w+.-]+:\/\/|^\/\/|^data:/i.test(target) ||
+        target.includes("\0")
+      )
+        return;
+      const rel = relative(cwd, resolve(cwd, target));
+      if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel))
+        return;
+      if (state.seenPaths.has(rel) || deltaPaths.has(rel)) return;
+      if (terminated) deltaPaths.set(rel, { entryId, path: rel });
+      else if (!extraPaths.has(rel)) extraPaths.set(rel, { entryId, path: rel });
+    };
+
+    for await (const { offset, length, nextOffset, terminated, text } of lines(
+      file,
+      state.offset,
+    )) {
+      let e;
+      try {
+        e = JSON.parse(text);
+      } catch {
+        if (!state.headerOk) throw Error("Session header is unavailable");
+        if (terminated) state.offset = nextOffset;
+        continue;
+      }
+      if (!state.headerOk) {
+        if (
+          e.type !== "session" ||
+          e.id !== sessionId ||
+          (await realpath(e.cwd)) !== cwd
+        )
+          throw Error("Session does not belong to this worktree");
+        state.headerOk = true;
+        if (terminated) state.offset = nextOffset;
+        continue;
+      }
+      if (terminated) state.offset = nextOffset;
+      if (
+        !e.id ||
+        (e.type !== "message" &&
+          !(e.type === "custom_message" && e.display !== false))
+      )
+        continue;
+      const m = e.message || e,
+        blocks = Array.isArray(m.content) ? m.content : [{ text: m.content }];
+      const targetRefs = terminated ? state.refs : extraRefs;
+      const targetImages = terminated ? state.images : extraImages;
+      for (const [index, b] of blocks.entries()) {
+        if (b.type === "image" && typeof b.data === "string") {
+          const key = e.id + "." + index;
+          targetImages.set(key, { offset, length, index, id: e.id });
+          targetRefs.push({
+            kind: "image",
+            sessionImage: key,
+            path: "",
+            entryId: e.id,
+            label: "Image · " + e.id.slice(-6) + " · " + (index + 1),
+            url:
+              "/api/projects/" +
+              projectId +
+              "/session-image?session=" +
+              encodeURIComponent(sessionId) +
+              source +
+              "&image=" +
+              encodeURIComponent(key),
+          });
+        }
+        if (b.type === "toolCall") {
+          for (const k of ["path", "filePath", "file_path"])
+            candidate(b.arguments?.[k], e.id, terminated);
+        }
+        if (typeof b.text !== "string") continue;
+        for (const hit of b.text.matchAll(LINK_RE))
+          candidate(hit[1] || hit[2] || hit[3], e.id, terminated);
+        for (const hit of b.text.matchAll(CODE_PATH_RE))
+          candidate(hit[1] || hit[2], e.id, terminated);
+      }
+    }
+    if (!state.headerOk) throw Error("Session header is unavailable");
+
+    if (deltaPaths.size) {
+      const resolved = await resolveCandidates(
+        cwd,
+        [...deltaPaths.values()],
+        state.seenPaths,
+      );
+      state.refs.push(...resolved);
+    }
+    let refs = state.refs;
+    let images = state.images;
+    if (extraRefs.length || extraPaths.size || extraImages.size) {
+      const extraResolved = extraPaths.size
+        ? await resolveCandidates(cwd, [...extraPaths.values()], null)
+        : [];
+      refs = [...state.refs, ...extraRefs, ...extraResolved];
+      images = extraImages.size
+        ? new Map([...state.images, ...extraImages])
+        : state.images;
+    }
+    return { state, refs, images };
+  } finally {
+    await file.close();
+  }
+}
+
+async function resolveArtifactPath(directory, session) {
+  const realDir = await realpath(directory);
+  const cacheKey = realDir + "\0" + session;
+  const cached = pathCache.get(cacheKey);
+  if (cached) {
+    try {
+      await stat(cached);
+      pathCache.delete(cacheKey);
+      pathCache.set(cacheKey, cached);
+      return cached;
+    } catch {
+      pathCache.delete(cacheKey);
+    }
+  }
+  const files = (await readdir(realDir)).filter((n) =>
+    n.endsWith("_" + session + ".jsonl"),
+  );
+  if (files.length !== 1) throw Error("Session history is unavailable");
+  const path = resolve(realDir, files[0]);
+  if ((await realpath(path)) !== path) throw Error("Invalid session path");
+  pathCache.set(cacheKey, path);
+  if (pathCache.size > MAX_PATH_CACHE) {
+    pathCache.delete(pathCache.keys().next().value);
+  }
+  return path;
+}
+
 export async function sessionArtifacts(directory, project, params, res) {
   const session = params.get("session");
   if (!/^[a-zA-Z0-9-]{8,80}$/.test(session || ""))
     throw Error("Invalid session");
-  const files = (await readdir(directory)).filter((n) =>
-    n.endsWith("_" + session + ".jsonl"),
-  );
-  if (files.length !== 1) throw Error("Session history is unavailable");
-  const path = resolve(await realpath(directory), files[0]),
-    cwd = await realpath(project.cwd);
-  if ((await realpath(path)) !== path) throw Error("Invalid session path");
-  const info = await stat(path),
-    tag = [info.ino, info.size, info.mtimeMs].join(":"),
-    k = JSON.stringify([path, cwd, project.id]);
-  let saved = indexes.get(k);
-  if (!saved || saved.tag !== tag) {
-    const read = scan(path, cwd, session, project.id, params.get("source") === "pi-actor" ? "&source=pi-actor" : "");
-    saved = { tag, read };
-    indexes.set(k, saved);
-    if (indexes.size > 8) indexes.delete(indexes.keys().next().value);
-    read.catch(() => {
-      if (indexes.get(k) === saved) indexes.delete(k);
-    });
+  const path = await resolveArtifactPath(directory, session);
+  const cwd = await realpath(project.cwd);
+  const source =
+    params.get("source") === "pi-actor" ? "&source=pi-actor" : "";
+  const k = JSON.stringify([path, cwd, project.id, source]);
+  let slot = indexes.get(k);
+  if (slot) {
+    indexes.delete(k);
+    indexes.set(k, slot);
+  } else {
+    slot = { state: null, pending: null };
+    indexes.set(k, slot);
+    if (indexes.size > MAX_INDEXES) indexes.delete(indexes.keys().next().value);
   }
-  const { refs, images } = await saved.read;
+
+  if (!slot.pending) {
+    slot.pending = scanIncremental(
+      path,
+      cwd,
+      session,
+      project.id,
+      source,
+      slot.state,
+    )
+      .then((result) => {
+        slot.state = result.state;
+        return result;
+      })
+      .catch((error) => {
+        if (indexes.get(k) === slot && !slot.state) indexes.delete(k);
+        throw error;
+      })
+      .finally(() => {
+        slot.pending = null;
+      });
+  }
+  const { refs, images } = await slot.pending;
   if (!res) return refs;
   const meta = images.get(params.get("image"));
   if (!meta) throw Error("Image entry not found");
@@ -221,7 +345,7 @@ export async function sessionArtifacts(directory, project, params, res) {
     res.writeHead(200, {
       "Content-Type": mime,
       "Content-Length": buffer.length,
-      "Cache-Control": "private, no-store",
+      "Cache-Control": "private, max-age=3600, immutable",
     });
     res.end(buffer);
   } finally {

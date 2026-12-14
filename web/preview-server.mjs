@@ -94,10 +94,19 @@ async function safeProjectPath(cwd, requested) {
 export async function projectDocument(cwd, requested, req, res, resourcePrefix) {
   const { target, path } = await safeProjectPath(cwd, requested);
   const ext = extname(path).toLowerCase();
-  const type = documentTypes.get(ext) || mediaType(path);
+  const video = mediaType(path);
+  const type = documentTypes.get(ext) || video;
   if (!type) throw Error("This document resource type is not allowed");
-  if (type === "application/pdf")
-    return await projectMedia(cwd, path, req, res, type);
+  const csp = documentCsp(resourcePrefix);
+  if (type === "application/pdf" || video) {
+    if (typeof res.setHeader === "function") {
+      res.setHeader("Content-Security-Policy", csp);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Referrer-Policy", "no-referrer");
+    }
+    const normalizedReq = req?.headers ? req : { ...req, headers: {} };
+    return await projectMedia(cwd, path, normalizedReq, res, type);
+  }
   const file = await open(target, "r");
   try {
     const info = await file.stat();
@@ -109,8 +118,8 @@ export async function projectDocument(cwd, requested, req, res, resourcePrefix) 
       "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": csp,
     };
-    headers["Content-Security-Policy"] = documentCsp(resourcePrefix);
     res.writeHead(200, headers);
     if (req?.method === "HEAD") return res.end();
     await pipeline(file.createReadStream({ autoClose: false }), res);
@@ -185,9 +194,25 @@ function diffStat(base, path) {
   });
 }
 const gitNames = new Map();
+const GIT_NAMES_TTL_MS = 15_000;
+let gitNamesSweepTimer = null;
+function ensureGitNamesSweep() {
+  if (gitNamesSweepTimer) return;
+  gitNamesSweepTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [k, entry] of gitNames) {
+      if (now - entry.at > GIT_NAMES_TTL_MS) gitNames.delete(k);
+    }
+    if (gitNames.size === 0) {
+      clearInterval(gitNamesSweepTimer);
+      gitNamesSweepTimer = null;
+    }
+  }, 20_000);
+  gitNamesSweepTimer.unref();
+}
 async function uniqueFile(base, name) {
   let entry = gitNames.get(base);
-  if (!entry || Date.now() - entry.at > 15000) {
+  if (!entry || Date.now() - entry.at > GIT_NAMES_TTL_MS) {
     const read = run("git", ["ls-files", "-co", "--exclude-standard", "-z"], {
       cwd: base,
       maxBuffer: 8 * 1024 * 1024,
@@ -206,6 +231,7 @@ async function uniqueFile(base, name) {
     entry = { at: Date.now(), read };
     gitNames.set(base, entry);
     if (gitNames.size > 8) gitNames.delete(gitNames.keys().next().value);
+    ensureGitNamesSweep();
   }
   const path = (await entry.read).get(name);
   return path ? realpath(resolve(base, path)).catch(() => null) : null;
@@ -312,6 +338,7 @@ export async function projectFile(cwd, query, res, req) {
       try {
         await run("git", ["ls-files", "--error-unmatch", "--", path], {
           cwd: base,
+          timeout: 5000,
           maxBuffer: 64 * 1024,
         });
       } catch (error) {
@@ -334,7 +361,7 @@ export async function projectFile(cwd, query, res, req) {
                 "--",
                 path,
               ],
-              { cwd: base, maxBuffer: 2 * 1024 * 1024 },
+              { cwd: base, timeout: 5000, maxBuffer: 2 * 1024 * 1024 },
             )
           ).stdout;
         } catch (error) {

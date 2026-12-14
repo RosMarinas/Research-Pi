@@ -7,9 +7,38 @@ const run = promisify(execFile);
 const gitRoots = new Map();
 const statusReads = new Map();
 const fileListCache = new Map();
+const changesCache = new Map();
 const rootTtl = 3000;
-const statusTtl = 1000;
+const statusTtl = 2500;
+const changesTtl = 2500;
 const fileListTtl = 5000;
+const managedCaches = [
+  { map: gitRoots, ttl: rootTtl },
+  { map: statusReads, ttl: statusTtl },
+  { map: fileListCache, ttl: fileListTtl },
+  { map: changesCache, ttl: changesTtl },
+];
+let sweepTimer = null;
+
+function ensureSweepTimer() {
+  if (sweepTimer) return;
+  sweepTimer = setInterval(() => {
+    const now = Date.now();
+    let active = 0;
+    for (const { map, ttl } of managedCaches) {
+      for (const [k, entry] of map) {
+        if (now - entry.at >= ttl) map.delete(k);
+      }
+      active += map.size;
+    }
+    if (active === 0) {
+      clearInterval(sweepTimer);
+      sweepTimer = null;
+    }
+  }, 15_000);
+  sweepTimer.unref();
+}
+
 const statusRank = new Map([
   ["clean", 0],
   ["deleted", 1],
@@ -21,23 +50,53 @@ const statusRank = new Map([
   ["conflict", 7],
 ]);
 
-function cacheRead(cache, key, ttl, load) {
+function enforceCacheBudget(cache, maxEntries, maxBytes) {
+  while (cache.size > maxEntries) cache.delete(cache.keys().next().value);
+  if (maxBytes > 0) {
+    let total = 0;
+    for (const item of cache.values()) total += item.bytes || 0;
+    while (total > maxBytes && cache.size > 1) {
+      const oldestKey = cache.keys().next().value;
+      const oldest = cache.get(oldestKey);
+      cache.delete(oldestKey);
+      total -= oldest?.bytes || 0;
+    }
+  }
+}
+
+function cacheRead(
+  cache,
+  key,
+  ttl,
+  load,
+  { maxEntries = 64, maxBytes = 0, estimateBytes = null } = {},
+) {
+  const now = Date.now();
   const old = cache.get(key);
-  if (old && Date.now() - old.at < ttl) {
+  if (old && now - old.at < ttl) {
     cache.delete(key);
     cache.set(key, old);
     return old.promise;
   }
+  if (old) cache.delete(key);
   let entry;
   const promise = Promise.resolve()
     .then(load)
+    .then((value) => {
+      if (cache.get(key) === entry && estimateBytes) {
+        entry.bytes = estimateBytes(value);
+        enforceCacheBudget(cache, maxEntries, maxBytes);
+      }
+      return value;
+    })
     .catch((error) => {
       if (cache.get(key) === entry) cache.delete(key);
       throw error;
     });
-  entry = { at: Date.now(), promise };
+  entry = { at: now, promise, bytes: 0 };
   cache.set(key, entry);
-  if (cache.size > 64) cache.delete(cache.keys().next().value);
+  enforceCacheBudget(cache, maxEntries, maxBytes);
+  ensureSweepTimer();
   return promise;
 }
 
@@ -146,55 +205,134 @@ async function repository(base) {
   });
 }
 
-async function gitStatus(repo, dir) {
-  const key = repo.root + "\0" + repo.prefix + "\0" + dir;
-  return cacheRead(statusReads, key, statusTtl, async () => {
-    const scope = [repo.prefix, dir].filter(Boolean).join("/") || ".";
-    const { stdout } = await run(
-      "git",
-      [
-        "--no-optional-locks",
-        "--literal-pathspecs",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=normal",
-        "--",
-        scope,
-      ],
-      { cwd: repo.root, timeout: 5000, maxBuffer: 16 * 1024 * 1024 },
-    );
-    const records = new Map();
-    for (const [path, record] of parsePorcelain(stdout)) {
-      let local = path;
-      if (repo.prefix) {
-        if (path === repo.prefix) local = "";
-        else if (path.startsWith(repo.prefix + "/"))
-          local = path.slice(repo.prefix.length + 1);
-        else continue;
+async function gitStatus(repo) {
+  const key = repo.root + "\0" + repo.prefix;
+  return cacheRead(
+    statusReads,
+    key,
+    statusTtl,
+    async () => {
+      const scope = repo.prefix || ".";
+      const { stdout } = await run(
+        "git",
+        [
+          "--no-optional-locks",
+          "--literal-pathspecs",
+          "status",
+          "--porcelain=v1",
+          "-z",
+          "--untracked-files=normal",
+          "--",
+          scope,
+        ],
+        { cwd: repo.root, timeout: 5000, maxBuffer: 16 * 1024 * 1024 },
+      );
+      const records = new Map();
+      for (const [path, record] of parsePorcelain(stdout)) {
+        let local = path;
+        if (repo.prefix) {
+          if (path === repo.prefix) local = "";
+          else if (path.startsWith(repo.prefix + "/"))
+            local = path.slice(repo.prefix.length + 1);
+          else continue;
+        }
+        records.set(local, record);
       }
-      records.set(local, record);
-    }
-    return records;
-  });
+      return records;
+    },
+    { maxEntries: 32 },
+  );
 }
 
-function checkIgnore(repo, paths) {
+function sliceGitStatus(allStatuses, dir) {
+  if (!dir) return { statuses: allStatuses, untrackedAncestor: false };
+  const statuses = new Map();
+  const prefix = dir + "/";
+  for (const [path, record] of allStatuses) {
+    if (path === dir || path.startsWith(prefix)) statuses.set(path, record);
+  }
+  let untrackedAncestor = false;
+  const parts = dir.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const rec = allStatuses.get(parts.slice(0, i).join("/"));
+    if (rec?.directory && rec.status === "untracked") {
+      untrackedAncestor = true;
+      break;
+    }
+  }
+  return { statuses, untrackedAncestor };
+}
+
+export function checkIgnore(
+  repo,
+  paths,
+  { spawnProcess = spawn, timeoutMs = 4000, maxBuffer = 4 * 1024 * 1024 } = {},
+) {
   if (!paths.length) return Promise.resolve(new Set());
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      "git",
-      ["check-ignore", "-z", "--stdin"],
-      { cwd: repo.root, stdio: ["pipe", "pipe", "pipe"] },
-    );
+    let settled = false;
+    let timer = null;
+    let child;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    try {
+      child = spawnProcess(
+        "git",
+        ["check-ignore", "-z", "--stdin"],
+        { cwd: repo.root, stdio: ["pipe", "pipe", "pipe"] },
+      );
+    } catch (error) {
+      finish(error);
+      return;
+    }
     const out = [];
     const errors = [];
-    child.stdout.on("data", (chunk) => out.push(chunk));
-    child.stderr.on("data", (chunk) => errors.push(chunk));
-    child.once("error", reject);
-    child.once("close", (code) => {
-      if (code !== 0 && code !== 1) {
-        reject(Error(Buffer.concat(errors).toString("utf8").trim() || "Git ignore check failed"));
+    let outBytes = 0;
+    let errBytes = 0;
+    const maxErrBytes = 256 * 1024;
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      finish(Error("Git ignore check timed out"));
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdin?.on("error", () => {});
+    child.stdout?.on("data", (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      outBytes += buf.length;
+      if (outBytes > maxBuffer) {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        finish(Error("Git ignore check exceeded output limit"));
+        return;
+      }
+      out.push(buf);
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (settled || errBytes >= maxErrBytes) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const room = maxErrBytes - errBytes;
+      errors.push(buf.length > room ? buf.subarray(0, room) : buf);
+      errBytes += Math.min(buf.length, room);
+    });
+    child.once("error", (error) => finish(error));
+    child.once("close", (code, signal) => {
+      if (settled) return;
+      if (signal || (code !== 0 && code !== 1)) {
+        finish(
+          Error(
+            Buffer.concat(errors).toString("utf8").trim() ||
+              "Git ignore check failed",
+          ),
+        );
         return;
       }
       const ignored = new Set();
@@ -208,13 +346,15 @@ function checkIgnore(repo, paths) {
         }
         if (path) ignored.add(path);
       }
-      resolve(ignored);
+      finish(null, ignored);
     });
-    child.stdin.end(
-      paths
-        .map((path) => "./" + [repo.prefix, path].filter(Boolean).join("/"))
-        .join("\0") + "\0",
-    );
+    try {
+      child.stdin?.end(
+        paths
+          .map((path) => "./" + [repo.prefix, path].filter(Boolean).join("/"))
+          .join("\0") + "\0",
+      );
+    } catch {}
   });
 }
 
@@ -259,7 +399,8 @@ export async function listWorktreeFiles(cwd, requestedDir = "") {
   const target = await directoryPath(base, dir);
   const repo = await repository(base);
   if (!target.exists && !repo) throw Error("Directory not found");
-  const statuses = repo ? await gitStatus(repo, dir) : new Map();
+  const allStatuses = repo ? await gitStatus(repo) : new Map();
+  const { statuses, untrackedAncestor } = sliceGitStatus(allStatuses, dir);
   if (!target.exists) {
     const own = statuses.get(dir);
     const hasChildren = [...statuses.keys()].some((path) => path.startsWith(dir + "/"));
@@ -273,7 +414,11 @@ export async function listWorktreeFiles(cwd, requestedDir = "") {
     : [];
   // Git can collapse an untracked directory to one status record. Its
   // ignored children are still browsable, but should not inherit that mark.
-  const untrackedParent = statuses.get(dir)?.status === "untracked" && statuses.get(dir).directory;
+  let untrackedParent =
+    statuses.get(dir)?.status === "untracked" && statuses.get(dir).directory;
+  if (!untrackedParent && untrackedAncestor && target.exists && repo) {
+    untrackedParent = !(await checkIgnore(repo, [dir])).has(dir);
+  }
   const ignored = untrackedParent
     ? await checkIgnore(repo, disk.map(item => publicPath(dir, item.name)))
     : new Set();
@@ -352,59 +497,70 @@ export async function listWorktreeFiles(cwd, requestedDir = "") {
 }
 
 async function listAllWorktreePaths(base, repo) {
-  return cacheRead(fileListCache, base, fileListTtl, async () => {
-    if (repo) {
-      const scope = repo.prefix || ".";
-      const { stdout } = await run(
-        "git",
-        [
-          "--no-optional-locks",
-          "--literal-pathspecs",
-          "ls-files",
-          "--cached",
-          "--others",
-          "--exclude-standard",
-          "-z",
-          "--",
-          scope,
-        ],
-        { cwd: repo.root, timeout: 3000, maxBuffer: 16 * 1024 * 1024 },
-      );
-      const out = [];
-      for (const raw of String(stdout || "").split("\0")) {
-        if (!raw) continue;
-        let local = raw;
-        if (repo.prefix) {
-          if (!raw.startsWith(repo.prefix + "/")) continue;
-          local = raw.slice(repo.prefix.length + 1);
+  return cacheRead(
+    fileListCache,
+    base,
+    fileListTtl,
+    async () => {
+      if (repo) {
+        const scope = repo.prefix || ".";
+        const { stdout } = await run(
+          "git",
+          [
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            scope,
+          ],
+          { cwd: repo.root, timeout: 3000, maxBuffer: 16 * 1024 * 1024 },
+        );
+        const out = [];
+        for (const raw of String(stdout || "").split("\0")) {
+          if (!raw) continue;
+          let local = raw;
+          if (repo.prefix) {
+            if (!raw.startsWith(repo.prefix + "/")) continue;
+            local = raw.slice(repo.prefix.length + 1);
+          }
+          if (local) out.push(local);
         }
-        if (local) out.push(local);
+        return out;
       }
-      return out;
-    }
 
-    const skip = new Set([".git", "node_modules", ".venv", "dist", "build", ".DS_Store"]);
-    const out = [];
-    const maxFiles = 2000;
-    async function walk(dir, relPrefix, depth) {
-      if (depth > 5 || out.length >= maxFiles) return;
-      let items;
-      try {
-        items = await readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
+      const skip = new Set([".git", "node_modules", ".venv", "dist", "build", ".DS_Store"]);
+      const out = [];
+      const maxFiles = 2000;
+      async function walk(dir, relPrefix, depth) {
+        if (depth > 5 || out.length >= maxFiles) return;
+        let items;
+        try {
+          items = await readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const item of items) {
+          if (out.length >= maxFiles) break;
+          if (skip.has(item.name) || item.isSymbolicLink()) continue;
+          const rel = relPrefix ? relPrefix + "/" + item.name : item.name;
+          if (item.isDirectory()) await walk(join(dir, item.name), rel, depth + 1);
+          else if (item.isFile()) out.push(rel);
+        }
       }
-      for (const item of items) {
-        if (out.length >= maxFiles) break;
-        if (skip.has(item.name) || item.isSymbolicLink()) continue;
-        const rel = relPrefix ? relPrefix + "/" + item.name : item.name;
-        if (item.isDirectory()) await walk(join(dir, item.name), rel, depth + 1);
-        else if (item.isFile()) out.push(rel);
-      }
-    }
-    await walk(base, "", 0);
-    return out;
-  });
+      await walk(base, "", 0);
+      return out;
+    },
+    {
+      maxEntries: 16,
+      maxBytes: 16 * 1024 * 1024,
+      estimateBytes: (list) =>
+        list.reduce((sum, item) => sum + item.length * 2 + 16, 0),
+    },
+  );
 }
 
 export async function searchWorktreeFiles(cwd, query = "", limit = 25) {
@@ -412,7 +568,7 @@ export async function searchWorktreeFiles(cwd, query = "", limit = 25) {
   const repo = await repository(base);
   const [paths, statuses] = await Promise.all([
     listAllWorktreePaths(base, repo),
-    repo ? gitStatus(repo, "") : Promise.resolve(new Map()),
+    repo ? gitStatus(repo) : Promise.resolve(new Map()),
   ]);
   const q = String(query || "").trim().toLowerCase();
   const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
@@ -452,63 +608,71 @@ export async function searchWorktreeFiles(cwd, query = "", limit = 25) {
 
 export async function summarizeWorktreeChanges(cwd) {
   const base = await realpath(cwd);
-  const repo = await repository(base);
-  if (!repo) return { git: false, count: 0, added: 0, deleted: 0, files: [] };
-  const statuses = await gitStatus(repo, "");
-  if (!statuses.size) return { git: true, count: 0, added: 0, deleted: 0, files: [] };
+  return cacheRead(
+    changesCache,
+    base,
+    changesTtl,
+    async () => {
+      const repo = await repository(base);
+      if (!repo) return { git: false, count: 0, added: 0, deleted: 0, files: [] };
+      const statuses = await gitStatus(repo);
+      if (!statuses.size) return { git: true, count: 0, added: 0, deleted: 0, files: [] };
 
-  const scope = repo.prefix || ".";
-  const numstat = async (args) => {
-    const { stdout } = await run(
-      "git",
-      ["--no-optional-locks", "--literal-pathspecs", "diff", "--numstat", ...args, "--", scope],
-      { cwd: repo.root, timeout: 4000, maxBuffer: 8 * 1024 * 1024 },
-    );
-    return stdout;
-  };
-  let rawStats = "";
-  try {
-    rawStats = await numstat(["HEAD"]);
-  } catch {
-    const [cached, work] = await Promise.all([
-      numstat(["--cached"]).catch(() => ""),
-      numstat([]).catch(() => ""),
-    ]);
-    rawStats = [cached, work].filter(Boolean).join("\n");
-  }
+      const scope = repo.prefix || ".";
+      const numstat = async (args) => {
+        const { stdout } = await run(
+          "git",
+          ["--no-optional-locks", "--literal-pathspecs", "diff", "--numstat", ...args, "--", scope],
+          { cwd: repo.root, timeout: 4000, maxBuffer: 8 * 1024 * 1024 },
+        );
+        return stdout;
+      };
+      let rawStats = "";
+      try {
+        rawStats = await numstat(["HEAD"]);
+      } catch {
+        const [cached, work] = await Promise.all([
+          numstat(["--cached"]).catch(() => ""),
+          numstat([]).catch(() => ""),
+        ]);
+        rawStats = [cached, work].filter(Boolean).join("\n");
+      }
 
-  let added = 0;
-  let deleted = 0;
-  const perFile = new Map();
-  for (const line of String(rawStats || "").split(/\r?\n/)) {
-    if (!line) continue;
-    const parts = line.split("\t");
-    if (parts.length < 3) continue;
-    const a = Number.parseInt(parts[0], 10);
-    const d = Number.parseInt(parts[1], 10);
-    let path = parts.slice(2).join("\t");
-    if (repo.prefix) {
-      if (!path.startsWith(repo.prefix + "/")) continue;
-      path = path.slice(repo.prefix.length + 1);
-    }
-    const addCount = Number.isFinite(a) ? a : 0;
-    const delCount = Number.isFinite(d) ? d : 0;
-    added += addCount;
-    deleted += delCount;
-    const prev = perFile.get(path) || { added: 0, deleted: 0 };
-    perFile.set(path, { added: prev.added + addCount, deleted: prev.deleted + delCount });
-  }
+      let added = 0;
+      let deleted = 0;
+      const perFile = new Map();
+      for (const line of String(rawStats || "").split(/\r?\n/)) {
+        if (!line) continue;
+        const parts = line.split("\t");
+        if (parts.length < 3) continue;
+        const a = Number.parseInt(parts[0], 10);
+        const d = Number.parseInt(parts[1], 10);
+        let path = parts.slice(2).join("\t");
+        if (repo.prefix) {
+          if (!path.startsWith(repo.prefix + "/")) continue;
+          path = path.slice(repo.prefix.length + 1);
+        }
+        const addCount = Number.isFinite(a) ? a : 0;
+        const delCount = Number.isFinite(d) ? d : 0;
+        added += addCount;
+        deleted += delCount;
+        const prev = perFile.get(path) || { added: 0, deleted: 0 };
+        perFile.set(path, { added: prev.added + addCount, deleted: prev.deleted + delCount });
+      }
 
-  const files = [...statuses.entries()].slice(0, 50).map(([path, rec]) => ({
-    path,
-    status: rec.status,
-    ...(perFile.get(path) || { added: 0, deleted: 0 }),
-  }));
-  return {
-    git: true,
-    count: statuses.size,
-    added,
-    deleted,
-    files,
-  };
+      const files = [...statuses.entries()].slice(0, 50).map(([path, rec]) => ({
+        path,
+        status: rec.status,
+        ...(perFile.get(path) || { added: 0, deleted: 0 }),
+      }));
+      return {
+        git: true,
+        count: statuses.size,
+        added,
+        deleted,
+        files,
+      };
+    },
+    { maxEntries: 32 },
+  );
 }

@@ -125,6 +125,7 @@ function row(doc, side, line, number = "") {
 export function renderDiff(container, text) {
   const doc = container.ownerDocument;
   const parsed = parseDiff(text);
+  for (const hunk of parsed.hunks) annotateWords(hunk.lines);
   const toolbar = doc.createElement("div");
   toolbar.className = "pi-diff-toolbar";
   const unified = doc.createElement("button");
@@ -163,8 +164,7 @@ export function renderDiff(container, text) {
       heading.className = "pi-diff-hunk-header";
       heading.textContent = hunk.header;
       section.append(heading);
-      const lines = [...hunk.lines];
-      annotateWords(lines);
+      const lines = hunk.lines;
       if (mode === "unified") {
         const table = doc.createElement("table");
         table.className = "pi-diff-table pi-diff-unified";
@@ -249,6 +249,8 @@ export function renderDiff(container, text) {
                 nested.className = "diff-context-line";
                 addWordMarked(nested, line, "next");
                 details.append(nested);
+                oldLine++;
+                newLine++;
               });
               cell.append(details);
               tr.append(cell);

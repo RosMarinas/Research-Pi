@@ -1,3 +1,5 @@
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import { subagentBelongsToWorkspace } from "../lib/runtime-subagents.mjs";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
@@ -40,7 +42,7 @@ import {
 	codexActorId,
 	consumeRuntimeMessagesForAttachment,
 	readRuntimeSnapshot,
-	reconcileCodexRuntimeAsks,
+	reconcileSubagentRuntimeAsks,
 	recordCodexRuntimeEvent,
 	registerCodexRuntimeJob,
 	resolveResearchRuntime,
@@ -49,6 +51,7 @@ import {
 	runtimeActorAttachment,
 	runtimeSessionInheritancePolicy,
 	settleRuntimeMessage,
+	settleRuntimeMessages,
 } from "../lib/research-runtime.mjs";
 import { formatSubagentSessionJob } from "../lib/subagent-sessions.mjs";
 import {
@@ -459,6 +462,7 @@ async function leaderScope(ctx: ExtensionContext, options: { requireAttached?: b
 	}
 	return {
 		runtime,
+		snapshot,
 		projectKey: runtime.projectKey,
 		branchId: runtime.branchId,
 		projectRevision: snapshot.revision,
@@ -496,7 +500,7 @@ function projectJobManagementScope(ctx: ExtensionContext, scope: Awaited<ReturnT
 
 async function jobManagementScope(ctx: ExtensionContext, jobId: string) {
 	const scope = await leaderScope(ctx);
-	const job = await readCodexJob(jobId, { expectedCwd: ctx.cwd, expectedResearchBranchId: scope.branchId, reconcile: false });
+	const job = await readCodexJob(jobId, { expectedCwd: ctx.cwd, expectedResearchBranchId: scope.branchId, reconcile: false, includeResult: false });
 	if (job.leaderActorId) return projectJobManagementScope(ctx, scope);
 	return {
 		expectedCwd: ctx.cwd,
@@ -507,47 +511,57 @@ async function jobManagementScope(ctx: ExtensionContext, jobId: string) {
 
 async function listOwnedCodexJobs(ctx: ExtensionContext) {
 	const scope = await leaderScope(ctx);
-	const [projectJobs, legacyJobs] = await Promise.all([
-		listCodexJobs({ cwd: ctx.cwd, projectKey: scope.projectKey, branchId: scope.branchId, leaderActorId: scope.leaderActorId }),
-		listCodexJobs({ cwd: ctx.cwd, leaderSessionId: scope.leaderSessionId, branchEntryIds: scope.branchEntryIds, legacyOnly: true }),
-	]);
-	return [...new Map([...projectJobs, ...legacyJobs].map((job) => [job.id, job])).values()];
+	return await listCodexJobs({
+		cwd: ctx.cwd,
+		projectKey: scope.projectKey,
+		branchId: scope.branchId,
+		leaderActorId: scope.leaderActorId,
+		includeLegacySession: {
+			leaderSessionId: scope.leaderSessionId,
+			branchEntryIds: scope.branchEntryIds,
+		},
+		includeResult: false,
+	});
 }
 
 async function listRestorableCodexJobs(ctx: ExtensionContext) {
 	const scope = await leaderScope(ctx);
-	const [projectJobs, legacyJobs] = await Promise.all([
-		listCodexJobs({ cwd: ctx.cwd, projectKey: scope.projectKey, branchId: scope.branchId, leaderActorId: scope.leaderActorId }),
-		// Startup recovery indexes all legacy jobs owned by this Pi Session once.
-		// Branch visibility is applied after reading so tree navigation can switch
-		// legacy live monitors from memory without another directory scan.
-		listCodexJobs({ cwd: ctx.cwd, leaderSessionId: scope.leaderSessionId, legacyOnly: true }),
-	]);
-	return {
-		scope,
-		jobs: [...new Map([...projectJobs, ...legacyJobs].map((job) => [job.id, job])).values()],
-	};
+	// Startup recovery indexes all project and legacy jobs owned by this Pi Session
+	// in a single pass. Branch visibility is applied after reading so tree navigation
+	// can switch legacy live monitors from memory without another directory scan.
+	const jobs = await listCodexJobs({
+		cwd: ctx.cwd,
+		projectKey: scope.projectKey,
+		branchId: scope.branchId,
+		leaderActorId: scope.leaderActorId,
+		includeLegacySession: {
+			leaderSessionId: scope.leaderSessionId,
+		},
+	});
+	return { scope, jobs };
 }
 
-async function listOwnedCodexMissions(ctx: ExtensionContext) {
-	const scope = await leaderScope(ctx);
-	const [projectMissions, legacyMissions] = await Promise.all([
-		listCodexMissions({ cwd: ctx.cwd, projectKey: scope.projectKey, branchId: scope.branchId, leaderActorId: scope.leaderActorId }),
-		listCodexMissions({ cwd: ctx.cwd, leaderSessionId: scope.leaderSessionId, branchEntryIds: scope.branchEntryIds, legacyOnly: true }),
-	]);
-	return [...projectMissions, ...legacyMissions];
+async function listOwnedCodexMissions(ctx: ExtensionContext, existingScope?: Awaited<ReturnType<typeof leaderScope>>) {
+	const scope = existingScope ?? await leaderScope(ctx);
+	return await listCodexMissions({
+		cwd: ctx.cwd,
+		projectKey: scope.projectKey,
+		branchId: scope.branchId,
+		leaderActorId: scope.leaderActorId,
+		includeLegacySession: {
+			leaderSessionId: scope.leaderSessionId,
+			branchEntryIds: scope.branchEntryIds,
+		},
+	});
 }
 
 async function listAllOwnedMissions(ctx: ExtensionContext, backendFilter?: string | null) {
 	const scope = await leaderScope(ctx);
-	const [codexMissions, snapshot] = await Promise.all([
-		listOwnedCodexMissions(ctx),
-		readRuntimeSnapshot(scope.runtime),
-	]);
+	const codexMissions = await listOwnedCodexMissions(ctx, scope);
 	const processJobs = ["pi", "antigravity"].flatMap((candidate) => getSubagentRuntimeAdapter(candidate)?.list?.() ?? []);
 	return listRuntimeMissions({
 		runtime: scope.runtime,
-		snapshot,
+		snapshot: scope.snapshot,
 		codexMissions,
 		processJobs,
 		backend: backendFilter ?? null,
@@ -632,12 +646,15 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 	const activeJobs = new Map<string, CodexJobView>();
 	const suspendedLegacyJobs = new Map<string, CodexJobView>();
 	const monitorTimers = new Map<string, NodeJS.Timeout>();
+	const jobMonitorGenerations = new Map<string, number>();
 	const deliveredEvents = new Set<string>();
 	const deliveringEvents = new Set<string>();
 	const codexReadsUntilExternalEvent = new Set<string>();
 	const codexReadToolCalls = new Map<string, { jobId: string; userAuthorized: boolean }>();
 	const capabilityApprovalRequests = new Map<string, Promise<boolean>>();
+	const capabilityApprovalControllers = new Map<string, { jobId: string; controller: AbortController }>();
 	let capabilityApprovalQueue: Promise<unknown> = Promise.resolve();
+	let monitorGeneration = 0;
 	let latestTerminal: CodexJobView | undefined;
 	let shuttingDown = false;
 	let genuineUserRunActive = false;
@@ -695,13 +712,24 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		void getRuntimeUiAdapter()?.refresh(ctx, { codexJobs: jobs }).catch(() => undefined);
 	};
 
+	const abortCapabilityApprovals = (jobId?: string, keepRequestId?: string) => {
+		for (const [requestId, entry] of capabilityApprovalControllers) {
+			if (jobId && entry.jobId !== jobId) continue;
+			if (keepRequestId && requestId === keepRequestId) continue;
+			capabilityApprovalControllers.delete(requestId);
+			entry.controller.abort();
+		}
+	};
+
 	const rememberJob = (job: CodexJobView, ctx: ExtensionContext) => {
 		if (shuttingDown) return;
 		if (TERMINAL_JOB_STATUSES.has(job.status)) {
 			activeJobs.delete(job.id);
 			latestTerminal = job;
+			abortCapabilityApprovals(job.id);
 		} else {
 			activeJobs.set(job.id, job);
+			abortCapabilityApprovals(job.id, job.pendingRequest?.id ?? undefined);
 		}
 		refreshFooter(ctx);
 		refreshDock(ctx);
@@ -748,20 +776,25 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		const existing = capabilityApprovalRequests.get(pending.id);
 		if (existing) return await existing;
 
+		const controller = new AbortController();
+		capabilityApprovalControllers.set(pending.id, { jobId: job.id, controller });
+
 		const run = async () => {
+			if (shuttingDown || controller.signal.aborted) return false;
 			const adapter = getHostCapabilityUiAdapter();
 			if (!adapter?.review || !ctx.hasUI) return false;
 			let decision;
 			try {
-				decision = await adapter.review({ job, pendingRequest: pending, ctx });
+				decision = await adapter.review({ job, pendingRequest: pending, ctx, signal: controller.signal });
 			} catch (error) {
-				if (!shuttingDown && ctx.hasUI) {
+				if (controller.signal.aborted || shuttingDown) return false;
+				if (ctx.hasUI) {
 					ctx.ui.notify(`Could not open Codex host approval: ${error instanceof Error ? error.message : String(error)}`, "warning");
 				}
 				return false;
 			}
 			if (decision?.status === "unsupported" || decision?.status === "unavailable") return false;
-			if (shuttingDown) return false;
+			if (shuttingDown || controller.signal.aborted) return false;
 			const approved = decision?.status === "approved";
 			const grantId = approved ? decision.grant?.id : undefined;
 			const ownerCheck = await jobManagementScope(ctx, job.id);
@@ -802,7 +835,52 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			return await queued;
 		} finally {
 			if (capabilityApprovalRequests.get(pending.id) === queued) capabilityApprovalRequests.delete(pending.id);
+			if (capabilityApprovalControllers.get(pending.id)?.controller === controller) capabilityApprovalControllers.delete(pending.id);
 		}
+	};
+
+	const supersedeStaleRespondAsk = async (
+		runtime: Awaited<ReturnType<typeof resolveResearchRuntime>>,
+		snapshot: Awaited<ReturnType<typeof readRuntimeSnapshot>>,
+		options: { jobId?: string; actorId?: string; requestId?: string; reason: string },
+	) => {
+		const jobId = String(options.jobId ?? "").trim();
+		const requestId = String(options.requestId ?? "").trim();
+		const actorId = options.actorId
+			?? snapshot.actions.find((item) => jobId && item.externalId === jobId)?.actorId
+			?? snapshot.actors.find((item) => jobId && item.metadata?.latestJobId === jobId)?.id
+			?? null;
+		const reconciled = jobId
+			? await reconcileSubagentRuntimeAsks(
+				runtime,
+				{ id: jobId, actorId, status: "cancelled", pendingRequest: null },
+				{ snapshot, matchActorId: Boolean(actorId), reason: options.reason },
+			)
+			: [];
+		if (!requestId) return reconciled;
+		const already = new Set(reconciled ?? []);
+		const extra = snapshot.messages.filter((message) =>
+			!already.has(message.id)
+			&& message.type === "ask"
+			&& (message.status === "queued" || message.status === "delivered")
+			&& (String(message.metadata?.requestId ?? "") === requestId || String(message.relatesTo ?? "") === requestId),
+		);
+		if (extra.length) {
+			await settleRuntimeMessages(
+				runtime,
+				extra.map((message) => ({
+					messageId: message.id,
+					status: "superseded",
+					details: {
+						jobId: jobId || message.metadata?.jobId || null,
+						requestId,
+						reason: options.reason,
+					},
+				})),
+			);
+			return [...(reconciled ?? []), ...extra.map((message) => message.id)];
+		}
+		return reconciled ?? [];
 	};
 
 	const deliverJobEvent = async (job: CodexJobView, ctx: ExtensionContext): Promise<"handled" | "deferred"> => {
@@ -814,7 +892,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		try {
 			const runtime = await resolveResearchRuntime(ctx.cwd);
 			if (shuttingDown) return "handled";
-			await reconcileCodexRuntimeAsks(runtime, job);
+			await reconcileSubagentRuntimeAsks(runtime, job);
 			const message = await recordCodexRuntimeEvent(runtime, job);
 			if (shuttingDown) return "handled";
 			if (!message) {
@@ -875,42 +953,89 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		}
 	};
 
+	const jobDiskStatSignature = async (jobId: string): Promise<string | null> => {
+		const jobDir = join(DEFAULT_CODEX_JOB_ROOT, jobId);
+		const [jobStat, leaseStat] = await Promise.all([
+			stat(join(jobDir, "job.json")).catch(() => null),
+			stat(join(jobDir, "worker-lease.json")).catch(() => null),
+		]);
+		if (!jobStat) return null;
+		const jobPart = `${jobStat.ino}:${jobStat.size}:${jobStat.mtimeMs}`;
+		const leasePart = leaseStat ? `${leaseStat.ino}:${leaseStat.size}:${leaseStat.mtimeMs}` : "none";
+		return `${jobPart}|${leasePart}`;
+	};
+
 	const monitorJob = (initial: CodexJobView, ctx: ExtensionContext) => {
 		if (shuttingDown) return;
+		const sessionGen = monitorGeneration;
 		rememberJob(initial, ctx);
 		void deliverJobEvent(initial, ctx).then((disposition) => {
-			if (disposition !== "deferred" || shuttingDown || monitorTimers.has(initial.id)) return;
+			if (disposition !== "deferred" || shuttingDown || sessionGen !== monitorGeneration || monitorTimers.has(initial.id)) return;
 			const timer = setTimeout(() => {
+				if (shuttingDown || sessionGen !== monitorGeneration) return;
 				monitorTimers.delete(initial.id);
 				monitorJob(initial, ctx);
 			}, 750);
 			timer.unref();
 			monitorTimers.set(initial.id, timer);
 		}).catch((error) => {
-			if (!shuttingDown && ctx.hasUI) ctx.ui.notify(`Could not persist Codex Runtime event: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			if (!shuttingDown && sessionGen === monitorGeneration && ctx.hasUI) {
+				ctx.ui.notify(`Could not persist Codex Runtime event: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			}
 		});
 		if (TERMINAL_JOB_STATUSES.has(initial.status) || monitorTimers.has(initial.id)) return;
 
+		const jobGen = (jobMonitorGenerations.get(initial.id) ?? 0) + 1;
+		jobMonitorGenerations.set(initial.id, jobGen);
+		const isStale = () => shuttingDown || sessionGen !== monitorGeneration || jobMonitorGenerations.get(initial.id) !== jobGen;
+		let cachedOwnerCheck: Awaited<ReturnType<typeof jobManagementScope>> | null = null;
+		let lastStatSig: string | null = null;
+		let lastReadAt = 0;
+		let lastObserved: CodexJobView = initial;
+		let lastDelivery: "handled" | "deferred" = "handled";
+
 		const poll = async () => {
-			if (shuttingDown) return;
+			if (isStale()) return;
 			try {
-				const current = publicJobView(await readCodexJob(initial.id, await jobManagementScope(ctx, initial.id)));
-				if (shuttingDown) {
-					monitorTimers.delete(initial.id);
-					return;
-				}
-				rememberJob(current, ctx);
-				const delivery = await deliverJobEvent(current, ctx);
-				if (shuttingDown) {
-					monitorTimers.delete(initial.id);
-					return;
-				}
-				if (TERMINAL_JOB_STATUSES.has(current.status) && delivery === "handled") {
-					monitorTimers.delete(current.id);
-					return;
+				const statSig = await jobDiskStatSignature(initial.id);
+				if (isStale()) return;
+				if (
+					statSig
+					&& statSig === lastStatSig
+					&& Date.now() - lastReadAt < 5_000
+					&& !TERMINAL_JOB_STATUSES.has(lastObserved.status)
+				) {
+					if (lastDelivery === "deferred") {
+						lastDelivery = await deliverJobEvent(lastObserved, ctx);
+						if (isStale()) return;
+					}
+				} else {
+					if (!cachedOwnerCheck) {
+						cachedOwnerCheck = await jobManagementScope(ctx, initial.id);
+						if (isStale()) return;
+					}
+					const current = publicJobView(await readCodexJob(initial.id, cachedOwnerCheck));
+					if (isStale()) {
+						monitorTimers.delete(initial.id);
+						return;
+					}
+					lastStatSig = statSig;
+					lastReadAt = Date.now();
+					lastObserved = current;
+					rememberJob(current, ctx);
+					const delivery = await deliverJobEvent(current, ctx);
+					lastDelivery = delivery;
+					if (isStale()) {
+						monitorTimers.delete(initial.id);
+						return;
+					}
+					if (TERMINAL_JOB_STATUSES.has(current.status) && delivery === "handled") {
+						monitorTimers.delete(current.id);
+						return;
+					}
 				}
 			} catch (error) {
-				if (shuttingDown) {
+				if (isStale()) {
 					monitorTimers.delete(initial.id);
 					return;
 				}
@@ -921,6 +1046,8 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 					refreshDock(ctx);
 					return;
 				}
+				lastStatSig = null;
+				cachedOwnerCheck = null;
 				const previous = activeJobs.get(initial.id) ?? initial;
 				rememberJob(
 					{
@@ -931,7 +1058,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				);
 			}
 
-			if (shuttingDown) {
+			if (isStale()) {
 				monitorTimers.delete(initial.id);
 				return;
 			}
@@ -946,6 +1073,9 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 	};
 
 	const resetMonitors = (ctx: ExtensionContext, options: { refreshRuntime?: boolean } = {}) => {
+		monitorGeneration += 1;
+		jobMonitorGenerations.clear();
+		abortCapabilityApprovals();
 		heartbeatClock.stop();
 		heartbeatContext = undefined;
 		heartbeatFrame = 0;
@@ -973,14 +1103,14 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 
 	const reattachBranchJobs = async (ctx: ExtensionContext): Promise<boolean> => {
 		resetMonitors(ctx);
+		const gen = monitorGeneration;
 		refreshDeliveredEvents(ctx);
 		try {
-			const runtime = await resolveResearchRuntime(ctx.cwd);
-			const [{ jobs, scope }, snapshot] = await Promise.all([
-				listRestorableCodexJobs(ctx),
-				readRuntimeSnapshot(runtime),
-			]);
+			const { jobs, scope } = await listRestorableCodexJobs(ctx);
+			if (shuttingDown || gen !== monitorGeneration) return false;
+			const { runtime, snapshot } = scope;
 			for (const job of jobs) {
+				if (shuttingDown || gen !== monitorGeneration) return false;
 				const view = publicJobView(job);
 				const recovery = planCodexJobRecovery(view, snapshot);
 				if (!codexJobVisibleForRecovery(view, scope)) {
@@ -988,6 +1118,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 					continue;
 				}
 				if (recovery.register) await registerCodexRuntimeJob(runtime, view);
+				if (shuttingDown || gen !== monitorGeneration) return false;
 				if (recovery.monitor) monitorJob(view, ctx);
 			}
 			return true;
@@ -1016,6 +1147,8 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		// those from the one-time startup index without touching disk or Runtime.
 		for (const [jobId, job] of activeJobs) {
 			if (job.leaderActorId || legacyVisible(job)) continue;
+			jobMonitorGenerations.set(jobId, (jobMonitorGenerations.get(jobId) ?? 0) + 1);
+			abortCapabilityApprovals(jobId);
 			const timer = monitorTimers.get(jobId);
 			if (timer) clearTimeout(timer);
 			monitorTimers.delete(jobId);
@@ -1033,6 +1166,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 
 	registerSubagentRuntimeAdapter("codex", {
 		cancel: async ({ jobId, ctx }) => {
+			abortCapabilityApprovals(jobId);
 			const owner = await leaderScope(ctx, { requireAttached:true });
 			const check = await jobManagementScope(ctx, jobId);
 			const job = publicJobView(await withCurrentLeader(owner, () => cancelCodexJob(jobId, check)));
@@ -1042,7 +1176,13 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		},
 		list: async ({ ctx }) => {
 			const owner = await leaderScope(ctx);
-			return await listCodexJobs({ cwd: ctx.cwd, projectKey: owner.projectKey, branchId: owner.branchId, leaderActorId: owner.leaderActorId });
+			return await listCodexJobs({
+				cwd: ctx.cwd,
+				projectKey: owner.projectKey,
+				branchId: owner.branchId,
+				leaderActorId: owner.leaderActorId,
+				includeResult: false,
+			});
 		},
 		status: async ({ jobId, ctx }) => publicJobView(await readCodexJob(jobId, await jobManagementScope(ctx, jobId))),
 		start: async (input) => {
@@ -1060,32 +1200,100 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				reasoningEffort: input.thinking,
 			})));
 		},
-		dispatch: async ({ runtime, actor, message, preempt, ctx, jobId }) => {
+		dispatch: async ({ runtime, actor, message, preempt, ctx, jobId, snapshot }) => {
 			const owner = await leaderScope(ctx, { requireAttached: true });
-			const jobs = await listCodexJobs({
+			const ownerCheck = projectJobManagementScope(ctx, owner);
+			const readDirect = async (id?: string | null) => {
+				if (!id) return null;
+				try {
+					return await readCodexJob(id, { ...ownerCheck, includeResult: false });
+				} catch (error: any) {
+					if (error?.code === "ENOENT" || isCodexJobOwnerError(error)) return null;
+					throw error;
+				}
+			};
+			const scanActorJobs = () => listCodexJobs({
 				cwd: ctx.cwd,
 				projectKey: owner.projectKey,
 				branchId: owner.branchId,
 				leaderActorId: owner.leaderActorId,
 				actorId: actor.id,
+				includeResult: false,
 			});
-			const ownerCheck = projectJobManagementScope(ctx, owner);
-			let latest = selectCodexMailboxJob(jobs, jobId, message.metadata?.requestId);
+			const actorLatestJobId = actor?.metadata?.latestJobId ?? null;
+			let latest: any = null;
 			if (message.metadata?.watchId && message.metadata.watchThreadId && jobId) {
 				// The registering turn may already be archived. Never move a watch
 				// to another thread, even if that thread has inherited the mission.
 				const originalThread = message.metadata.watchThreadId;
-				latest = jobs.findLast(job => job.threadId === originalThread && job.researchTrackRef === message.trackRef)
-					?? await readCodexJob(jobId, ownerCheck);
-				if (latest.actorId !== actor.id || latest.threadId !== originalThread || latest.researchTrackRef !== message.trackRef)
+				const latestCandidate = await readDirect(actorLatestJobId);
+				if (
+					latestCandidate
+					&& latestCandidate.actorId === actor.id
+					&& latestCandidate.threadId === originalThread
+					&& latestCandidate.researchTrackRef === message.trackRef
+				) {
+					latest = latestCandidate;
+				} else {
+					const directWatchJob = actorLatestJobId === jobId ? latestCandidate : await readDirect(jobId);
+					if (
+						directWatchJob
+						&& actorLatestJobId === jobId
+						&& directWatchJob.actorId === actor.id
+						&& directWatchJob.threadId === originalThread
+						&& directWatchJob.researchTrackRef === message.trackRef
+					) {
+						latest = directWatchJob;
+					} else {
+						const jobs = await scanActorJobs();
+						latest = jobs.findLast((job) => job.threadId === originalThread && job.researchTrackRef === message.trackRef)
+							?? directWatchJob
+							?? await readCodexJob(jobId, { ...ownerCheck, includeResult: false });
+					}
+				}
+				if (latest.actorId !== actor.id || latest.threadId !== originalThread || latest.researchTrackRef !== message.trackRef) {
 					return { status: "superseded", detail: "Original Codex watch conversation is unavailable" };
+				}
+			} else if (jobId) {
+				const direct = await readDirect(jobId);
+				if (direct && direct.actorId === actor.id) {
+					if (
+						message.metadata?.requestId
+						|| !TERMINAL_JOB_STATUSES.has(direct.status)
+						|| !actorLatestJobId
+						|| actorLatestJobId === jobId
+					) {
+						latest = direct;
+					} else {
+						const head = await readDirect(actorLatestJobId);
+						if (
+							head
+							&& head.actorId === actor.id
+							&& (head.researchTrackRef ?? "project:initial") === (direct.researchTrackRef ?? "project:initial")
+							&& head.continuationOf === direct.id
+						) {
+							latest = head;
+						} else {
+							latest = selectCodexMailboxJob(await scanActorJobs(), jobId, message.metadata?.requestId);
+						}
+					}
+				} else {
+					latest = selectCodexMailboxJob(await scanActorJobs(), jobId, message.metadata?.requestId);
+				}
+			} else if (actorLatestJobId) {
+				const direct = await readDirect(actorLatestJobId);
+				if (direct && direct.actorId === actor.id) latest = direct;
+				else latest = selectCodexMailboxJob(await scanActorJobs(), jobId, message.metadata?.requestId);
+			} else {
+				latest = selectCodexMailboxJob(await scanActorJobs(), jobId, message.metadata?.requestId);
 			}
 			if (!latest) return { status: "queued", detail: `${actor.label} has no resumable Codex thread yet` };
 			if (latest.status === "outcome_unknown") return { status: "queued", detail: "Worker outcome needs reconciliation; message retained without resuming" };
 			if (!TERMINAL_JOB_STATUSES.has(latest.status) && latest.workerResponsive === false) return { status: "queued", detail: "Worker heartbeat is temporarily unavailable; message retained for recovery" };
 			const live = !TERMINAL_JOB_STATUSES.has(latest.status);
 			if (live && message.metadata?.afterTurn) return { status: "queued", detail: "Waiting for the current Codex turn" };
-			const instruction = runtimeMessageText(message, (await readRuntimeSnapshot(runtime)).actors);
+			const currentSnapshot = snapshot ?? owner.snapshot ?? await readRuntimeSnapshot(runtime);
+			const instruction = runtimeMessageText(message, currentSnapshot.actors);
 			let nextJob = latest;
 			if (message.metadata?.requestId && (!live || message.metadata.requestId !== latest.pendingRequest?.id)) {
 				return { status: "superseded", detail: "The Codex question is no longer pending; the late reply was not injected into another turn" };
@@ -1351,10 +1559,20 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			let ownerCheck = projectOwnerCheck;
 			const effectiveBackground = params.background ?? true;
 			if (params.jobId && mutatesSubagent && params.action !== "retire") {
-				const snapshot = await readRuntimeSnapshot(owner.runtime);
+				const snapshot = owner.snapshot;
 				const action = snapshot.actions.find((item) => item.externalId === params.jobId);
 				const actor = snapshot.actors.find((item) => item.id === action?.actorId || item.metadata?.latestJobId === params.jobId);
-				if (runtimeActorRetired(actor)) throw new Error("Actor is retired; only history and result reads remain available");
+				if (runtimeActorRetired(actor)) {
+					if (params.action === "respond") {
+						await supersedeStaleRespondAsk(owner.runtime, snapshot, {
+							jobId: params.jobId,
+							actorId: actor?.id,
+							requestId: params.requestId,
+							reason: "actor_retired",
+						});
+					}
+					throw new Error("Actor is retired; only history and result reads remain available");
+				}
 			}
 			let job;
 			let commandReceipt: string | undefined;
@@ -1391,10 +1609,35 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 				}
 				if (backend !== "codex") {
 					const adapter = getSubagentRuntimeAdapter(backend);
-					if (!adapter) throw new Error(`${backend} subagent adapter is not loaded`);
-						if (params.jobId && !subagentBelongsToWorkspace(await adapter.status({ jobId: params.jobId }), owner.runtime)) {
+					if (!adapter) {
+						if (params.action === "respond") {
+							await supersedeStaleRespondAsk(owner.runtime, owner.snapshot, {
+								jobId: params.jobId,
+								requestId: params.requestId,
+								reason: "non_codex_respond_unsupported",
+							});
+						}
+						throw new Error(`${backend} subagent adapter is not loaded`);
+					}
+					let existingJob: any = null;
+					if (params.jobId) {
+						try {
+							existingJob = await adapter.status({ jobId: params.jobId });
+						} catch (error) {
+							if (params.action === "respond") {
+								await supersedeStaleRespondAsk(owner.runtime, owner.snapshot, {
+									jobId: params.jobId,
+									requestId: params.requestId,
+									reason: "non_codex_respond_unsupported",
+								});
+								throw new Error(`${params.action} is specific to the Codex backend; ${backend} supports start, status, result, resume, steer, cancel, missions, and retire`);
+							}
+							throw error;
+						}
+						if (!subagentBelongsToWorkspace(existingJob, owner.runtime)) {
 							throw new Error("This subagent belongs to another research branch or workspace");
 						}
+					}
 					if (params.action === "start" || params.action === "resume") {
 						const dispatched = await dispatchTask();
 						job = dispatched.job;
@@ -1421,6 +1664,14 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						job = await adapter.status({ jobId });
 						commandReceipt = receipt.detail;
 					} else {
+						if (params.action === "respond") {
+							await supersedeStaleRespondAsk(owner.runtime, owner.snapshot, {
+								jobId: params.jobId,
+								actorId: existingJob?.actorId,
+								requestId: params.requestId,
+								reason: "non_codex_respond_unsupported",
+							});
+						}
 						throw new Error(`${params.action} is specific to the Codex backend; ${backend} supports start, status, result, resume, steer, cancel, missions, and retire`);
 					}
 					if (owner.attachmentEpoch) {
@@ -1453,7 +1704,10 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						const requestId = requireText(params.requestId, "requestId");
 						ownerCheck = await jobManagementScope(ctx, jobId);
 						job = await readCodexJob(jobId, ownerCheck);
-						if (job.pendingRequest?.id !== requestId) throw new Error("The Codex question is no longer pending; inspect the job before replying");
+						if (job.pendingRequest?.id !== requestId) {
+							await reconcileSubagentRuntimeAsks(owner.runtime, publicJobView(job));
+							throw new Error("The Codex question is no longer pending; inspect the job before replying");
+						}
 						const actorId = await registerCodexRuntimeJob(owner.runtime, publicJobView(job));
 						const message = await queueSubagentMessage(owner.runtime, { actorId, jobId, requestId,
 							workstreamId: job.workstreamId ?? owner.workstreamId,
@@ -1497,8 +1751,12 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 					}
 					case "cancel": {
 						const jobId = requireText(params.jobId, "jobId");
+						abortCapabilityApprovals(jobId);
 						ownerCheck = await jobManagementScope(ctx, jobId);
 						job = await withCurrentLeader(owner, () => cancelCodexJob(jobId, ownerCheck));
+						if (TERMINAL_JOB_STATUSES.has(job.status)) {
+							await reconcileSubagentRuntimeAsks(owner.runtime, publicJobView(job));
+						}
 						break;
 					}
 					case "reconcile": {
@@ -1509,6 +1767,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 							note: requireText(params.note, "note"),
 							...ownerCheck,
 						}));
+						await reconcileSubagentRuntimeAsks(owner.runtime, publicJobView(job));
 						commandReceipt = `Reconciled Codex job ${job.id} as ${job.status}.`;
 						break;
 					}

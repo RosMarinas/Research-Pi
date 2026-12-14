@@ -2,6 +2,7 @@ import {actionIcon} from "./icons.js";
 import {h, skeleton} from "./ui.js";
 import { openPaneDialog } from "./pane-dialog.js";
 import { releaseImages } from "./image-data.js";
+import { disposeCodeBlocks } from "./code-blocks.js";
 const hiddenByDefault = new Set([
   "custom",
   "label",
@@ -11,6 +12,60 @@ const hiddenByDefault = new Set([
   "session_info",
   "usage",
 ]);
+
+const historyTimeFormat = new Intl.DateTimeFormat(undefined, {
+  hourCycle: "h23",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+// Resolve nearest included ancestor for each included row in O(N) time with
+// iterative 3-state cycle detection (any cycle reachable from a node maps to null).
+export function resolveHistoryParents(byId, includedIds) {
+  const state = new Map(); // 1 = visiting, 2 = resolved
+  const cyclic = new Map();
+  const nearestAtOrAbove = new Map();
+  const parents = new Map();
+
+  for (const startId of includedIds) {
+    if (state.get(startId) === 2) continue;
+    const trail = [];
+    let curr = startId;
+    let tailCyclic = false;
+    let tailNearest = null;
+    while (curr) {
+      const s = state.get(curr);
+      if (s === 1) {
+        tailCyclic = true;
+        tailNearest = null;
+        break;
+      }
+      if (s === 2) {
+        tailCyclic = cyclic.get(curr);
+        tailNearest = nearestAtOrAbove.get(curr);
+        break;
+      }
+      const entry = byId.get(curr);
+      if (!entry) break;
+      state.set(curr, 1);
+      trail.push(curr);
+      curr = entry.parentId || null;
+    }
+    for (let i = trail.length - 1; i >= 0; i--) {
+      const id = trail[i];
+      state.set(id, 2);
+      cyclic.set(id, tailCyclic);
+      if (includedIds.has(id)) parents.set(id, tailCyclic ? null : tailNearest);
+      tailNearest = tailCyclic
+        ? null
+        : includedIds.has(id)
+          ? id
+          : tailNearest;
+      nearestAtOrAbove.set(id, tailNearest);
+    }
+  }
+  return parents;
+}
 
 const element = (tag, className, text) => h(tag, { className }, text);
 
@@ -23,6 +78,8 @@ export function createHistory(options) {
 
   let escapeAt = 0;
   let active = false;
+  let openSeq = 0;
+  let searchTimer = 0;
   let rows = [];
   let visible = [];
   let selectedId = null;
@@ -34,6 +91,8 @@ export function createHistory(options) {
   let folded = new Set();
   let visibleParents = new Map();
   let visibleChildren = new Map();
+  let rowElements = new Map();
+  let visibleIndex = new Map();
 
   const close = actionIcon(h("button", { type: "button", className: "history-close" }, "×"), "close", "Close history");
   const search = h("input", { type: "search", className: "history-search", placeholder: "Search history", "aria-label": "Search history" });
@@ -150,28 +209,11 @@ export function createHistory(options) {
       return queryTokens.every((token) => searchable.includes(token));
     });
     const includedIds = new Set(included.map((row) => row.id));
-    const parents = new Map();
+    const parents = resolveHistoryParents(byId, includedIds);
     const children = new Map([[null, []]]);
 
     for (const row of included) {
-      let candidate = row.parentId || null;
-      let parentId = null;
-      let cyclic = false;
-      const seen = new Set([row.id]);
-      while (candidate) {
-        if (seen.has(candidate)) {
-          cyclic = true;
-          break;
-        }
-        seen.add(candidate);
-        const ancestor = byId.get(candidate);
-        if (!ancestor) break;
-        if (parentId === null && includedIds.has(candidate))
-          parentId = candidate;
-        candidate = ancestor.parentId || null;
-      }
-      if (cyclic) parentId = null;
-      parents.set(row.id, parentId);
+      const parentId = parents.get(row.id) ?? null;
       if (!children.has(parentId)) children.set(parentId, []);
       children.get(parentId).push(row);
       if (!children.has(row.id)) children.set(row.id, []);
@@ -232,7 +274,8 @@ export function createHistory(options) {
   }
 
   function selectedRow() {
-    return visible.find((row) => row.id === selectedId);
+    const idx = visibleIndex.get(selectedId);
+    return idx === undefined ? visible.find((row) => row.id === selectedId) : visible[idx];
   }
 
   function updateButtons(row) {
@@ -245,6 +288,7 @@ export function createHistory(options) {
 
   function renderPreview(opened = false) {
     const row = selectedRow();
+    disposeCodeBlocks(preview);
     releaseImages(preview);
     preview.replaceChildren();
     if (!row) {
@@ -295,11 +339,33 @@ export function createHistory(options) {
     updateButtons(row);
   }
 
+  function selectRow(nextId, { focusSelected = false, center = false } = {}) {
+    const prevId = selectedId;
+    selectedId = nextId;
+    if (prevId !== nextId) {
+      const prev = rowElements.get(prevId);
+      if (prev) {
+        prev.item.classList.remove("selected");
+        prev.button.classList.remove("selected");
+      }
+      const next = rowElements.get(nextId);
+      if (next) {
+        next.item.classList.add("selected");
+        next.button.classList.add("selected");
+      }
+    }
+    renderPreview();
+    const selected = rowElements.get(selectedId);
+    selected?.item.scrollIntoView({ block: center ? "center" : "nearest" });
+    if (focusSelected) selected?.button.focus({ preventScroll: true });
+  }
+
   function render({ focusSelected = false, center = false } = {}) {
     visible = makeTree();
-    list.replaceChildren();
+    rowElements.clear();
+    visibleIndex.clear();
     if (!visible.length) {
-      list.append(
+      list.replaceChildren(
         element(
           "p",
           "history-empty",
@@ -310,10 +376,12 @@ export function createHistory(options) {
       renderPreview();
       return;
     }
-    if (!visible.some((row) => row.id === selectedId)) {
+    visible.forEach((row, index) => visibleIndex.set(row.id, index));
+    if (!visibleIndex.has(selectedId)) {
       selectedId = visibleLeafId ?? visible.at(-1).id;
     }
 
+    const fragment = document.createDocumentFragment();
     visible.forEach((row) => {
       const item = element(
         "div",
@@ -353,25 +421,24 @@ export function createHistory(options) {
           (row.hasContent ? "Image or attachment" : "(No text)"),
       );
       const when = element("time", "history-time");
-      if (row.timestamp && !Number.isNaN(Date.parse(row.timestamp))) {
+      const parsedTime = row.timestamp ? Date.parse(row.timestamp) : NaN;
+      if (!Number.isNaN(parsedTime)) {
         when.dateTime = row.timestamp;
-        when.textContent = new Date(row.timestamp).toLocaleTimeString([], {
-          hourCycle:"h23",hour: "2-digit",
-          minute: "2-digit",
-        });
+        when.textContent = historyTimeFormat.format(parsedTime);
       }
       button.append(role, content, when);
       button.onclick = () => {
-        selectedId = row.id;
-        render({ focusSelected: true });
+        selectRow(row.id, { focusSelected: true });
       };
       item.append(marker, button);
-      list.append(item);
+      rowElements.set(row.id, { item, button });
+      fragment.append(item);
     });
+    list.replaceChildren(fragment);
     renderPreview();
-    const selected = list.querySelector(".history-row-main.selected");
-    selected?.parentElement.scrollIntoView({ block: center ? "center" : "nearest" });
-    if (focusSelected) selected?.focus({ preventScroll: true });
+    const selected = rowElements.get(selectedId);
+    selected?.item.scrollIntoView({ block: center ? "center" : "nearest" });
+    if (focusSelected) selected?.button.focus({ preventScroll: true });
   }
 
   function foldable(id) {
@@ -386,8 +453,9 @@ export function createHistory(options) {
     if (!row) return;
     const children = visibleChildren.get(row.id) || [];
     if (!children.length) return;
+    let nextId;
     if (children.length > 1) {
-      selectedId = children[0];
+      nextId = children[0];
     } else {
       let id = children[0];
       while (true) {
@@ -395,30 +463,31 @@ export function createHistory(options) {
         if (!next.length || next.length > 1) break;
         id = next[0];
       }
-      selectedId = id;
+      nextId = id;
     }
-    render({ focusSelected: true });
+    selectRow(nextId, { focusSelected: true });
   }
 
   function branchUp() {
     const row = selectedRow();
     if (!row) return;
-    const positions = new Map(visible.map((entry, index) => [entry.id, index]));
     let id = row.id;
+    let nextId = row.id;
+    const rowPos = visibleIndex.get(row.id);
     while (true) {
       const parent = visibleParents.get(id);
       if (parent == null) {
-        selectedId = id;
+        nextId = id;
         break;
       }
       const siblings = visibleChildren.get(parent) || [];
-      if (siblings.length > 1 && positions.get(id) < positions.get(row.id)) {
-        selectedId = id;
+      if (siblings.length > 1 && visibleIndex.get(id) < rowPos) {
+        nextId = id;
         break;
       }
       id = parent;
     }
-    render({ focusSelected: true });
+    selectRow(nextId, { focusSelected: true });
   }
 
   function foldOrBranchUp() {
@@ -507,12 +576,19 @@ export function createHistory(options) {
 
   async function open(entryId) {
     if (active) return;
+    const seq = ++openSeq;
+    clearTimeout(searchTimer);
+    searchTimer = 0;
     rows = [];
     visible = [];
     selectedId = null;
+    visibleLeafId = null;
     currentLeafId = null;
     navigation = null;
     folded = new Set();
+    rowElements.clear();
+    visibleIndex.clear();
+    disposeCodeBlocks(preview);
     releaseImages(preview);
     preview.replaceChildren();
     quote.disabled = reuse.disabled = true;
@@ -523,7 +599,7 @@ export function createHistory(options) {
     skeleton(list);
     try {
       const result = await loadHistory();
-      if (!active) return;
+      if (!active || seq !== openSeq) return;
       navigation = result?.canNavigate && onNavigate ? {sessionId:result.sessionId, skipPrompt:result.skipPrompt} : null;
       rows = Array.isArray(result?.entries) ? result.entries : [];
       currentLeafId = result?.currentLeafId ?? result?.leaf ?? rows.find(row => row.isCurrentLeaf)?.id ?? null;
@@ -535,6 +611,7 @@ export function createHistory(options) {
       selectedId = target ? entryId : currentLeafId;
       render({ center: true });
     } catch (error) {
+      if (!active || seq !== openSeq) return;
       list.replaceChildren(
         element(
           "p",
@@ -543,15 +620,36 @@ export function createHistory(options) {
         ),
       );
     } finally {
-      dialog.removeAttribute("aria-busy");
+      if (seq === openSeq) dialog.removeAttribute("aria-busy");
     }
-    search.focus();
+    if (active && seq === openSeq) search.focus();
   }
 
   function dismiss() {
     if (!active) return;
     active = false;
+    openSeq++;
+    clearTimeout(searchTimer);
+    searchTimer = 0;
+    const pendingOp = operation;
     operation = null;
+    pendingOp?.abort();
+    rows = [];
+    visible = [];
+    selectedId = null;
+    visibleLeafId = null;
+    currentLeafId = null;
+    navigation = null;
+    folded.clear();
+    visibleParents.clear();
+    visibleChildren.clear();
+    rowElements.clear();
+    visibleIndex.clear();
+    disposeCodeBlocks(preview);
+    releaseImages(preview);
+    list.replaceChildren();
+    preview.replaceChildren();
+    dialog.removeAttribute("aria-busy");
     restoreTree();
     dialog.close();
     input.focus();
@@ -576,14 +674,27 @@ export function createHistory(options) {
     } else escapeAt = now;
   }
 
-  search.addEventListener("input", () => {
+  function applySearch() {
+    clearTimeout(searchTimer);
+    searchTimer = 0;
     const next = search.value;
     if (next !== searchQuery) folded.clear();
     searchQuery = next;
     render();
-    search.focus({ preventScroll: true });
+    if (active) search.focus({ preventScroll: true });
+  }
+  search.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    if (!search.value) {
+      applySearch();
+      return;
+    }
+    searchTimer = setTimeout(applySearch, 100);
   });
   filter.onchange = () => {
+    clearTimeout(searchTimer);
+    searchTimer = 0;
+    searchQuery = search.value;
     filterMode = filter.value;
     folded.clear();
     render();
@@ -627,11 +738,11 @@ export function createHistory(options) {
         if (!visible.length) return;
         event.preventDefault();
         event.stopPropagation();
-        const index = visible.findIndex((row) => row.id === selectedId);
+        const index = visibleIndex.get(selectedId) ?? -1;
         const direction = event.key === "ArrowUp" ? -1 : 1;
-        selectedId =
+        const nextId =
           visible[(index + direction + visible.length) % visible.length].id;
-        render({ focusSelected: !isSearch });
+        selectRow(nextId, { focusSelected: !isSearch });
         if (isSearch) search.focus({ preventScroll: true });
         return;
       }
@@ -669,6 +780,9 @@ export function createHistory(options) {
         ];
         const current = modes.indexOf(filterMode);
         const step = event.shiftKey ? -1 : 1;
+        clearTimeout(searchTimer);
+        searchTimer = 0;
+        searchQuery = search.value;
         filterMode = modes[(current + step + modes.length) % modes.length];
         filter.value = filterMode;
         folded.clear();

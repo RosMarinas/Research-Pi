@@ -16,10 +16,20 @@ export function numericCacheUsage(usage) {
 	return result;
 }
 
-async function readUsage(response, report) {
+async function readUsage(response, report, signal) {
 	const reader = response.body.getReader();
 	const decoder = new TextDecoder();
 	let pending = "";
+	const onAbort = () => {
+		report.aborted = true;
+		void reader.cancel().catch(() => {});
+	};
+	if (signal?.aborted) {
+		onAbort();
+		reader.releaseLock();
+		return;
+	}
+	signal?.addEventListener("abort", onAbort, { once: true });
 	const parse = (line) => {
 		if (!line.startsWith("data:")) return;
 		const data = line.slice(5).trim();
@@ -40,15 +50,20 @@ async function readUsage(response, report) {
 			pending = lines.pop();
 			for (const line of lines) parse(line);
 		}
-		parse(pending + decoder.decode());
-	} finally { reader.releaseLock(); }
+		if (!report.aborted) parse(pending + decoder.decode());
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
+		reader.releaseLock();
+	}
 }
 
 export function installCacheTransportAudit(selectRequest, completed, target = globalThis) {
 	const original = target.fetch;
 	const tasks = new Set();
+	let active = true;
 	const publish = (report) => { try { completed(report); } catch { /* observer only */ } };
 	async function observedFetch(input, init) {
+		if (!active) return original.call(this, input, init);
 		let selected;
 		try { selected = selectRequest(input, init); } catch { /* diagnostics must not block the request */ }
 		if (!selected) return original.call(this, input, init);
@@ -64,16 +79,20 @@ export function installCacheTransportAudit(selectRequest, completed, target = gl
 		// only numerical usage fields; never wait for this observer on its path.
 		let copy;
 		try { copy = response.clone(); } catch { publish({ ...report, observerError: true }); return response; }
-		const task = readUsage(copy, report)
-			.catch(() => { report.observerError = true; })
-			.then(() => publish({ ...report, sseObserved: true, responseEndedAt: Date.now() }));
+		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		const task = readUsage(copy, report, signal)
+			.catch(() => { if (!report.aborted) report.observerError = true; })
+			.then(() => { if (active) publish({ ...report, sseObserved: true, responseEndedAt: Date.now() }); });
 		tasks.add(task);
 		void task.finally(() => tasks.delete(task));
 		return response;
 	}
 	target.fetch = observedFetch;
 	return {
-		restore() { if (target.fetch === observedFetch) target.fetch = original; },
+		restore() {
+			active = false;
+			if (target.fetch === observedFetch) target.fetch = original;
+		},
 		async settled() { await Promise.all([...tasks]); },
 	};
 }

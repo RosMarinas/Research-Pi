@@ -8,6 +8,7 @@ const shapes = {
   terminal: "m4 6 6 6-6 6m9 0h7",
   compass: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zm-5-4-2.5 5.5L8 16l2.5-5.5z",
   pulse: "M2 12h5l3-8 4 16 3-8h5",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2",
   cache: "M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0",
   lock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2",
   unlock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8-1m-4 9v2",

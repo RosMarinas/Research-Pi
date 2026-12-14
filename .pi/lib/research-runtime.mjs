@@ -8,11 +8,13 @@ import {
 	readResearchLedgerRange,
 	readResearchLedgerText,
 	readResearchSnapshotFile,
+	readResearchSnapshotHeader,
 	removeResearchSnapshotFile,
 	SNAPSHOT_STORAGE_VERSION,
 	writeResearchSnapshotFile,
 } from "./research-ledger-storage.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
+import { runtimeMemoryPolicy } from "./runtime-memory-policy.mjs";
 import { applyResearchStatePatch, RESEARCH_COMPACTION_KIND, RESEARCH_COMPACTION_VERSION } from "./research-compact.mjs";
 import { researchPiStateRoot } from "./runtime-paths.mjs";
 import { createResearchBranchBinding, readResearchBranchBinding, researchBranchContext } from "./research-branches.mjs";
@@ -45,6 +47,7 @@ const MESSAGE_TYPES = new Set(["ask", "reply", "notify", "result", "steer"]);
 const MESSAGE_STATES = new Set(["delivered", "consumed", "superseded"]);
 const TERMINAL_MESSAGE_STATES = new Set(["consumed", "superseded"]);
 const FINAL_ACTION_STATES = new Set(["completed", "failed", "cancelled"]);
+const TERMINAL_ASK_ACTION_STATES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
 const ROTATION_STATES = new Set(["completed", "cancelled"]);
 const SESSION_INHERITANCE_POLICIES = new Set(["project", "clean", "analysis"]);
 const SESSION_INHERITANCE_STATES = new Set(["applied", "cancelled"]);
@@ -285,14 +288,30 @@ async function writeRuntimeEvent(runtime, event) {
 	await appendFile(runtime.ledgerPath, `${JSON.stringify(event)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
+async function writeRuntimeEvents(runtime, events) {
+	if (!events.length) return;
+	await appendFile(runtime.ledgerPath, `${events.map((event) => JSON.stringify(event)).join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
 export async function appendRuntimeEvent(runtime, eventType, data = {}, options = {}) {
 	const event = prepareRuntimeEvent(runtime, eventType, data, options);
 	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		if (options.id) {
-			const current = (await readRuntimeEvents(runtime)).find((candidate) => candidate.id === event.id);
-			if (current) return current;
+			if (options.returnExisting === true) {
+				const current = await findRuntimeEventById(runtime, event.id);
+				if (current) return current;
+			} else {
+				const base = await cachedRuntimeSnapshots(runtime);
+				const seen = snapshotSeenIds.get(base);
+				if (seen) {
+					if (seen.has(event.id)) return event;
+				} else {
+					const current = await findRuntimeEventById(runtime, event.id);
+					if (current) return current;
+				}
+			}
 		}
 		await writeRuntimeEvent(runtime, event);
 		return event;
@@ -329,13 +348,17 @@ export async function appendRuntimeEventAtRevision(runtime, eventType, data, exp
 	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
-		const events = await readRuntimeEvents(runtime);
-		const existing = events.find((candidate) => candidate.id === event.id);
-		if (existing) return { status: "existing", event: existing, revision: runtimeRevisionFromEvents(events) };
-		const revision = runtimeRevisionFromEvents(events);
+		const base = await cachedRuntimeSnapshots(runtime);
+		const seen = snapshotSeenIds.get(base);
+		if (!seen || seen.has(event.id)) {
+			const events = await readRuntimeEvents(runtime);
+			const existing = events.find((candidate) => candidate.id === event.id);
+			if (existing) return { status: "existing", event: existing, revision: runtimeRevisionFromEvents(events) };
+		}
+		const revision = base.revision;
 		if (options.expectedAttachment) {
 			const expected = options.expectedAttachment;
-			const attachment = runtimeActorAttachmentFromEvents(events, expected.actorId);
+			const attachment = runtimeActorAttachment(base, expected.actorId);
 			if (
 				!attachment
 				|| attachment.sessionId !== String(expected.sessionId)
@@ -352,18 +375,114 @@ export async function appendRuntimeEventAtRevision(runtime, eventType, data, exp
 	});
 }
 
-const SNAPSHOT_DELTA_EVENT_THRESHOLD = 100;
-const SNAPSHOT_DELTA_BYTE_THRESHOLD = 131_072; // 128 KiB
+export const SNAPSHOT_INITIAL_EVENT_THRESHOLD = 250;
+export const SNAPSHOT_INITIAL_BYTE_THRESHOLD = 262_144; // 256 KiB
+export const SNAPSHOT_MIN_DELTA_BYTES = 262_144; // 256 KiB
+export const SNAPSHOT_MAX_DELTA_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const SNAPSHOT_REWRITE_RATIO = 0.25; // <= 4x write amp up to 32 MiB snapshots
+
+export function shouldWriteRuntimeSnapshot({ isInitial, baseSnapshotBytes = 0, deltaBytes = 0, deltaEvents = 0 }) {
+	if (isInitial) {
+		return deltaEvents >= SNAPSHOT_INITIAL_EVENT_THRESHOLD || deltaBytes >= SNAPSHOT_INITIAL_BYTE_THRESHOLD;
+	}
+	const byteThreshold = Math.min(
+		SNAPSHOT_MAX_DELTA_BYTES,
+		Math.max(SNAPSHOT_MIN_DELTA_BYTES, Math.floor(baseSnapshotBytes * SNAPSHOT_REWRITE_RATIO)),
+	);
+	return deltaBytes >= byteThreshold;
+}
+
+const SNAPSHOT_CURSOR_LIMIT = 8;
+const INDEX_OVERLAY_COMPACT_LIMIT = 256;
+const ARRAY_INDEX_CACHE = new WeakMap();
 const cachedRuntimeEvents = createRuntimeLedgerCache(loadRuntimeEvents);
 const cachedRuntimeSnapshots = createRuntimeLedgerCache(loadRuntimeSnapshot);
 const runtimeSnapshots = new WeakMap();
+const snapshotSeenIds = new WeakMap();
+const snapshotCursors = new Map();
+let retainedCursorBytes = 0;
+
+function findCollectionItem(array, keyField, key) {
+	if (!Array.isArray(array) || !array.length) return undefined;
+	if (!Object.isFrozen(array)) return array.find((item) => item?.[keyField] === key);
+	let cached = ARRAY_INDEX_CACHE.get(array);
+	if (!cached) {
+		const base = new Map();
+		for (let i = 0; i < array.length; i += 1) base.set(array[i][keyField], i);
+		cached = { base, added: null };
+		ARRAY_INDEX_CACHE.set(array, cached);
+	}
+	const idx = cached.added?.has(key) ? cached.added.get(key) : cached.base.get(key);
+	return idx === undefined ? undefined : array[idx];
+}
+
+function computeCursorStateBytes({ snapshotDiskBytes, snapshotDiskOffset, byteOffset }) {
+	const baseBytes = snapshotDiskBytes || byteOffset;
+	const deltaBytes = snapshotDiskBytes ? Math.max(0, byteOffset - snapshotDiskOffset) : 0;
+	return Math.max(1024, (baseBytes + deltaBytes) * 2);
+}
+
+function snapshotCursorKey(runtime) {
+	return JSON.stringify([resolve(runtime.ledgerPath), runtime.projectKey, runtime.branchId ?? null]);
+}
+
+function dropSnapshotCursor(key) {
+	const existing = snapshotCursors.get(key);
+	if (!existing) return;
+	retainedCursorBytes = Math.max(0, retainedCursorBytes - (existing.stateBytes ?? 0));
+	snapshotCursors.delete(key);
+}
+
+function retainSnapshotCursor(key, cursor) {
+	const maxBytes = runtimeMemoryPolicy().ledgerBytes;
+	if (cursor.stateBytes > maxBytes) {
+		dropSnapshotCursor(key);
+		return;
+	}
+	const existing = snapshotCursors.get(key);
+	if (existing) {
+		retainedCursorBytes = Math.max(0, retainedCursorBytes - (existing.stateBytes ?? 0));
+		snapshotCursors.delete(key);
+	}
+	snapshotCursors.set(key, cursor);
+	retainedCursorBytes += cursor.stateBytes ?? 0;
+	while (snapshotCursors.size > SNAPSHOT_CURSOR_LIMIT || retainedCursorBytes > maxBytes) {
+		const oldestKey = snapshotCursors.keys().next().value;
+		if (oldestKey === key) break;
+		dropSnapshotCursor(oldestKey);
+	}
+}
+
+export function runtimeSnapshotCacheStats() {
+	return {
+		cursorEntries: snapshotCursors.size,
+		retainedCursorBytes,
+		snapshotCache: cachedRuntimeSnapshots.stats(),
+	};
+}
+
+function finalizeRuntimeState(state, { cacheBytes, archivePath = null, seen = null }) {
+	if (archivePath) Object.defineProperty(state, "archivePath", { value: archivePath });
+	Object.defineProperty(state, "cacheBytes", { value: cacheBytes });
+	const frozen = freezeRuntimeValue(state);
+	if (seen) snapshotSeenIds.set(frozen, seen);
+	return frozen;
+}
+
+async function findRuntimeEventById(runtime, eventId) {
+	const base = await cachedRuntimeSnapshots(runtime);
+	const seen = snapshotSeenIds.get(base);
+	if (seen && !seen.has(eventId)) return null;
+	return (await readRuntimeEvents(runtime)).find((candidate) => candidate.id === eventId) ?? null;
+}
 
 export async function readRuntimeEvents(runtime) {
 	return await cachedRuntimeEvents(runtime);
 }
 
-function parseRuntimeEventBuffer(buffer, runtime, seen) {
+function parseRuntimeEventBuffer(buffer, runtime, seen, { mutateSeen = true } = {}) {
 	const events = [];
+	const batchSeen = mutateSeen ? null : new Set();
 	let pos = 0;
 	let consumedBytes = 0;
 	let lineIndex = 0;
@@ -389,14 +508,15 @@ function parseRuntimeEventBuffer(buffer, runtime, seen) {
 			event.projectKey === runtime.projectKey
 			&& (event.branchId ?? null) === (runtime.branchId ?? null)
 			&& !seen.has(event.id)
+			&& !(batchSeen?.has(event.id))
 		) {
-			seen.add(event.id);
+			(batchSeen ?? seen).add(event.id);
 			events.push(event);
 		}
 		pos = hasNewline ? nl + 1 : buffer.length;
 		consumedBytes = pos;
 	}
-	return { events, consumedBytes };
+	return { events, consumedBytes, newIds: batchSeen ?? seen };
 }
 
 async function loadRuntimeEvents(runtime) {
@@ -423,18 +543,147 @@ async function loadRuntimeEvents(runtime) {
 	return events;
 }
 
-async function loadRuntimeSnapshot(runtime) {
+async function maybeAdvanceSnapshotFile(runtime, nextCursor, ino, state) {
+	const header = await readResearchSnapshotHeader(runtime);
+	if (header && header.version === SNAPSHOT_STORAGE_VERSION && header.ino === ino && header.byteOffset > nextCursor.snapshotDiskOffset) {
+		nextCursor.snapshotDiskOffset = header.byteOffset;
+		nextCursor.snapshotDiskBytes = header.fileBytes;
+		nextCursor.stateBytes = computeCursorStateBytes(nextCursor);
+		const stillNeedsWrite = shouldWriteRuntimeSnapshot({
+			isInitial: false,
+			baseSnapshotBytes: header.fileBytes,
+			deltaBytes: Math.max(0, nextCursor.byteOffset - header.byteOffset),
+			deltaEvents: Math.max(0, state.ledgerEventCount - nextCursor.snapshotDiskEventCount),
+		});
+		if (!stillNeedsWrite) return;
+	}
+	let writeInfo = null;
+	await writeResearchSnapshotFile(runtime, {
+		version: SNAPSHOT_STORAGE_VERSION,
+		ino,
+		byteOffset: nextCursor.byteOffset,
+		revision: state.revision,
+		seenEventIds: [...nextCursor.seen],
+		state,
+	}, {
+		onResult: (info) => { writeInfo = info; },
+	});
+	if (writeInfo?.written) {
+		nextCursor.snapshotDiskOffset = writeInfo.byteOffset;
+		nextCursor.snapshotDiskBytes = writeInfo.fileBytes;
+		nextCursor.snapshotDiskEventCount = state.ledgerEventCount;
+		nextCursor.stateBytes = computeCursorStateBytes(nextCursor);
+	} else if (writeInfo?.skipped === "already_advanced") {
+		nextCursor.snapshotDiskOffset = writeInfo.byteOffset;
+		nextCursor.snapshotDiskBytes = writeInfo.fileBytes;
+		nextCursor.stateBytes = computeCursorStateBytes(nextCursor);
+	}
+}
+
+async function loadRuntimeSnapshot(runtime, { retainCache = true } = {}) {
+	const key = snapshotCursorKey(runtime);
 	let fileStat;
 	try {
-		fileStat = await stat(runtime.ledgerPath);
+		fileStat = await stat(runtime.ledgerPath, { bigint: true });
 	} catch (error) {
 		if (error?.code === "ENOENT") {
-			await removeResearchSnapshotFile(runtime);
-			return projectRuntimeEvents(runtime, []);
+			if (retainCache) {
+				dropSnapshotCursor(key);
+				await removeResearchSnapshotFile(runtime);
+			}
+			return finalizeRuntimeState(projectRuntimeEvents(runtime, []), { cacheBytes: 1024, seen: new Set() });
 		}
 		throw error;
 	}
+	const fileIno = Number(fileStat.ino);
+	const fileSize = Number(fileStat.size);
 
+	const cursor = snapshotCursors.get(key);
+	if (
+		cursor
+		&& !cursor.archivePath
+		&& cursor.ino === fileIno
+		&& (fileSize > cursor.byteOffset || (fileSize === cursor.byteOffset && fileStat.mtimeNs === cursor.mtimeNs))
+	) {
+		let range;
+		try {
+			range = await readResearchLedgerRange(runtime.ledgerPath, cursor.byteOffset, cursor.ino);
+		} catch (error) {
+			if (error?.code === "ENOENT") {
+				if (retainCache) {
+					dropSnapshotCursor(key);
+					await removeResearchSnapshotFile(runtime);
+				}
+				return finalizeRuntimeState(projectRuntimeEvents(runtime, []), { cacheBytes: 1024, seen: new Set() });
+			}
+			throw error;
+		}
+		if (range.status === "ok") {
+			let parsed = null;
+			try {
+				parsed = parseRuntimeEventBuffer(
+					range.buffer,
+					runtime,
+					cursor.seen,
+					{ mutateSeen: false },
+				);
+			} catch {
+				// Invalid JSON in the delta range may be either genuine tail corruption
+				// or an in-place same-inode rewrite to a larger size; fall through to
+				// full replay which validates from byte 0 with accurate line numbers.
+				parsed = null;
+			}
+			if (parsed) {
+				const { events: deltaEvents, consumedBytes, newIds } = parsed;
+				const nextState = deltaEvents.length > 0 ? projectRuntimeEvents(runtime, deltaEvents, cursor.state) : cursor.state;
+				const nextByteOffset = cursor.byteOffset + consumedBytes;
+				if (!retainCache) {
+					if (deltaEvents.length === 0) return cursor.state;
+					const nextStateBytes = computeCursorStateBytes({
+						snapshotDiskBytes: cursor.snapshotDiskBytes,
+						snapshotDiskOffset: cursor.snapshotDiskOffset,
+						byteOffset: nextByteOffset,
+					});
+					return finalizeRuntimeState(nextState, { cacheBytes: nextStateBytes });
+				}
+				for (const id of newIds) cursor.seen.add(id);
+				const nextCursor = {
+					ino: range.ino,
+					mtimeNs: range.mtimeNs,
+					byteOffset: nextByteOffset,
+					snapshotDiskOffset: cursor.snapshotDiskOffset,
+					snapshotDiskBytes: cursor.snapshotDiskBytes,
+					snapshotDiskEventCount: cursor.snapshotDiskEventCount,
+					seen: cursor.seen,
+					state: null,
+					stateBytes: computeCursorStateBytes({
+						snapshotDiskBytes: cursor.snapshotDiskBytes,
+						snapshotDiskOffset: cursor.snapshotDiskOffset,
+						byteOffset: nextByteOffset,
+					}),
+					archivePath: null,
+				};
+				if (shouldWriteRuntimeSnapshot({
+					isInitial: nextCursor.snapshotDiskBytes === 0,
+					baseSnapshotBytes: nextCursor.snapshotDiskBytes,
+					deltaBytes: Math.max(0, nextCursor.byteOffset - nextCursor.snapshotDiskOffset),
+					deltaEvents: Math.max(0, nextState.ledgerEventCount - nextCursor.snapshotDiskEventCount),
+				})) {
+					await maybeAdvanceSnapshotFile(runtime, nextCursor, range.ino, nextState);
+				}
+				const frozen = deltaEvents.length > 0
+					? finalizeRuntimeState(nextState, { cacheBytes: nextCursor.stateBytes, seen: nextCursor.seen })
+					: (cursor.state.cacheBytes === nextCursor.stateBytes
+						? cursor.state
+						: finalizeRuntimeState({ ...cursor.state }, { cacheBytes: nextCursor.stateBytes, seen: nextCursor.seen }));
+				nextCursor.state = frozen;
+				retainSnapshotCursor(key, nextCursor);
+				return frozen;
+			}
+		}
+	}
+
+	if (retainCache) dropSnapshotCursor(key);
 	const snapResult = await readResearchSnapshotFile(runtime);
 	const snap = snapResult.snapshot;
 	const snapshotMatchesEnvelope = Boolean(
@@ -443,62 +692,129 @@ async function loadRuntimeSnapshot(runtime) {
 		&& (snap.state.branchId ?? null) === (runtime.branchId ?? null),
 	);
 
-	if (snapResult.status === "ok" && snapshotMatchesEnvelope && snap.ino === fileStat.ino && snap.byteOffset <= fileStat.size) {
+	if (snapResult.status === "ok" && snapshotMatchesEnvelope && snap.ino === fileIno && snap.byteOffset <= fileSize) {
 		let range;
 		try {
 			range = await readResearchLedgerRange(runtime.ledgerPath, snap.byteOffset, snap.ino);
 		} catch (error) {
 			if (error?.code === "ENOENT") {
-				await removeResearchSnapshotFile(runtime);
-				return projectRuntimeEvents(runtime, []);
+				if (retainCache) await removeResearchSnapshotFile(runtime);
+				return finalizeRuntimeState(projectRuntimeEvents(runtime, []), { cacheBytes: 1024, seen: new Set() });
 			}
 			throw error;
 		}
 		if (range.status === "ok") {
 			const seen = new Set(Array.isArray(snap.seenEventIds) ? snap.seenEventIds : []);
-			const { events: deltaEvents, consumedBytes } = parseRuntimeEventBuffer(range.buffer, runtime, seen);
-			const nextState = projectRuntimeEvents(runtime, deltaEvents, snap.state);
-			if (deltaEvents.length >= SNAPSHOT_DELTA_EVENT_THRESHOLD || consumedBytes >= SNAPSHOT_DELTA_BYTE_THRESHOLD) {
-				await writeResearchSnapshotFile(runtime, {
-					version: SNAPSHOT_STORAGE_VERSION,
-					ino: range.ino,
-					byteOffset: snap.byteOffset + consumedBytes,
-					revision: nextState.revision,
-					seenEventIds: [...seen],
-					state: nextState,
-				});
+			let parsed = null;
+			try {
+				parsed = parseRuntimeEventBuffer(range.buffer, runtime, seen);
+			} catch {
+				parsed = null;
 			}
-			return nextState;
+			if (parsed) {
+				const { events: deltaEvents, consumedBytes } = parsed;
+				const nextState = projectRuntimeEvents(runtime, deltaEvents, snap.state);
+				const nextByteOffset = snap.byteOffset + consumedBytes;
+				const nextCursor = {
+					ino: range.ino,
+					mtimeNs: range.mtimeNs,
+					byteOffset: nextByteOffset,
+					snapshotDiskOffset: snap.byteOffset,
+					snapshotDiskBytes: snapResult.fileBytes,
+					snapshotDiskEventCount: snap.state.ledgerEventCount ?? 0,
+					seen,
+					state: null,
+					stateBytes: computeCursorStateBytes({
+						snapshotDiskBytes: snapResult.fileBytes,
+						snapshotDiskOffset: snap.byteOffset,
+						byteOffset: nextByteOffset,
+					}),
+					archivePath: null,
+				};
+				if (retainCache && shouldWriteRuntimeSnapshot({
+					isInitial: false,
+					baseSnapshotBytes: snapResult.fileBytes,
+					deltaBytes: consumedBytes,
+					deltaEvents: deltaEvents.length,
+				})) {
+					await maybeAdvanceSnapshotFile(runtime, nextCursor, range.ino, nextState);
+				}
+				const frozen = finalizeRuntimeState(nextState, { cacheBytes: nextCursor.stateBytes, seen });
+				if (retainCache) {
+					nextCursor.state = frozen;
+					retainSnapshotCursor(key, nextCursor);
+				}
+				return frozen;
+			}
 		}
 	}
 
 	const storage = await readResearchLedgerText(runtime, { metadata: true });
 	const seen = new Set();
-	const { events, consumedBytes } = parseRuntimeEventBuffer(Buffer.from(storage.text, "utf8"), runtime, seen);
+	const rawBuffer = Buffer.from(storage.text, "utf8");
+	const { events, consumedBytes } = parseRuntimeEventBuffer(rawBuffer, runtime, seen);
 	const state = projectRuntimeEvents(runtime, events);
-	if (storage.archivePath) {
-		Object.defineProperty(state, "archivePath", { value: storage.archivePath });
-	} else if (events.length >= SNAPSHOT_DELTA_EVENT_THRESHOLD || consumedBytes >= SNAPSHOT_DELTA_BYTE_THRESHOLD) {
-		const currentStat = await stat(runtime.ledgerPath).catch(() => null);
-		if (currentStat && currentStat.ino === fileStat.ino && consumedBytes <= currentStat.size) {
-			await writeResearchSnapshotFile(runtime, {
-				version: SNAPSHOT_STORAGE_VERSION,
-				ino: currentStat.ino,
+	if (!storage.archivePath && retainCache) {
+		const needsInitialWrite = shouldWriteRuntimeSnapshot({
+			isInitial: true,
+			baseSnapshotBytes: 0,
+			deltaBytes: consumedBytes,
+			deltaEvents: events.length,
+		});
+		const currentStat = (needsInitialWrite || consumedBytes !== fileSize)
+			? await stat(runtime.ledgerPath, { bigint: true }).catch(() => null)
+			: null;
+		const effectiveMtimeNs = (currentStat && Number(currentStat.ino) === fileIno)
+			? currentStat.mtimeNs
+			: fileStat.mtimeNs;
+		const nextCursor = {
+			ino: fileIno,
+			mtimeNs: effectiveMtimeNs,
+			byteOffset: consumedBytes,
+			snapshotDiskOffset: 0,
+			snapshotDiskBytes: 0,
+			snapshotDiskEventCount: 0,
+			seen,
+			state: null,
+			stateBytes: computeCursorStateBytes({
+				snapshotDiskBytes: 0,
+				snapshotDiskOffset: 0,
 				byteOffset: consumedBytes,
-				revision: state.revision,
-				seenEventIds: [...seen],
-				state,
-			});
+			}),
+			archivePath: null,
+		};
+		if (needsInitialWrite) {
+			if (currentStat && Number(currentStat.ino) === fileIno && consumedBytes <= Number(currentStat.size)) {
+				await maybeAdvanceSnapshotFile(runtime, nextCursor, fileIno, state);
+			}
+		} else if (snapResult.status === "corrupt" || snapshotMatchesEnvelope) {
+			// Rewound or replaced ledger fell below snapshot threshold; clear stale sidecar.
+			await removeResearchSnapshotFile(runtime);
 		}
-	} else if (snapResult.status === "corrupt" || snapshotMatchesEnvelope) {
-		// Rewound or replaced ledger fell below snapshot threshold; clear stale sidecar.
-		await removeResearchSnapshotFile(runtime);
+		const frozen = finalizeRuntimeState(state, { cacheBytes: nextCursor.stateBytes, archivePath: null, seen });
+		nextCursor.state = frozen;
+		retainSnapshotCursor(key, nextCursor);
+		return frozen;
 	}
-	return state;
+	const stateBytes = Math.max(1024, rawBuffer.length * 2);
+	return finalizeRuntimeState(state, { cacheBytes: stateBytes, archivePath: storage.archivePath, seen });
 }
 
 // Snapshots and events are read-only, shared for an unchanged ledger version.
-export async function readRuntimeSnapshot(runtime) {
+export async function readRuntimeSnapshot(runtime, options = {}) {
+	if (options.cache === false) {
+		const base = await loadRuntimeSnapshot(runtime, { retainCache: false });
+		return (
+			base.workspaceKey === runtime.workspaceKey
+			&& base.workspaceRoot === runtime.workspaceRoot
+			&& (base.branchName ?? null) === (runtime.branchName ?? null)
+		) ? base : freezeRuntimeValue({
+			...base,
+			workspaceKey: runtime.workspaceKey,
+			workspaceRoot: runtime.workspaceRoot,
+			branchName: runtime.branchName ?? null,
+		});
+	}
 	const base = await cachedRuntimeSnapshots(runtime);
 	let views = runtimeSnapshots.get(base);
 	if (!views) { views = new Map(); runtimeSnapshots.set(base, views); }
@@ -519,19 +835,144 @@ export async function readRuntimeSnapshot(runtime) {
 	return views.get(key);
 }
 
+function createCowCollection(baseArray, keyField) {
+	let list = baseArray ?? null;
+	let index = null;
+	let added = null;
+	let dirty = false;
+	let ownsBase = false;
+	let ownsAdded = false;
+
+	const ensureIndex = () => {
+		if (!index) {
+			if (baseArray) {
+				const cached = Object.isFrozen(baseArray) ? ARRAY_INDEX_CACHE.get(baseArray) : null;
+				if (cached) {
+					index = cached;
+					added = cached.added;
+				} else {
+					const base = new Map();
+					for (let i = 0; i < baseArray.length; i += 1) base.set(baseArray[i][keyField], i);
+					index = { base, added: null };
+					if (Object.isFrozen(baseArray)) ARRAY_INDEX_CACHE.set(baseArray, index);
+					added = null;
+				}
+			} else {
+				ownsBase = true;
+				index = { base: new Map(), added: null };
+				added = null;
+			}
+		}
+	};
+
+	const ensureMutable = () => {
+		ensureIndex();
+		if (!dirty) {
+			dirty = true;
+			list = baseArray ? baseArray.slice() : [];
+		}
+	};
+
+	const findIndex = (key) => {
+		if (added && added.has(key)) return added.get(key);
+		return index.base.get(key);
+	};
+
+	return {
+		get dirty() { return dirty; },
+		get(key) {
+			if (!list || !list.length) return undefined;
+			ensureIndex();
+			const idx = findIndex(key);
+			return idx === undefined ? undefined : list[idx];
+		},
+		has(key) {
+			if (!list || !list.length) return false;
+			ensureIndex();
+			return findIndex(key) !== undefined;
+		},
+		set(key, value) {
+			ensureMutable();
+			const idx = findIndex(key);
+			if (idx !== undefined) {
+				list[idx] = value;
+			} else {
+				const nextIdx = list.length;
+				list.push(value);
+				if (ownsBase) {
+					index.base.set(key, nextIdx);
+				} else {
+					if (!ownsAdded) {
+						added = index.added ? new Map(index.added) : new Map();
+						ownsAdded = true;
+					}
+					added.set(key, nextIdx);
+				}
+			}
+		},
+		clear() {
+			dirty = true;
+			ownsBase = true;
+			ownsAdded = false;
+			list = [];
+			index = { base: new Map(), added: null };
+			added = null;
+		},
+		finalize() {
+			if (!dirty) return baseArray ?? [];
+			let nextIndex;
+			if (ownsBase || !ownsAdded) {
+				nextIndex = index;
+			} else if (added.size >= INDEX_OVERLAY_COMPACT_LIMIT) {
+				const merged = new Map(index.base);
+				for (const [k, v] of added) merged.set(k, v);
+				nextIndex = { base: merged, added: null };
+			} else {
+				nextIndex = { base: index.base, added };
+			}
+			ARRAY_INDEX_CACHE.set(list, nextIndex);
+			return list;
+		},
+	};
+}
+
 export function projectRuntimeEvents(runtime, events, baseState = null) {
-	const actors = new Map((baseState?.actors ?? []).map((item) => [item.id, item]));
-	const attachments = new Map((baseState?.attachments ?? []).map((item) => [item.actorId, item]));
-	const messages = new Map((baseState?.messages ?? []).map((item) => [item.id, item]));
-	const actions = new Map((baseState?.actions ?? []).map((item) => [item.id, item]));
-	const evidence = new Map((baseState?.evidence ?? []).map((item) => [item.id, item]));
-	const transitions = [...(baseState?.transitions ?? [])];
-	const handoffs = new Map((baseState?.handoffs ?? []).map((item) => [item.id, item]));
-	const rotations = new Map((baseState?.rotations ?? []).map((item) => [item.id, item]));
-	const inheritanceRequests = new Map((baseState?.inheritanceRequests ?? []).map((item) => [item.id, item]));
-	const activations = new Map((baseState?.activations ?? []).map((item) => [item.id, item]));
-	const workstreams = new Map((baseState?.workstreams ?? []).map((item) => [item.id, item]));
-	const rejectedStates = [...(baseState?.rejectedStates ?? [])];
+	const actors = createCowCollection(baseState?.actors, "id");
+	let attachmentsMap = null;
+	const ensureAttachments = () => {
+		if (!attachmentsMap) {
+			attachmentsMap = new Map((baseState?.attachments ?? []).map((item) => [item.actorId, item]));
+		}
+		return attachmentsMap;
+	};
+	const messages = createCowCollection(baseState?.messages, "id");
+	const actions = createCowCollection(baseState?.actions, "id");
+	const evidence = createCowCollection(baseState?.evidence, "id");
+	let transitions = baseState?.transitions ?? null;
+	let transitionsDirty = false;
+	const mutableTransitions = () => {
+		if (!transitionsDirty) {
+			transitionsDirty = true;
+			transitions = transitions ? transitions.slice() : [];
+		}
+		return transitions;
+	};
+	const handoffs = createCowCollection(baseState?.handoffs, "id");
+	const rotations = createCowCollection(baseState?.rotations, "id");
+	const inheritanceRequests = createCowCollection(baseState?.inheritanceRequests, "id");
+	const activations = createCowCollection(baseState?.activations, "id");
+	let activeActivations = null;
+	let activeActivationsExact = Array.isArray(baseState?.activeActivations);
+	const workstreams = createCowCollection(baseState?.workstreams, "id");
+	let rejectedStates = baseState?.rejectedStates ?? null;
+	let rejectedStatesDirty = false;
+	const mutableRejectedStates = () => {
+		if (!rejectedStatesDirty) {
+			rejectedStatesDirty = true;
+			rejectedStates = rejectedStates ? rejectedStates.slice() : [];
+		}
+		return rejectedStates;
+	};
 	let projectState = baseState?.projectState ?? null;
 	let projectBrief = baseState?.projectBrief ?? null;
 	let revision = baseState?.revision ?? 0;
@@ -540,7 +981,15 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 	let headCheckpoint = baseState?.headCheckpoint ?? null;
 	let forkedFrom = baseState?.forkedFrom ?? null;
 	let legacyMigration = baseState?.legacyMigration ?? null;
-	const checkpoints = [...(baseState?.checkpoints ?? [])];
+	let checkpoints = baseState?.checkpoints ?? null;
+	let checkpointsDirty = false;
+	const mutableCheckpoints = () => {
+		if (!checkpointsDirty) {
+			checkpointsDirty = true;
+			checkpoints = checkpoints ? checkpoints.slice() : [];
+		}
+		return checkpoints;
+	};
 	const baseEventCount = baseState?.ledgerEventCount ?? 0;
 	for (const event of events) {
 		const data = event.data ?? {};
@@ -550,7 +999,7 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 			case "branch.archived": lifecycle = "archived"; break;
 			case "branch.restored": lifecycle = "active"; break;
 			case "branch.checkpoint":
-				checkpoints.push({ ...data, eventId: event.id, at: event.at });
+				mutableCheckpoints().push({ ...data, eventId: event.id, at: event.at });
 				headCheckpoint = { branchId: runtime.branchId, checkpointId: data.id };
 				break;
 			case "branch.forked":
@@ -562,7 +1011,7 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 				for (const item of research.evidence) evidence.set(item.id, event.type === "branch.forked" ? {
 					...item, inheritedFrom: { ...data.checkpoint, evidenceId: item.id, eventId: item.eventId ?? null }, eventId: event.id,
 				} : item);
-				transitions.splice(0, transitions.length, ...research.transitions);
+				mutableTransitions().splice(0, transitions.length, ...research.transitions);
 				headCheckpoint = data.checkpoint;
 				if (event.type === "branch.forked") forkedFrom = data.checkpoint;
 				else generation += 1;
@@ -591,18 +1040,19 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 			case "actor.retired": {
 				const actor = actors.get(data.actorId);
 				if (actor) actors.set(data.actorId, { ...actor, retiredAt: event.at });
-				attachments.delete(data.actorId);
+				ensureAttachments().delete(data.actorId);
 				break;
 			}
 			case "actor.attached":
-				attachments.set(data.actorId, { ...data, attachedAt: event.at });
+				ensureAttachments().set(data.actorId, { ...data, attachedAt: event.at });
 				break;
 			case "actor.detached": {
-				const current = attachments.get(data.actorId);
+				const map = ensureAttachments();
+				const current = map.get(data.actorId);
 				if (
 					current?.sessionId === data.sessionId
 					&& (!data.attachmentEpoch || !current.epoch || current.epoch === data.attachmentEpoch)
-				) attachments.delete(data.actorId);
+				) map.delete(data.actorId);
 				break;
 			}
 			case "message.queued":
@@ -636,12 +1086,29 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 				}
 				break;
 			}
-			case "actor.activation.started":
-				activations.set(data.id, { ...data, status: "active", startedAt: event.at });
+			case "actor.activation.started": {
+				const existed = activations.has(data.id);
+				const entry = { ...data, status: "active", startedAt: event.at };
+				activations.set(data.id, entry);
+				if (activeActivationsExact) {
+					if (existed) activeActivationsExact = false;
+					else {
+						if (!activeActivations) activeActivations = baseState.activeActivations.slice();
+						activeActivations.push(entry);
+					}
+				}
 				break;
+			}
 			case "actor.activation.settled": {
 				const current = activations.get(data.activationId);
-				if (current) activations.set(data.activationId, { ...current, ...data, id: data.activationId, status: "settled", settledAt: event.at });
+				if (current) {
+					activations.set(data.activationId, { ...current, ...data, id: data.activationId, status: "settled", settledAt: event.at });
+					if (activeActivationsExact) {
+						if (!activeActivations) activeActivations = baseState.activeActivations.slice();
+						const idx = activeActivations.findIndex((item) => item.id === data.activationId);
+						if (idx >= 0) activeActivations.splice(idx, 1);
+					}
+				}
 				break;
 			}
 			case "project.state.committed":
@@ -666,10 +1133,10 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 				};
 				break;
 			case "project.state.rejected":
-				rejectedStates.push({ ...data, rejectedAt: event.at });
+				mutableRejectedStates().push({ ...data, rejectedAt: event.at });
 				break;
 			case "research.transition.recorded":
-				transitions.push({ ...data, recordedAt: event.at, revision });
+				mutableTransitions().push({ ...data, recordedAt: event.at, revision });
 				break;
 			case "evidence.imported":
 			case "evidence.recorded": {
@@ -747,32 +1214,44 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 			}
 		}
 	}
-	const rotationList = [...rotations.values()];
-	const inheritanceRequestList = [...inheritanceRequests.values()];
-	const activationList = [...activations.values()];
+	const transitionList = transitions ?? [];
+	const rotationList = rotations.finalize();
+	const inheritanceRequestList = inheritanceRequests.finalize();
+	const activationList = activations.finalize();
+	const pendingRotationList = rotations.dirty || !Array.isArray(baseState?.pendingRotations)
+		? rotationList.filter((rotation) => rotation.status === "pending")
+		: baseState.pendingRotations;
+	const pendingInheritanceList = inheritanceRequests.dirty || !Array.isArray(baseState?.pendingInheritanceRequests)
+		? inheritanceRequestList.filter((request) => request.status === "pending")
+		: baseState.pendingInheritanceRequests;
+	const activeActivationList = !activations.dirty && Array.isArray(baseState?.activeActivations)
+		? baseState.activeActivations
+		: activeActivationsExact
+			? (activeActivations ?? baseState.activeActivations)
+			: activationList.filter((activation) => activation.status === "active");
 	return {
 		projectKey: runtime.projectKey,
 		branchId: runtime.branchId ?? null,
 		branchName: runtime.branchName ?? null,
-		lifecycle, generation, checkpoints, headCheckpoint, forkedFrom, legacyMigration,
+		lifecycle, generation, checkpoints: checkpoints ?? [], headCheckpoint, forkedFrom, legacyMigration,
 		workspaceKey: runtime.workspaceKey,
 		workspaceRoot: runtime.workspaceRoot,
-		actors: [...actors.values()],
-		attachments: [...attachments.values()],
-		messages: [...messages.values()],
-		actions: [...actions.values()],
-		evidence: [...evidence.values()],
-		transitions,
-		handoffs: [...handoffs.values()],
-		activeTransition: transitions.at(-1) ?? null,
-		rejectedStates,
+		actors: actors.finalize(),
+		attachments: attachmentsMap ? [...attachmentsMap.values()] : (baseState?.attachments ?? []),
+		messages: messages.finalize(),
+		actions: actions.finalize(),
+		evidence: evidence.finalize(),
+		transitions: transitionList,
+		handoffs: handoffs.finalize(),
+		activeTransition: transitionList.at(-1) ?? null,
+		rejectedStates: rejectedStates ?? [],
 		rotations: rotationList,
-		pendingRotations: rotationList.filter((rotation) => rotation.status === "pending"),
+		pendingRotations: pendingRotationList,
 		inheritanceRequests: inheritanceRequestList,
-		pendingInheritanceRequests: inheritanceRequestList.filter((request) => request.status === "pending"),
+		pendingInheritanceRequests: pendingInheritanceList,
 		activations: activationList,
-		activeActivations: activationList.filter((activation) => activation.status === "active"),
-		workstreams: [...workstreams.values()],
+		activeActivations: activeActivationList,
+		workstreams: workstreams.finalize(),
 		projectState,
 		projectBrief,
 		revision,
@@ -904,7 +1383,7 @@ const ACTOR_VOLATILE_FIELDS = ["label", "model", "thinking"];
 export async function ensureRuntimeActor(runtime, actor) {
 	validateActorId(actor.id);
 	const snapshot = await readRuntimeSnapshot(runtime);
-	const current = snapshot.actors.find((candidate) => candidate.id === actor.id);
+	const current = findCollectionItem(snapshot.actors, "id", actor.id);
 	const next = {
 		id: actor.id,
 		kind: actor.kind ?? "agent",
@@ -1080,7 +1559,7 @@ export async function startRuntimeActorActivation(runtime, actorId, input) {
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const snapshot = await readRuntimeSnapshot(runtime);
-		const existing = snapshot.activations.find((activation) => activation.id === id);
+		const existing = findCollectionItem(snapshot.activations, "id", id);
 		if (existing) return existing;
 		const attachment = runtimeActorAttachment(snapshot, actorId, input.sessionId);
 		if (!attachment || (input.attachmentEpoch && attachment.epoch !== input.attachmentEpoch)) {
@@ -1312,7 +1791,7 @@ export async function upsertRuntimeWorkstream(runtime, input = {}) {
 			attachmentEpoch: attachment.epoch ?? null,
 		};
 		const eventId = input.eventId ?? `workstream-upsert:${id}:${snapshot.ledgerEventCount}:${shortHash(JSON.stringify(data), 12)}`;
-		const existing = (await readRuntimeEvents(runtime)).find((candidate) => candidate.id === eventId);
+		const existing = await findRuntimeEventById(runtime, eventId);
 		if (existing) {
 			return {
 				status: "existing",
@@ -1399,7 +1878,7 @@ export async function commitWorkstreamMemory(runtime, input = {}) {
 			?? (entryId
 				? `workstream-compacted:${workstreamId}:${sessionId}:${entryId}`
 				: `workstream-compacted:${workstreamId}:${snapshot.ledgerEventCount}:${shortHash(JSON.stringify(data), 12)}`);
-		const existing = (await readRuntimeEvents(runtime)).find((candidate) => candidate.id === eventId);
+		const existing = await findRuntimeEventById(runtime, eventId);
 		if (existing) {
 			return {
 				status: "existing",
@@ -1518,7 +1997,7 @@ export async function createRuntimeMessage(runtime, input) {
 	if (!body) throw new Error("Runtime message body is required");
 	if (body.length > MAX_MESSAGE_LENGTH) throw new Error(`Runtime message body must be at most ${MAX_MESSAGE_LENGTH} characters`);
 	const snapshot = await readRuntimeSnapshot(runtime);
-	if (runtimeActorRetired(snapshot.actors.find((actor) => actor.id === to))) throw new Error("Actor is retired; start a new Actor");
+	if (runtimeActorRetired(findCollectionItem(snapshot.actors, "id", to))) throw new Error("Actor is retired; start a new Actor");
 	const rawWorkstreamId = input.workstreamId ?? input.metadata?.workstreamId ?? null;
 	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
 	const message = {
@@ -1539,7 +2018,7 @@ export async function createRuntimeMessage(runtime, input) {
 		trackRef: input.trackRef ?? runtimeResearchTrack(snapshot).ref,
 		...(workstreamId ? { workstreamId } : {}),
 	};
-	const existing = snapshot.messages.find((candidate) => candidate.id === id);
+	const existing = findCollectionItem(snapshot.messages, "id", id);
 	if (existing) return existing;
 	await appendRuntimeEvent(runtime, "message.queued", message, { id: `message:${id}:queued` });
 	return { ...message, status: "queued" };
@@ -1554,31 +2033,366 @@ export async function settleRuntimeMessage(runtime, messageId, status, details =
 	return { messageId, status, ...details };
 }
 
-// Clear the Leader inbox, not history or worker requests. Reuse existing
-// superseded events so older readers also honor dismissal; append once.
-export async function clearRuntimeMailbox(runtime, details) {
+export async function settleRuntimeMessages(runtime, items = []) {
+	if (!Array.isArray(items) || !items.length) return [];
+	const prepared = items.map((item) => {
+		const messageId = validateMessageId(item?.messageId);
+		const status = String(item?.status ?? "");
+		if (!MESSAGE_STATES.has(status)) throw new Error(`Unsupported Runtime message state: ${status}`);
+		const details = item?.details && typeof item.details === "object" ? item.details : {};
+		const event = prepareRuntimeEvent(runtime, `message.${status}`, { messageId, ...details }, {
+			id: `message:${messageId}:${status}:${details.attachmentEpoch ?? details.sessionId ?? details.actorId ?? "runtime"}`,
+		});
+		return { messageId, status, details, event };
+	});
+	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
+	return await withRuntimeLedgerLock(runtime, async () => {
+		await repairRuntimeLedgerTail(runtime);
+		const base = await cachedRuntimeSnapshots(runtime);
+		const seen = snapshotSeenIds.get(base);
+		const batchSeen = new Set();
+		const toWrite = [];
+		for (const entry of prepared) {
+			const id = entry.event.id;
+			if (batchSeen.has(id)) continue;
+			if (seen) {
+				if (seen.has(id)) continue;
+			} else if (await findRuntimeEventById(runtime, id)) {
+				continue;
+			}
+			batchSeen.add(id);
+			toWrite.push(entry.event);
+		}
+		await writeRuntimeEvents(runtime, toWrite);
+		return prepared.map(({ messageId, status, details }) => ({ messageId, status, ...details }));
+	});
+}
+
+function inferRuntimeMessageBackend(message) {
+	const metaBackend = String(message?.metadata?.backend ?? "").trim().toLowerCase();
+	if (metaBackend) return metaBackend;
+	const jobId = String(message?.metadata?.jobId ?? "").trim().toLowerCase();
+	if (jobId.startsWith("codex-")) return "codex";
+	if (jobId.startsWith("pi-")) return "pi";
+	if (jobId.startsWith("antigravity-")) return "antigravity";
+	const from = String(message?.from ?? "").trim().toLowerCase();
+	if (from.startsWith("codex:")) return "codex";
+	if (from.startsWith("pi:")) return "pi";
+	if (from.startsWith("antigravity:")) return "antigravity";
+	return null;
+}
+
+export function isRespondableRuntimeAsk(message) {
+	if (message?.type !== "ask") return false;
+	const requestId = String(message?.metadata?.requestId ?? "").trim();
+	if (!requestId) return false;
+	if (message?.metadata?.respondable === false) return false;
+	if (message?.metadata?.respondable === true) return true;
+	return inferRuntimeMessageBackend(message) === "codex";
+}
+
+function askDedupeKey(message) {
+	if (message?.type !== "ask") return null;
+	const from = String(message.from ?? "").trim();
+	if (!from) return null;
+	const jobId = String(message.metadata?.jobId ?? "").trim();
+	if (jobId) return `job:${from}\0${jobId}`;
+	const requestId = String(message.metadata?.requestId ?? "").trim();
+	if (requestId) {
+		const family = String(message.metadata?.requestKind ?? message.metadata?.kind ?? "request").trim();
+		return `req:${from}\0${family}`;
+	}
+	return null;
+}
+
+function buildActionLookup(actions) {
+	const actionById = new Map();
+	const latestActionByJobId = new Map();
+	for (const action of actions ?? []) {
+		if (!action?.id) continue;
+		actionById.set(action.id, action);
+		const externalId = String(action.externalId ?? "").trim();
+		if (externalId) latestActionByJobId.set(externalId, action);
+	}
+	return { actionById, latestActionByJobId };
+}
+
+function findMatchedAskAction(message, actionById, latestActionByJobId) {
+	const actionId = String(message?.metadata?.actionId ?? "").trim();
+	if (actionId && actionById.has(actionId)) return actionById.get(actionId);
+	const relatesTo = String(message?.relatesTo ?? "").trim();
+	if (relatesTo && actionById.has(relatesTo)) return actionById.get(relatesTo);
+	const jobId = String(message?.metadata?.jobId ?? "").trim();
+	if (jobId) {
+		return latestActionByJobId.get(jobId) ?? actionById.get(`action:${jobId}`) ?? null;
+	}
+	return null;
+}
+
+export async function reconcileStaleRuntimeMailbox(runtime, snapshot, options = {}) {
+	const currentSnapshot = snapshot ?? await readRuntimeSnapshot(runtime);
+	const targetTo = options.to === undefined ? RESEARCH_LEADER_ACTOR_ID : options.to;
+	const allMessages = currentSnapshot.messages ?? [];
+	const openEntries = [];
+	for (let index = 0; index < allMessages.length; index += 1) {
+		const message = allMessages[index];
+		if (message.status !== "queued" && message.status !== "delivered") continue;
+		if (targetTo && message.to !== targetTo) continue;
+		openEntries.push({ index, message });
+	}
+	if (!openEntries.length) {
+		return { snapshot: currentSnapshot, supersededIds: [], changed: false };
+	}
+
+	const actorById = new Map((currentSnapshot.actors ?? []).map((actor) => [actor.id, actor]));
+	const { actionById, latestActionByJobId } = buildActionLookup(currentSnapshot.actions);
+	const latestTerminalResultIdxByJobId = new Map();
+	const latestTerminalResultIdxByActorJob = new Map();
+	for (let index = 0; index < allMessages.length; index += 1) {
+		const message = allMessages[index];
+		if (message?.type !== "result") continue;
+		const status = message.metadata?.status;
+		if (status && !TERMINAL_ASK_ACTION_STATES.has(status)) continue;
+		const jobId = String(message.metadata?.jobId ?? "").trim();
+		if (jobId) {
+			latestTerminalResultIdxByJobId.set(jobId, index);
+			if (message.from) latestTerminalResultIdxByActorJob.set(`${message.from}\0${jobId}`, index);
+		}
+	}
+
+	const supersededReasonById = new Map();
+	const supersededOrder = [];
+	const markSuperseded = (message, reason) => {
+		if (!message?.id || supersededReasonById.has(message.id)) return;
+		supersededReasonById.set(message.id, reason);
+		supersededOrder.push(message);
+	};
+
+	const hasSessionScope = Boolean(options.forSessionId || options.forAttachmentEpoch);
+	for (const { index, message } of openEntries) {
+		// 1. Rewound branch generation
+		if (
+			Number.isFinite(message.generation)
+			&& Number.isFinite(currentSnapshot.generation)
+			&& message.generation < currentSnapshot.generation
+		) {
+			markSuperseded(message, "generation_rewound");
+			continue;
+		}
+		// 2. Retired sender actor
+		const senderActor = actorById.get(message.from);
+		if (senderActor?.retiredAt) {
+			const isPassiveNotify = message.type === "notify" && message.metadata?.kind !== "analysis_handoff";
+			if (message.type === "ask" || isPassiveNotify) {
+				markSuperseded(message, "actor_retired");
+				continue;
+			}
+		}
+		// 3. Open ask whose matched action is terminal or followed by a terminal result
+		if (message.type === "ask") {
+			const matchedAction = findMatchedAskAction(message, actionById, latestActionByJobId);
+			if (matchedAction && TERMINAL_ASK_ACTION_STATES.has(matchedAction.status)) {
+				markSuperseded(message, "action_terminal");
+				continue;
+			}
+			const jobId = String(message.metadata?.jobId ?? "").trim();
+			if (jobId) {
+				const latestJobResultIdx = latestTerminalResultIdxByJobId.get(jobId);
+				const latestActorJobResultIdx = message.from
+					? latestTerminalResultIdxByActorJob.get(`${message.from}\0${jobId}`)
+					: undefined;
+				if (
+					(latestJobResultIdx !== undefined && index < latestJobResultIdx)
+					|| (latestActorJobResultIdx !== undefined && index < latestActorJobResultIdx)
+				) {
+					markSuperseded(message, "job_terminal");
+					continue;
+				}
+			}
+			// 5. Cross-epoch delivered non-respondable ask
+			if (
+				!isRespondableRuntimeAsk(message)
+				&& message.status === "delivered"
+				&& hasSessionScope
+				&& (
+					(options.forSessionId && message.sessionId !== options.forSessionId)
+					|| (options.forAttachmentEpoch && message.attachmentEpoch !== options.forAttachmentEpoch)
+				)
+			) {
+				markSuperseded(message, "session_closed");
+				continue;
+			}
+		}
+	}
+
+	// 4. Multiple surviving open asks for the same (from, jobId) or same (from, request family)
+	const latestAskIndexByKey = new Map();
+	for (const { index, message } of openEntries) {
+		if (supersededReasonById.has(message.id)) continue;
+		const key = askDedupeKey(message);
+		if (key) latestAskIndexByKey.set(key, index);
+	}
+	for (const { index, message } of openEntries) {
+		if (supersededReasonById.has(message.id)) continue;
+		const key = askDedupeKey(message);
+		if (key && index < latestAskIndexByKey.get(key)) {
+			markSuperseded(message, "request_replaced");
+		}
+	}
+
+	// Live adapter check for surviving open asks with jobId + requestId
+	if (typeof options.resolveLiveJob === "function") {
+		const liveCache = new Map();
+		for (const { message } of openEntries) {
+			if (supersededReasonById.has(message.id)) continue;
+			if (message.type !== "ask") continue;
+			const jobId = String(message.metadata?.jobId ?? "").trim();
+			const requestId = String(message.metadata?.requestId ?? "").trim();
+			if (!jobId || !requestId) continue;
+			const backend = inferRuntimeMessageBackend(message);
+			const cacheKey = `${backend ?? ""}\0${jobId}`;
+			let check;
+			if (liveCache.has(cacheKey)) {
+				check = liveCache.get(cacheKey);
+			} else {
+				try {
+					check = await options.resolveLiveJob({ backend, jobId, message });
+				} catch {
+					check = { checked: false };
+				}
+				liveCache.set(cacheKey, check);
+			}
+			if (!check || check.checked !== true) continue;
+			if (check.live === false) {
+				markSuperseded(message, check.reason ?? "request_gone");
+				continue;
+			}
+			if (Object.hasOwn(check, "job")) {
+				const liveJob = check.job;
+				const liveRequestId = liveJob?.status === "input_required"
+					? String(liveJob.pendingRequest?.id ?? "").trim()
+					: "";
+				if (!liveJob || liveJob.status !== "input_required" || liveRequestId !== requestId) {
+					markSuperseded(message, check.reason ?? "request_gone");
+				}
+			}
+		}
+	}
+
+	if (!supersededOrder.length) {
+		return { snapshot: currentSnapshot, supersededIds: [], changed: false };
+	}
+
+	const settlements = supersededOrder.map((message) => ({
+		messageId: message.id,
+		status: "superseded",
+		details: {
+			...(options.actorId ? { actorId: options.actorId } : {}),
+			...(options.sessionId ? { sessionId: options.sessionId } : {}),
+			...(options.attachmentEpoch ? { attachmentEpoch: options.attachmentEpoch } : {}),
+			...(message.metadata?.jobId ? { jobId: message.metadata.jobId } : {}),
+			...(message.metadata?.requestId ? { requestId: message.metadata.requestId } : {}),
+			reason: supersededReasonById.get(message.id),
+		},
+	}));
+	await settleRuntimeMessages(runtime, settlements);
+	const freshSnapshot = await readRuntimeSnapshot(runtime);
+	return {
+		snapshot: freshSnapshot,
+		supersededIds: supersededOrder.map((message) => message.id),
+		changed: true,
+	};
+}
+
+export async function dismissRuntimeMailboxMessages(runtime, messageIds, options = {}) {
+	const currentSnapshot = options.snapshot ?? await readRuntimeSnapshot(runtime);
+	const ids = Array.isArray(messageIds)
+		? [...new Set(messageIds.map((id) => String(id ?? "").trim()).filter(Boolean))]
+		: [];
+	if (!ids.length) return { snapshot: currentSnapshot, dismissedIds: [] };
+	const targetTo = options.to;
+	const reason = options.reason ?? "dismissed_by_user";
+	const items = [];
+	const dismissedIds = [];
+	for (const id of ids) {
+		const message = findCollectionItem(currentSnapshot.messages, "id", id);
+		if (!message || (message.status !== "queued" && message.status !== "delivered")) continue;
+		if (targetTo && message.to !== targetTo) continue;
+		items.push({
+			messageId: message.id,
+			status: "superseded",
+			details: {
+				...(options.actorId ? { actorId: options.actorId } : {}),
+				...(options.sessionId ? { sessionId: options.sessionId } : {}),
+				...(options.attachmentEpoch ? { attachmentEpoch: options.attachmentEpoch } : {}),
+				reason,
+			},
+		});
+		dismissedIds.push(message.id);
+	}
+	if (!items.length) return { snapshot: currentSnapshot, dismissedIds: [] };
+	await settleRuntimeMessages(runtime, items);
+	const freshSnapshot = await readRuntimeSnapshot(runtime);
+	return { snapshot: freshSnapshot, dismissedIds };
+}
+
+// Clear the Leader inbox, not history or live worker requests (unless includeAllAsks).
+// Reuse existing superseded events so older readers also honor dismissal; append once.
+export async function clearRuntimeMailbox(runtime, options = {}) {
+	const details = options && typeof options === "object" ? options : {};
+	const reconcileResult = await reconcileStaleRuntimeMailbox(runtime, await readRuntimeSnapshot(runtime), {
+		to: RESEARCH_LEADER_ACTOR_ID,
+		forSessionId: details.sessionId,
+		forAttachmentEpoch: details.attachmentEpoch,
+		resolveLiveJob: details.resolveLiveJob,
+	});
 	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
 		await repairRuntimeLedgerTail(runtime);
 		const snapshot = await readRuntimeSnapshot(runtime);
-		const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, details.sessionId);
-		if (!details.sessionId || !attachment || (details.attachmentEpoch && attachment.epoch !== details.attachmentEpoch)) {
-			throw new RuntimeAttachmentChangedError(RESEARCH_LEADER_ACTOR_ID);
+		let attachment = null;
+		if (details.sessionId || details.requireAttachment) {
+			attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, details.sessionId);
+			if (!details.sessionId || !attachment || (details.attachmentEpoch && attachment.epoch !== details.attachmentEpoch)) {
+				throw new RuntimeAttachmentChangedError(RESEARCH_LEADER_ACTOR_ID);
+			}
 		}
 		const open = unconsumedRuntimeMessages(snapshot, { to: RESEARCH_LEADER_ACTOR_ID });
-		const messages = open.filter((message) => message.type !== "ask");
+		const actorById = new Map((snapshot.actors ?? []).map((actor) => [actor.id, actor]));
+		const { actionById, latestActionByJobId } = buildActionLookup(snapshot.actions);
+		const includeAllAsks = details.includeAllAsks === true;
+		const messages = includeAllAsks
+			? open
+			: open.filter((message) => {
+				if (message.type !== "ask") return true;
+				if (!isRespondableRuntimeAsk(message)) return true;
+				if (actorById.get(message.from)?.retiredAt) return true;
+				const matchedAction = findMatchedAskAction(message, actionById, latestActionByJobId);
+				if (matchedAction && TERMINAL_ASK_ACTION_STATES.has(matchedAction.status)) return true;
+				return false;
+			});
+		const eventScope = attachment?.epoch ?? details.sessionId ?? "mailbox-clear";
 		const events = messages.map((message) => prepareRuntimeEvent(runtime, "message.superseded", {
-			messageId: message.id, actorId: RESEARCH_LEADER_ACTOR_ID, sessionId: details.sessionId,
-			attachmentEpoch: attachment.epoch, reason: "mailbox_clear",
-		}, { id: `message:${message.id}:superseded:${attachment.epoch}` }));
-		if (events.length) await appendFile(runtime.ledgerPath, events.map((event) => JSON.stringify(event)).join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
-		return { cleared: messages.length, retainedRequests: open.length - messages.length };
+			messageId: message.id,
+			actorId: RESEARCH_LEADER_ACTOR_ID,
+			...(details.sessionId ? { sessionId: details.sessionId } : {}),
+			...(attachment?.epoch ? { attachmentEpoch: attachment.epoch } : {}),
+			reason: details.reason ?? "mailbox_clear",
+		}, { id: `message:${message.id}:superseded:${eventScope}` }));
+		await writeRuntimeEvents(runtime, events);
+		return {
+			cleared: messages.length,
+			reconciled: reconcileResult.supersededIds.length,
+			retainedRequests: open.length - messages.length,
+			dismissedIds: [...reconcileResult.supersededIds, ...messages.map((message) => message.id)],
+		};
 	});
 }
 
 export async function consumeRuntimeMessagesForAttachment(runtime, messageIds, details) {
 	const ids = [...new Set(messageIds.map((messageId) => validateMessageId(messageId)))];
 	validateActorId(details.actorId);
+	if (!ids.length) return [];
 	const sessionId = String(details.sessionId);
 	await mkdir(runtime.scopeDir ?? runtime.projectDir, { recursive: true, mode: 0o700 });
 	return await withRuntimeLedgerLock(runtime, async () => {
@@ -1588,20 +2402,21 @@ export async function consumeRuntimeMessagesForAttachment(runtime, messageIds, d
 		if (!attachment || (details.attachmentEpoch && attachment.epoch !== details.attachmentEpoch)) {
 			return ids.map((messageId) => ({ messageId, status: "stale_attachment", sessionId, attachmentEpoch: details.attachmentEpoch ?? null }));
 		}
-		const messages = new Map(snapshot.messages.map((message) => [message.id, message]));
 		const results = [];
+		const events = [];
 		for (const messageId of ids) {
-			const message = messages.get(messageId);
+			const message = findCollectionItem(snapshot.messages, "id", messageId);
 			if (!message || TERMINAL_MESSAGE_STATES.has(message.status)) {
 				results.push({ messageId, status: message?.status ?? "missing", sessionId, attachmentEpoch: attachment.epoch ?? null });
 				continue;
 			}
 			const data = { messageId, sessionId, actorId: details.actorId, attachmentEpoch: attachment.epoch ?? null };
-			await writeRuntimeEvent(runtime, prepareRuntimeEvent(runtime, "message.consumed", data, {
+			events.push(prepareRuntimeEvent(runtime, "message.consumed", data, {
 				id: `message:${messageId}:consumed:${attachment.epoch ?? sessionId}`,
 			}));
 			results.push({ ...data, status: "consumed" });
 		}
+		await writeRuntimeEvents(runtime, events);
 		return results;
 	});
 }
@@ -1627,29 +2442,52 @@ export function unconsumedRuntimeMessages(snapshot, options = {}) {
 	});
 }
 
-export async function reconcileCodexRuntimeAsks(runtime, job) {
-	const jobId = String(job?.id ?? "");
-	if (!jobId) return [];
-	const activeRequestId = job.status === "input_required" ? String(job.pendingRequest?.id ?? "") : "";
-	const snapshot = await readRuntimeSnapshot(runtime);
+export async function reconcileSubagentRuntimeAsks(runtime, job, options = {}) {
+	const jobId = String(job?.id ?? "").trim();
+	const actorId = String(job?.actorId ?? "").trim();
+	if (!jobId && !(options.matchActorId && actorId)) return [];
+	const targetTo = options.to === undefined ? RESEARCH_LEADER_ACTOR_ID : options.to;
+	const isNonRespondableInput = job?.status === "input_required"
+		&& (job?.pendingRequest?.deliveryMode === "notify" || job?.pendingRequest?.respondable === false);
+	const activeRequestId = job?.status === "input_required" && !isNonRespondableInput
+		? String(job?.pendingRequest?.id ?? "").trim()
+		: "";
+	const snapshot = options.snapshot ?? await readRuntimeSnapshot(runtime);
+	const items = [];
 	const superseded = [];
 	for (const message of snapshot.messages) {
 		if (
 			message.type !== "ask"
-			|| message.metadata?.jobId !== jobId
 			|| (message.status !== "queued" && message.status !== "delivered")
 		) continue;
-		const requestId = String(message.metadata?.requestId ?? message.relatesTo ?? "");
+		if (targetTo && message.to !== targetTo) continue;
+		const matchesJob = Boolean(jobId && message.metadata?.jobId === jobId);
+		const matchesActor = Boolean(options.matchActorId && actorId && message.from === actorId);
+		if (!matchesJob && !matchesActor) continue;
+		const requestId = String(message.metadata?.requestId ?? message.relatesTo ?? "").trim();
 		if (activeRequestId && requestId === activeRequestId) continue;
-		await settleRuntimeMessage(runtime, message.id, "superseded", {
-			jobId,
-			requestId: requestId || null,
-			reason: activeRequestId ? "codex_request_replaced" : `codex_job_${String(job.status ?? "not_waiting")}`,
+		const backend = String(job?.backend ?? inferRuntimeMessageBackend(message) ?? "subagent").toLowerCase();
+		const reason = options.reason ?? (
+			activeRequestId
+				? (backend === "codex" ? "codex_request_replaced" : "request_replaced")
+				: (backend === "codex" ? `codex_job_${String(job?.status ?? "not_waiting")}` : `subagent_job_${String(job?.status ?? "not_waiting")}`)
+		);
+		items.push({
+			messageId: message.id,
+			status: "superseded",
+			details: {
+				...(jobId ? { jobId } : (message.metadata?.jobId ? { jobId: message.metadata.jobId } : {})),
+				requestId: requestId || null,
+				reason,
+			},
 		});
 		superseded.push(message.id);
 	}
+	if (items.length) await settleRuntimeMessages(runtime, items);
 	return superseded;
 }
+
+export const reconcileCodexRuntimeAsks = reconcileSubagentRuntimeAsks;
 
 export async function requestRuntimeSessionRotation(runtime, input) {
 	const fromSessionId = boundedRuntimeText(input.fromSessionId, 200);
@@ -1732,14 +2570,43 @@ export async function settleRuntimeSessionInheritance(runtime, requestId, status
 	return { requestId, status, ...data };
 }
 
+function actionMatchesUpsert(existing, data) {
+	if (!existing) return false;
+	if (FINAL_ACTION_STATES.has(existing.status)) {
+		if (existing.status === data.status && existing.metadata?.externalRuns?.length && data.metadata?.externalRuns?.length) {
+			const settled = new Map(data.metadata.externalRuns.filter((run) => FINAL_ACTION_STATES.has(run.status)).map((run) => [run.id, run]));
+			const wouldUpdateRun = existing.metadata.externalRuns.some((run) => !FINAL_ACTION_STATES.has(run.status) && settled.has(run.id));
+			if (wouldUpdateRun) return false;
+		}
+		return true;
+	}
+	if (existing.status === "outcome_unknown" && !FINAL_ACTION_STATES.has(data.status)) {
+		return true;
+	}
+	return (
+		existing.kind === data.kind
+		&& (existing.actorId ?? null) === data.actorId
+		&& existing.status === data.status
+		&& (existing.label ?? null) === data.label
+		&& (existing.externalId ?? null) === data.externalId
+		&& existing.projectRevision === data.projectRevision
+		&& existing.trackRef === data.trackRef
+		&& existing.trackLabel === data.trackLabel
+		&& (existing.workstreamId ?? undefined) === (data.workstreamId ?? undefined)
+		&& deepEqualRuntimeValue(existing.metadata ?? {}, stripUndefinedProperties(data.metadata))
+	);
+}
+
 export async function upsertRuntimeAction(runtime, action) {
 	if (!action?.id) throw new Error("Runtime Action id is required");
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const track = runtimeResearchTrack(snapshot);
 	const rawWorkstreamId = action.workstreamId ?? action.metadata?.workstreamId ?? null;
 	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
+	const id = String(action.id);
+	const existing = findCollectionItem(snapshot.actions, "id", id);
 	const data = {
-		id: String(action.id),
+		id,
 		kind: action.kind ?? "delegation",
 		actorId: action.actorId ?? null,
 		status: action.status ?? "queued",
@@ -1748,13 +2615,16 @@ export async function upsertRuntimeAction(runtime, action) {
 		metadata: {
 			...action.metadata,
 			...(workstreamId ? { workstreamId } : {}),
-			generation: snapshot.actions.find(item => item.id === action.id)?.metadata?.generation ?? snapshot.generation,
+			generation: existing?.metadata?.generation ?? snapshot.generation,
 		},
 		projectRevision: Number.isInteger(action.projectRevision) ? action.projectRevision : snapshot.revision,
 		trackRef: action.trackRef ?? track.ref,
 		trackLabel: action.trackLabel ?? track.label,
 		...(workstreamId ? { workstreamId } : {}),
 	};
+	if (!runtime.legacySealed && snapshot.lifecycle !== "archived" && actionMatchesUpsert(existing, data)) {
+		return data;
+	}
 	await appendRuntimeEvent(runtime, "action.upsert", data, {
 		id: `action:${data.id}:${data.status}:${shortHash(JSON.stringify(data), 12)}`,
 	});
@@ -1885,8 +2755,15 @@ export async function registerCodexRuntimeJob(runtime, job) {
 	});
 }
 
-export async function recordSubagentRuntimeEvent(runtime, job) {
+export async function recordSubagentRuntimeEvent(runtime, job, options = {}) {
 	const actorId = await registerSubagentRuntimeJob(runtime, job);
+	// Always reconcile prior open asks when leaving input_required or replacing a pendingRequest.
+	if (job.status !== "input_required" || job.pendingRequest) {
+		await reconcileSubagentRuntimeAsks(runtime, { ...job, actorId }, {
+			reason: options.reason ?? (job.cancelledByShutdown ? "session_closed" : undefined),
+		});
+	}
+	if (options.suppressMailboxResult === true) return null;
 	// User-started discussions still update visible status/history, but must not
 	// enqueue a Leader result or input request merely because the turn settled.
 	if (job.reportToLeader === false) return null;
@@ -1905,20 +2782,53 @@ export async function recordSubagentRuntimeEvent(runtime, job) {
 	const modelCard = subagentModelCard(job, { messageId });
 	const rawWorkstreamId = job.workstreamId ?? job.metadata?.workstreamId ?? null;
 	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
+	const actionId = job.actionId ?? `action:${job.id}`;
+	const isNonRespondableInput = job.status === "input_required"
+		&& (job.pendingRequest?.deliveryMode === "notify" || job.pendingRequest?.respondable === false);
+	if (isNonRespondableInput) {
+		return await createRuntimeMessage(runtime, {
+			id: messageId,
+			type: "notify",
+			from: actorId,
+			to: RESEARCH_LEADER_ACTOR_ID,
+			body: modelCard,
+			relatesTo: actionId,
+			metadata: {
+				backend,
+				jobId: job.id,
+				actionId,
+				status: job.status,
+				stalled: false,
+				kind: "native_blocked",
+				respondable: false,
+				requestId: null,
+				requestKind: job.pendingRequest?.kind ?? "native_blocked",
+				secret: job.pendingRequest?.secret === true,
+				modelCardVersion: 1,
+				resultRef: `subagent:${job.id}`,
+				...(workstreamId ? { workstreamId } : {}),
+			},
+			projectRevision: job.projectRevision,
+			trackRef: job.researchTrackRef,
+			...(workstreamId ? { workstreamId } : {}),
+		});
+	}
 	return await createRuntimeMessage(runtime, {
 		id: messageId,
 		type: job.status === "input_required" ? "ask" : isStall ? "notify" : "result",
 		from: actorId,
 		to: RESEARCH_LEADER_ACTOR_ID,
 		body: modelCard,
-		relatesTo: job.pendingRequest?.id ?? job.actionId ?? `action:${job.id}`,
+		relatesTo: job.pendingRequest?.id ?? actionId,
 		metadata: {
 			backend,
 			jobId: job.id,
+			actionId,
 			status: job.status,
 			stalled: isStall,
 			requestId: job.pendingRequest?.id ?? null,
 			requestKind: job.pendingRequest?.kind ?? null,
+			...(typeof job.pendingRequest?.respondable === "boolean" ? { respondable: job.pendingRequest.respondable } : {}),
 			secret: job.pendingRequest?.secret === true,
 			modelCardVersion: 1,
 			resultRef: `subagent:${job.id}`,
@@ -1930,19 +2840,20 @@ export async function recordSubagentRuntimeEvent(runtime, job) {
 	});
 }
 
-export async function recordCodexRuntimeEvent(runtime, job) {
+export async function recordCodexRuntimeEvent(runtime, job, options = {}) {
 	return await recordSubagentRuntimeEvent(runtime, {
 		...job,
 		backend: "codex",
 		role: job.role ?? job.mode,
 		thinking: job.thinking ?? job.reasoningEffort,
-	});
+	}, options);
 }
 
 // A synchronous tool result is already a model delivery. Mark that exact turn
 // consumed for the current attachment so the mailbox does not repeat it later.
 export async function acknowledgeDirectSubagentTerminalResult({ runtime, job, sessionId, attachmentEpoch }) {
 	if (!["completed", "failed", "cancelled", "outcome_unknown"].includes(job.status)) return null;
+	await reconcileSubagentRuntimeAsks(runtime, job);
 	const message = await recordSubagentRuntimeEvent(runtime, job);
 	if (!message) return null;
 	return (await consumeRuntimeMessagesForAttachment(runtime, [message.id], {

@@ -5,6 +5,16 @@ const route = (from, to) => [from, to].filter(Boolean).map(actorName).join(" →
 const firstLine = value => String(value || "").trim().split(/\r?\n/)[0];
 const field = (text, key) => text.match(new RegExp("(?:^|\\n)" + key + ":\\s*([^\\n]+)"))?.[1]?.trim();
 
+function parseActorId(from, text = "") {
+  const cleaned = String(from || "").replace(/\s+\[[^\]]+\]\s*$/, "").trim();
+  const paren = cleaned.match(/\(([a-z][a-z0-9._:-]+)\)\s*$/);
+  if (paren) return paren[1];
+  const bodyActor = field(text, "Actor");
+  const bodyParen = bodyActor?.match(/\(([a-z][a-z0-9._:-]+)\)\s*$/);
+  if (bodyParen) return bodyParen[1];
+  return cleaned || bodyActor || undefined;
+}
+
 function event(kind, title, body, summary, key) {
   return { kind, label: names[kind], title, body: body || "", summary: firstLine(summary || body || title), key };
 }
@@ -15,9 +25,26 @@ function mailbox(meta, text) {
   if (!["ask","reply","steer","result"].includes(type) && type !== "notify") return;
   if (type === "notify" && purpose !== "analysis_handoff" && purpose !== "research_discussion" &&
       (purpose === "progress" || /^RUNTIME (STATUS|PROGRESS)/.test(text))) return;
-  const summary = field(text, "Result") || field(text, "Question") || field(text, "Content") || field(text, "Summary");
+  const summary =
+    field(text, "Result") ||
+    field(text, "Question") ||
+    field(text, "Content") ||
+    field(text, "Summary") ||
+    field(text, "Reason") ||
+    field(text, "Error") ||
+    field(text, "Request");
   const body = meta.secret ? "Protected request" : text;
-  return {...event(kind, route(meta.from, meta.to), body, meta.secret ? body : summary, meta.messageId && "mail:" + meta.messageId), from:meta.from, to:meta.to, messageType:type, status:meta.status, jobId:meta.jobId || field(text,"Job")?.replace(/\.$/,"")};
+  const actorId = meta.actorId || parseActorId(meta.from, text);
+  return {
+    ...event(kind, route(meta.from, meta.to), body, meta.secret ? body : summary, meta.messageId && "mail:" + meta.messageId),
+    from: meta.from,
+    to: meta.to,
+    messageId: meta.messageId || undefined,
+    actorId,
+    messageType: type,
+    status: meta.status,
+    jobId: meta.jobId || field(text,"Job")?.replace(/\.$/,""),
+  };
 }
 
 function toolEvent(row, actor) {
@@ -46,14 +73,32 @@ function toolEvent(row, actor) {
 // Old Hosts deliver digest summaries as numbered, indented sections with explicit receipt IDs.
 function digestRows(row) {
   const sections = [...row.text.matchAll(/^\d+\. \[([^\n\]]+)\] ([^\n]+)\n((?:   [^\n]*(?:\n|$)|\n)*)/gm)];
-  if (!sections.length || sections.length !== row.mail.messageIds?.length) return [row];
+  const expectedIds = row.mail?.messageIds || row.details?.messageIds;
+  if (!sections.length || sections.length !== expectedIds?.length) return [row];
   return sections.map(([raw,tags,from,body], i) => {
     const [type,kind] = tags.split(" | ")[0].split("/");
-    const id = tags.match(/(?:^| \| )msg=([^|\s]+)/)?.[1];
-    const meta = {type,kind,from,to:row.mail.to,messageId:id,jobId:tags.match(/(?:^| \| )job=([^|\s]+)/)?.[1]};
+    const id = tags.match(/(?:^| \| )msg=([^|\s]+)/)?.[1] || expectedIds[i];
     const text = body.replace(/^   /gm,"").trim();
-    const card = id === row.mail.messageIds[i] && mailbox(meta,text);
-    return {...row, id: row.id + "-" + i, text:card ? text : raw, mail:null, event:card};
+    const actorId = parseActorId(from, text);
+    const meta = {
+      type,
+      kind,
+      from,
+      actorId,
+      to: row.mail?.to ?? row.details?.to,
+      messageId: id,
+      jobId: tags.match(/(?:^| \| )job=([^|\s]+)/)?.[1],
+    };
+    const card = id === expectedIds[i] && mailbox(meta,text);
+    return {
+      ...row,
+      id: row.id + "-" + i,
+      text: card ? text : raw,
+      mail: null,
+      messageId: id,
+      actorId,
+      event: card,
+    };
   });
 }
 
@@ -62,7 +107,8 @@ const normalize = value => String(value || "").replace(/\s+/g, " ").trim();
 export function researchEventRows(rows, actor) {
   const output = [], seen = new Map();
   for (const original of rows) {
-    for (const row of original.mail?.type === "digest" ? digestRows(original) : [original]) {
+    const isDigest = original.mail?.type === "digest" || original.details?.type === "digest";
+    for (const row of isDigest ? digestRows(original) : [original]) {
       if (row.kind === "user" && row.mail?.from === "user") {
         // Keep the receipt identity and delivery state on the ordinary outgoing bubble.
         output.push({...row, label:row.label?.split(" · ").at(-1), text:row.mail.secret ? "Protected request" : row.text});
@@ -78,16 +124,46 @@ export function researchEventRows(rows, actor) {
         const previous = output[index].event;
         const full = card.body.length > previous.body.length ? card : previous;
         const receipt = card.from ? card : previous.from ? previous : null;
-        output[index] = {...output[index], event:receipt ? {...full, from:receipt.from, to:receipt.to,
-          messageType:receipt.messageType, status:receipt.status} : full, rowVersion:undefined};
+        const mergedEvent = receipt
+          ? {
+              ...full,
+              from: receipt.from,
+              to: receipt.to,
+              messageId: receipt.messageId || full.messageId,
+              actorId: receipt.actorId || full.actorId,
+              messageType: receipt.messageType,
+              status: receipt.status,
+            }
+          : full;
+        const mergedVersion = [
+          output[index].rowVersion || output[index].id || "",
+          row.rowVersion || row.id || "",
+          mergedEvent.body?.length || 0,
+          mergedEvent.status || "",
+          mergedEvent.messageType || "",
+        ].join("+");
+        output[index] = {
+          ...output[index],
+          event: mergedEvent,
+          rowVersion: mergedVersion,
+        };
         continue;
       }
       for (const key of keys) seen.set(key, output.length);
       output.push({...row, kind:"research-event", event:card});
       if (card.kind === "dispatch" && row.eventJob && typeof row.eventResult === "string" &&
           ["completed","failed","cancelled"].includes(row.eventStatus)) {
-        output.push({...row, id:(row.id || row.toolCallId) + "-result", kind:"research-event",
-          event:{...event("result", route(row.eventActor || row.args?.role,actor),row.eventResult), jobId:row.eventJob, lookup:true}});
+        output.push({
+          ...row,
+          id: (row.id || row.toolCallId) + "-result",
+          rowVersion: row.rowVersion ? row.rowVersion + "+result" : row.rowVersion,
+          kind: "research-event",
+          event: {
+            ...event("result", route(row.eventActor || row.args?.role, actor), row.eventResult),
+            jobId: row.eventJob,
+            lookup: true,
+          },
+        });
       }
     }
   }
@@ -101,20 +177,41 @@ export function researchEventRows(rows, actor) {
     return true;
   });
   // Compare only within a turn, after merging lookup, digest and mailbox copies.
-  let lastAnswer = "";
+  let lastAnswerRaw = "",
+    lastAnswerNorm = "";
   return unique.flatMap(row => {
-    if (row.kind === "user") lastAnswer = "";
-    if (row.kind === "assistant") lastAnswer = normalize(row.text);
+    if (row.kind === "user") {
+      lastAnswerRaw = "";
+      lastAnswerNorm = "";
+    }
+    if (row.kind === "assistant") {
+      lastAnswerRaw = row.text || "";
+      lastAnswerNorm = null;
+    }
     const card = row.event;
     if (card?.kind !== "result" || card.lookup || row.isError) return [row];
+    if (lastAnswerNorm === null) lastAnswerNorm = normalize(lastAnswerRaw);
     const body = normalize(card.body);
-    const duplicate = body && (lastAnswer === body || lastAnswer.startsWith(body + " Outcome:"));
+    const duplicate = body && (lastAnswerNorm === body || lastAnswerNorm.startsWith(body + " Outcome:"));
     if (!duplicate && !card.terminal) return [row];
-    const receipt = {...row, id:"receipt-" + (row.id || card.jobId || row.timestamp),
-      event:{...card, receipt:true}};
+    const receipt = {
+      ...row,
+      id: "receipt-" + (row.id || card.jobId || row.timestamp),
+      rowVersion: row.rowVersion ? row.rowVersion + "+receipt" : row.rowVersion,
+      event: { ...card, receipt: true },
+    };
     if (duplicate) return [receipt];
-    lastAnswer = body;
-    return [{...row, kind:"assistant", event:undefined}, receipt];
+    lastAnswerRaw = card.body || "";
+    lastAnswerNorm = body;
+    return [
+      {
+        ...row,
+        kind: "assistant",
+        event: undefined,
+        rowVersion: row.rowVersion ? row.rowVersion + "+assistant" : row.rowVersion,
+      },
+      receipt,
+    ];
   });
 }
 

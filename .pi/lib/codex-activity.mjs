@@ -17,6 +17,13 @@ function compactWhitespace(value) {
 	return String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
+export function hasSensitiveCodexText(value) {
+	const text = String(value ?? "");
+	if (!text) return false;
+	if (SENSITIVE_TEXT.test(text)) return true;
+	return /[\r\n\t]/.test(text) && SENSITIVE_TEXT.test(compactWhitespace(text));
+}
+
 export function sanitizeCodexActivityText(value, max = 400, protectedLabel = "[protected]") {
 	const text = compactWhitespace(value);
 	if (!text) return "";
@@ -269,7 +276,7 @@ export function compactCodexAuditEvent(message, options = {}) {
  */
 export function projectCodexActivityUpdate(message, options = {}) {
 	if (message?.method !== "item/started" && message?.method !== "item/completed") return null;
-	const record = compactCodexAuditEvent(message, options);
+	const record = Object.hasOwn(options, "record") ? options.record : compactCodexAuditEvent(message, options);
 	if (!record?.summary || !record?.category) return null;
 	if (record.category === "assistant") return null; // Visible text is not a job-state transition.
 	const at = record.timestamp ?? options.timestamp ?? now();
@@ -365,12 +372,14 @@ export class CodexActivityCursor {
 				this.decoder = new StringDecoder("utf8"); this.skippingLine = false;
 			}
 			this.identity = identity;
-			if (!this.initialized) {
+			const isInitial = !this.initialized;
+			if (isInitial) {
 				this.offset = Math.max(0, stat.size - this.initialBytes);
 				this.skippingLine = this.offset > 0;
 				this.initialized = true;
 			}
-			let remaining = Math.min(stat.size - this.offset, this.pollBytes);
+			const maxReadBytes = isInitial ? Math.max(this.pollBytes, this.initialBytes) : this.pollBytes;
+			let remaining = Math.min(stat.size - this.offset, maxReadBytes);
 			const buffer = Buffer.allocUnsafe(Math.min(this.chunkBytes, Math.max(0, remaining)));
 			while (remaining > 0) {
 				const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, remaining), this.offset);

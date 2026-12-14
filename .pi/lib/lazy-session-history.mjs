@@ -31,7 +31,7 @@ export function indexSessionHistory(path, { cacheBytes = runtimeMemoryPolicy().s
 	const fd = openSync(path, "r");
 	const initial = fstatSync(fd);
 	const entries = [], cache = new Map();
-	let bytes = 0, offset = 0, carry = Buffer.alloc(0), loads = 0, header;
+	let bytes = 0, loads = 0, header;
 	const load = (start, length, basic) => {
 		if (cache.has(start)) { const hit = cache.get(start); cache.delete(start); cache.set(start, hit); return hit.value; }
 		const input = openSync(path, "r");
@@ -64,17 +64,43 @@ export function indexSessionHistory(path, { cacheBytes = runtimeMemoryPolicy().s
 		entries.push(createIndexedEntry({ basic, keys: Object.keys(value), messageKeys: message && Object.keys(message), messageMetadata, length: buffer.length, start }, load));
 	};
 	try {
+		// Core repairs unterminated tails when opening normal history. Pre-check
+		// the final byte so an unterminated file falls back immediately without
+		// scanning and parsing the entire transcript.
+		if (initial.size === 0) return null;
+		const tail = Buffer.allocUnsafe(1);
+		if (readSync(fd, tail, 0, 1, initial.size - 1) !== 1 || tail[0] !== 0x0a) return null;
+
 		const chunk = Buffer.allocUnsafe(64 * 1024);
+		let filePos = 0;
+		let carryChunks = [];
+		let carryLength = 0;
+		let lineStart = 0;
 		let count;
-		while ((count = readSync(fd, chunk, 0, chunk.length, null))) {
-			const input = carry.length ? Buffer.concat([carry, chunk.subarray(0, count)]) : chunk.subarray(0, count);
+		while ((count = readSync(fd, chunk, 0, chunk.length, filePos)) > 0) {
+			const view = chunk.subarray(0, count);
 			let begin = 0, end;
-			while ((end = input.indexOf(10, begin)) >= 0) { line(input.subarray(begin, end), offset + begin); begin = end + 1; }
-			carry = Buffer.from(input.subarray(begin)); offset += begin;
+			while ((end = view.indexOf(0x0a, begin)) >= 0) {
+				if (carryLength > 0) {
+					if (end > begin) carryChunks.push(view.subarray(begin, end));
+					const fullLine = Buffer.concat(carryChunks, carryLength + (end - begin));
+					carryChunks = [];
+					carryLength = 0;
+					line(fullLine, lineStart);
+				} else {
+					line(view.subarray(begin, end), filePos + begin);
+				}
+				begin = end + 1;
+				lineStart = filePos + begin;
+			}
+			if (begin < count) {
+				const remainder = Buffer.from(view.subarray(begin));
+				carryChunks.push(remainder);
+				carryLength += remainder.length;
+			}
+			filePos += count;
 		}
-		// Core repairs unterminated tails when opening normal history. Keep that
-		// behavior on its eager path rather than silently changing this file.
-		if (carry.length) return null;
+		if (carryLength > 0) return null;
 	} finally { closeSync(fd); }
 	if (header?.type !== "session" || header.version !== 3) return null;
 	return { entries, stats: () => ({ cachedBytes: bytes, cachedEntries: cache.size, loads, indexedEntries: entries.length }), clear() { cache.clear(); bytes = 0; } };

@@ -163,20 +163,34 @@ function resultCard(job, messageId) {
 function requestCard(job, messageId) {
 	const pending = job?.pendingRequest && typeof job.pendingRequest === "object" ? job.pendingRequest : {};
 	const requestId = line(pending.id) || "unknown";
+	const questionText = block(pending.question)
+		|| block(pending.summary)
+		|| block(pending.reason)
+		|| block(pending.title)
+		|| "Pending subagent request";
+	const backend = String(job?.backend ?? "").trim().toLowerCase();
+	const isNonRespondable = pending.respondable === false
+		|| pending.deliveryMode === "notify"
+		|| (Boolean(backend) && backend !== "codex" && pending.respondable !== true);
 	const lines = [
 		"RUNTIME REQUEST",
 		...traceLines(job, messageId),
 		`Request: ${requestId}.`,
 		`Type: ${line(pending.kind) || "decision"}.`,
-		pending.question ? `Question: ${block(pending.question)}` : undefined,
+		`Question: ${questionText}`,
 		pending.whyBlocking ? `Reason: ${block(pending.whyBlocking)}` : undefined,
 	].filter(Boolean);
 	addSelected(lines, "Options", pending.options, 6, "Read resultSection=request for the complete request.");
-	if (pending.secret) {
+	if (pending.kind === "host_capability") {
+		lines.push("Required action: Use the host approval dialog in the attached TUI.");
+	} else if (isNonRespondable) {
+		if (pending.secret) {
+			lines.push("Action: Configure the secret outside Research Pi. Do not put the secret in a message.");
+		}
+		lines.push("Action: Local terminal confirmation may be waiting in /watch; do not call subagent action=respond (only Codex supports respond).");
+	} else if (pending.secret) {
 		lines.push("Required action: Configure the secret outside Research Pi. Do not put the secret in a message.");
 		lines.push(`After configuration, send only a confirmation with subagent action=respond, jobId=${line(job.id)}, and requestId=${requestId}.`);
-	} else if (pending.kind === "host_capability") {
-		lines.push("Required action: Use the host approval dialog in the attached TUI.");
 	} else if (pending.audience === "user") {
 		lines.push("Required action: Ask the user for this decision. Do not choose for the user.");
 		lines.push(`Then call subagent with action=respond, jobId=${line(job.id)}, and requestId=${requestId}.`);
@@ -271,7 +285,8 @@ export function subagentResultSection(job, section = "summary") {
 		else {
 			lines.push(`Request: ${line(pending.id) || "unknown"}.`);
 			lines.push(`Type: ${line(pending.kind) || "decision"}.`);
-			if (pending.question) lines.push(`Question: ${block(pending.question)}`);
+			const questionText = block(pending.question) || block(pending.summary) || block(pending.reason) || block(pending.title);
+			if (questionText) lines.push(`Question: ${questionText}`);
 			if (pending.whyBlocking) lines.push(`Reason: ${block(pending.whyBlocking)}`);
 			lines.push("Options:");
 			renderSectionItems(lines, pending.options, "No option was recorded.");
@@ -448,7 +463,9 @@ export function formatLeaderMailboxDigest(messages = [], options = {}) {
 		const provenanceSuffix = provenance.length ? ` [${provenance.join(", ")}]` : "";
 		lines.push(`${index + 1}. [${tags.join(" | ")}] ${actorName}${provenanceSuffix}`);
 		if (type === "ask" || status === "outcome_unknown") {
-			hasBlockingOrReconcile = true;
+			if ((type === "ask" && metadata.respondable !== false) || status === "outcome_unknown") {
+				hasBlockingOrReconcile = true;
+			}
 			const cardText = fullRuntimeMessageCard(message) || "No content.";
 			for (const cardLine of cardText.split("\n")) {
 				lines.push(cardLine ? `   ${cardLine}` : "");
@@ -457,8 +474,12 @@ export function formatLeaderMailboxDigest(messages = [], options = {}) {
 			lines.push(`   ${summarizeMailboxMessageBody(message)}`);
 		}
 	}
-	lines.push(hasBlockingOrReconcile
-		? "No acknowledgement is required for results or notifications. Follow the exact required action on each open request or reconciliation card above."
-		: "No acknowledgement is required. Act only on information relevant to the current task.");
+	if (options?.background === true) {
+		lines.push("Background mailbox updates attached for awareness; prioritize the user's current request unless a live blocking request requires action.");
+	} else {
+		lines.push(hasBlockingOrReconcile
+			? "No acknowledgement is required for results or notifications. Follow the exact required action on each open request or reconciliation card above."
+			: "No acknowledgement is required. Act only on information relevant to the current task.");
+	}
 	return lines.join("\n");
 }

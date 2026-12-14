@@ -151,6 +151,7 @@ export function mountArtifactDrawer(
   const selected = new Set();
   const thumbnailUrls = new Set();
   let request = 0;
+  let lastMediaSignature = null;
 
   for (const [kind, label] of Object.entries({worktree: "Files", chat: "In chat", image: "Images", video: "Videos"})) {
     const tab = element("button", label);
@@ -184,10 +185,28 @@ export function mountArtifactDrawer(
     return "";
   }
 
-  function renderMedia() {
+  function renderMedia(force = false) {
+    const visible = items.filter(item => item.kind === activeKind);
+    const sig =
+      activeKind +
+      "\0" +
+      visible
+        .map((item) => {
+          const key = artifactKey(item);
+          return [
+            key,
+            item.label || "",
+            item.url || "",
+            item.path || "",
+            item.element && imageBlob(item.element) ? "1" : "0",
+            selected.has(key) ? "1" : "0",
+          ].join("\x1f");
+        })
+        .join("\0");
+    if (!force && sig === lastMediaSignature) return;
+    lastMediaSignature = sig;
     clearThumbs();
     grid.replaceChildren();
-    const visible = items.filter(item => item.kind === activeKind);
     for (const item of visible) {
       const key = artifactKey(item);
       const card = documentRoot.createElement("article");
@@ -253,10 +272,39 @@ export function mountArtifactDrawer(
     cancelAnimationFrame(redraw);
     redraw = 0;
   }
-  const observer = new MutationObserver(() => {
+  function hasMediaNode(nodes) {
+    for (const node of nodes) {
+      if (node.nodeType !== 1) continue;
+      if (
+        node.matches?.("img, video, a[data-project-file]") ||
+        node.querySelector?.("img, video, a[data-project-file]")
+      )
+        return true;
+    }
+    return false;
+  }
+  function hasElementNode(nodes) {
+    for (const node of nodes) {
+      if (node.nodeType === 1) return true;
+    }
+    return false;
+  }
+  const observer = new MutationObserver((mutations) => {
     if (redraw || panel.hidden || grid.hidden) return;
+    const relevant = mutations.some((m) => {
+      const target = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
+      if (target?.closest?.("#stream")) {
+        return hasMediaNode(m.addedNodes) || hasMediaNode(m.removedNodes);
+      }
+      if (m.type === "childList" && !target?.closest?.("a[data-project-file]")) {
+        return hasElementNode(m.addedNodes) || hasElementNode(m.removedNodes);
+      }
+      return true;
+    });
+    if (!relevant) return;
     redraw = requestAnimationFrame(() => {
       redraw = 0;
+      if (panel.hidden || grid.hidden) return;
       items = mergeArtifacts(currentArtifacts(root), historical);
       renderMedia();
     });
@@ -265,6 +313,7 @@ export function mountArtifactDrawer(
   async function show(kind) {
     const turn = ++request;
     activeKind = kind;
+    lastMediaSignature = null;
     stopWatching();
     tree.suspend();
     refresh.title = "Refresh files";
@@ -326,6 +375,7 @@ export function mountArtifactDrawer(
     stopWatching();
     tree.clear();
     clearThumbs();
+    lastMediaSignature = null;
     grid.replaceChildren();
     grid.removeAttribute("aria-busy");
     items = [];
@@ -336,6 +386,17 @@ export function mountArtifactDrawer(
     surface.classList.remove("files-open");
     button.setAttribute("aria-expanded", "false");
     if (restoreFocus) button.focus();
+  }
+  function resetSession() {
+    request++;
+    historyRead = undefined;
+    historical = [];
+    items = [];
+    selected.clear();
+    lastMediaSignature = null;
+    if (!panel.hidden && activeKind !== "worktree") {
+      void show(activeKind);
+    }
   }
   changed.onclick = () => {
     changesOnly = !changesOnly;
@@ -376,6 +437,7 @@ export function mountArtifactDrawer(
       if (panel.hidden) open();
       else show("worktree");
     },
+    resetSession,
     close: hide,
     dispose() {
       hide();

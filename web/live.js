@@ -1,6 +1,7 @@
 import { copyToClipboard } from "./clipboard.js";
 import { mountResearchCards } from "./research-cards.js";
 import { mountFeedNav } from "./feed-nav.js";
+import { mountWatchTimes } from "./watch-times.js";
 import { starterCards, takeStarter } from "./starter-cards.js";
 import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./status.js";
 import { mountIcons, actionIcon, agentIcon, icon, iconLabel } from "./icons.js";
@@ -9,7 +10,7 @@ import { disposeCodeBlocks } from "./code-blocks.js";
 import { setText, waitFor } from "./ui.js";
 import { messages } from "./feed-rows.js";
 import { adoptPaneStyles } from "./pane-styles.js";
-import { createFeedRenderer } from "./feed-render.js";
+import { createFeedRenderer, syncMailboxCardStates } from "./feed-render.js";
 import { releaseImages } from "./image-data.js";
 import { createStreamView } from "./stream-view.js";
 import { composeMessage, hasDraft } from "./drafts.js";
@@ -55,6 +56,7 @@ export function mountConversation(
   const refreshNav = mountFeedNav(scroll, feed, signal, () => {
     if (following) scroll.scrollTop = scroll.scrollHeight;
   });
+  const setWatches = mountWatchTimes(root, { actorId, actorLabel, poller, signal });
   const storageKey =
     paneId === "main" ? "rpi-live-v1" : "rpi-live-pane-" + paneId;
   const composer = $("#composer");
@@ -187,6 +189,7 @@ export function mountConversation(
     catalogSession = null;
   const liveTools = new Map();
   let pendingToolPaint = false;
+  let toolRenderFrame = 0;
   let transcriptVersion = "",
     renderedCount = 0,
     rendered = new Map(),
@@ -199,12 +202,16 @@ export function mountConversation(
     hostRevision = 0,
     emptySessionDraft = null,
     dirty = false;
+  const workingPollId = paneId + ":working";
   let commandUI,
     mentionUI,
     scopeSignature = "",
     deliveryMode = "followUp",
+    lastQueue = null,
+    runtimeMailbox = { mailboxStates: {}, retiredActorIds: [], pendingMailbox: [] },
+    clearingQueue = false,
     workingSince = 0,
-    workingTicker = 0,
+    workingTimerActive = false,
     changesRequest = 0,
     recallIndex = -1,
     recallDraft = "",
@@ -236,9 +243,27 @@ export function mountConversation(
     const elapsed = workingSince ? formatElapsed(Date.now() - workingSince) : "";
     setText($("#working span"), elapsed ? label + " · " + elapsed : label + "…");
   }
+  function scheduleWorkingTick() {
+    if (!workingTimerActive || signal.aborted) return;
+    poller.schedule(
+      workingPollId,
+      workingPollId,
+      () => {
+        if (!workingTimerActive || signal.aborted) return;
+        paintWorking();
+        scheduleWorkingTick();
+      },
+      1000,
+    );
+  }
+  function startWorkingTimer() {
+    if (workingTimerActive) return;
+    workingTimerActive = true;
+    scheduleWorkingTick();
+  }
   function stopWorkingTimer() {
-    clearInterval(workingTicker);
-    workingTicker = 0;
+    workingTimerActive = false;
+    poller.cancel(workingPollId);
     workingSince = 0;
   }
   function syncDeliveryMode() {
@@ -302,6 +327,7 @@ export function mountConversation(
       el,
       input,
       getProject: () => project,
+      getMailboxState: () => runtimeMailbox,
       name,
       formatElapsed,
       actorLabel,
@@ -390,15 +416,34 @@ export function mountConversation(
           if (!valid()) throw Error("Session changed. Reopen history.");
           const {id} = await command("tree.navigate", {target, leaf, summarize, customInstructions});
           let result, cancelSent = false;
-          await waitFor(async () => {
-            if (!valid()) return true;
-            if (cancel.aborted && !cancelSent) {
-              cancelSent = true;
-              await command("tree.cancel", {id});
-            }
-            result = await command("tree.status", {id});
-            return !result.pending;
-          }, {signal, events:liveEvents, interval:1000, timeout:Infinity});
+          const stop =
+            typeof AbortSignal.any === "function"
+              ? AbortSignal.any([signal, cancel])
+              : signal;
+          const sendCancel = () => {
+            if (cancelSent) return Promise.resolve();
+            cancelSent = true;
+            return command("tree.cancel", { id }).catch(() => {});
+          };
+          try {
+            await waitFor(async () => {
+              if (!valid()) return true;
+              if (cancel.aborted) {
+                await sendCancel();
+                return true;
+              }
+              result = await command("tree.status", {id});
+              return !result.pending;
+            }, {signal: stop, events:liveEvents, interval:1000, timeout:Infinity});
+          } catch (error) {
+            if (!cancel.aborted || signal.aborted) throw error;
+            await sendCancel();
+            return false;
+          }
+          if (cancel.aborted) {
+            await sendCancel();
+            return false;
+          }
           if (!valid()) return false;
           if (result.error) throw Error(result.error);
           if (result.cancelled) return false;
@@ -506,8 +551,11 @@ export function mountConversation(
 
     clearTimeout(timer);
     timer = null;
+    cancelAnimationFrame(toolRenderFrame);
+    toolRenderFrame = 0;
     stopWorkingTimer();
     closeSessionMenu();
+    previewCtrl?.resetSession?.();
     poller.cancel(paneId);
     transcriptVersion = "";
     project = p;
@@ -543,8 +591,12 @@ export function mountConversation(
     $("#attachments").replaceChildren();
     $("#attach").disabled = true;
     $("#pending").replaceChildren();
+    lastQueue = null;
+    clearingQueue = false;
+    runtimeMailbox = { mailboxStates: {}, retiredActorIds: [], pendingMailbox: [] };
     $("#turn-queue").hidden = true;
     $("#turn-queue").open = false;
+    delete $("#turn-queue").dataset.signature;
     for (const item of $(".session-metrics").children) item.textContent = "";
     modelText.textContent = "";
     scopeSignature = "";
@@ -599,6 +651,11 @@ export function mountConversation(
           return;
         }
         if (actor !== "leader") {
+          if (
+            ["completed", "failed", "cancelled"].includes(previousStatus) &&
+            e.data !== "{}"
+          )
+            return;
           const next = JSON.parse(e.data);
           eventState = next.sessionId && next.ready ? next : undefined;
         }
@@ -629,9 +686,13 @@ export function mountConversation(
         if (turn !== epoch || actor !== "leader" || !session) return;
         const t = JSON.parse(e.data);
         if (!t.id) return;
+        if (t.tool === "watch_run" && t.phase === "completed") notifyShell("refresh-runtime");
         const earlier = liveTools.get(t.id);
+        const liveSeq = (earlier?._liveSeq || 0) + 1;
         liveTools.set(t.id, {
           ...earlier,
+          _liveSeq: liveSeq,
+          rowVersion: "live:" + t.id + ":" + liveSeq,
           toolCallId: t.id,
           id: "call-" + t.id,
           kind: "tool",
@@ -647,9 +708,18 @@ export function mountConversation(
         });
         if (liveTools.size > 256)
           liveTools.delete(liveTools.keys().next().value);
-        pendingToolPaint =
-          document.hidden || !render(leaderRows(session, true));
-        paintWorking();
+        if (document.hidden) {
+          pendingToolPaint = true;
+          paintWorking();
+        } else if (!toolRenderFrame) {
+          toolRenderFrame = requestAnimationFrame(() => {
+            toolRenderFrame = 0;
+            if (turn !== epoch || actor !== "leader" || !session) return;
+            pendingToolPaint =
+              document.hidden || !render(leaderRows(session, true));
+            paintWorking();
+          });
+        }
       });
       events.addEventListener("delta", (e) => {
         if (turn !== epoch || actor !== "leader") return;
@@ -800,7 +870,7 @@ export function mountConversation(
         old?.version === version
           ? old.node
           : isActivity(m)
-            ? activityList(group, start, expanded)
+            ? activityList(group, start, expanded, old?.node)
             : messageArticle(m, key, expanded);
       if (old && old.node !== node) {
         disposeCodeBlocks(old.node);
@@ -827,6 +897,7 @@ export function mountConversation(
     previousMessages = messageIds;
     rendered = next;
     setObservations(rows);
+    syncMailboxCardStates(feed, runtimeMailbox);
     renderedCount = rows.length;
     if (atBottom) scroll.scrollTop = scroll.scrollHeight;
     else if (anchor?.node.isConnected)
@@ -887,12 +958,168 @@ export function mountConversation(
     }
     $(".send").disabled = input.disabled || busy || !canSend();
   }
+  const mailKindLabel = {
+    ask: "Question",
+    reply: "Reply",
+    steer: "Steer",
+    result: "Result",
+    notify: "Message",
+  };
+  async function dismissMailbox(payload) {
+    if (!project || clearingQueue) return;
+    const targetProject = project;
+    const turn = epoch;
+    clearingQueue = true;
+    renderTurnQueue();
+    try {
+      const body = {
+        ...payload,
+        ...(payload.includeTurnQueue && session?.sessionId
+          ? { sessionId: session.sessionId }
+          : {}),
+      };
+      const res = await api(
+        "/api/worktrees/" + targetProject.id + "/mailbox/dismiss",
+        body,
+      );
+      if (turn !== epoch || project !== targetProject) return;
+      runtimeMailbox = {
+        mailboxStates: res.mailboxStates || runtimeMailbox.mailboxStates,
+        retiredActorIds: Array.isArray(res.retiredActorIds)
+          ? res.retiredActorIds
+          : runtimeMailbox.retiredActorIds,
+        pendingMailbox: Array.isArray(res.pendingMailbox)
+          ? res.pendingMailbox
+          : [],
+      };
+      if (payload.includeTurnQueue && res.turnQueueCleared) {
+        lastQueue = { count: 0, steering: [], followUp: [] };
+      }
+      syncMailboxCardStates(feed, runtimeMailbox);
+      notifyShell("runtime-mailbox-updated", runtimeMailbox);
+      const dismissed = res.dismissedIds?.length || 0;
+      if (payload.includeTurnQueue) {
+        notice(
+          dismissed
+            ? "Cleared queued items (" + dismissed + " mailbox dismissed)"
+            : res.turnQueueCleared
+              ? "Cleared queued turns"
+              : "No queued items to clear",
+        );
+      } else if (dismissed) {
+        notice("Dismissed mailbox item");
+      }
+      notifyShell("refresh-runtime");
+      if (payload.includeTurnQueue) void refresh(turn);
+    } catch (error) {
+      if (turn === epoch) notice(error.message || "Failed to update mailbox", "error");
+    } finally {
+      clearingQueue = false;
+      if (turn === epoch) renderTurnQueue();
+    }
+  }
+  function renderTurnQueue() {
+    const box = $("#turn-queue");
+    const turnQueue = lastQueue;
+    const turnCount = Number(turnQueue?.count) || 0;
+    const canManageMailbox = actor === "leader" && !analysis;
+    const mailboxItems = canManageMailbox
+      ? runtimeMailbox.pendingMailbox || []
+      : [];
+    const mailboxCount = mailboxItems.length;
+    const totalCount = turnCount + mailboxCount;
+    box.hidden = !totalCount;
+    if (!totalCount) {
+      box.open = false;
+      box.dataset.signature = "";
+      box.querySelector("summary").replaceChildren();
+      box.querySelector("ol").replaceChildren();
+      return;
+    }
+    const signature = JSON.stringify([
+      turnQueue,
+      mailboxItems,
+      clearingQueue,
+      canManageMailbox,
+    ]);
+    if (box.dataset.signature === signature) return;
+    box.dataset.signature = signature;
+    const summary = box.querySelector("summary");
+    const labelText =
+      turnCount && mailboxCount
+        ? "Queued · " + totalCount + " (Mailbox · " + mailboxCount + ")"
+        : mailboxCount
+          ? "Mailbox · " + mailboxCount
+          : "Queued · " + turnCount;
+    const summaryLabel = el("span", "queue-summary-label", labelText);
+    summary.replaceChildren(summaryLabel);
+    if (canManageMailbox) {
+      const clearBtn = el("button", "queue-clear-btn", clearingQueue ? "Clearing…" : "Clear queued");
+      clearBtn.type = "button";
+      clearBtn.disabled = clearingQueue;
+      clearBtn.title = "Clear pending mailbox items and queued turns";
+      clearBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void dismissMailbox({ clearAll: true, includeTurnQueue: true });
+      };
+      summary.append(clearBtn);
+    }
+    const list = box.querySelector("ol");
+    list.replaceChildren();
+    let shownTurn = 0;
+    for (const [key, label] of [
+      ["steering", "Steer"],
+      ["followUp", "Follow-up"],
+    ]) {
+      for (const text of turnQueue?.[key] || []) {
+        const li = el("li", "queue-item queue-item-turn");
+        const kind = el("span", "queue-kind", label);
+        const body = el("span", "queue-text", text);
+        body.title = text;
+        li.append(kind, body);
+        list.append(li);
+        shownTurn++;
+      }
+    }
+    if (turnCount > shownTurn) {
+      list.append(
+        el("li", "queue-item queue-item-more", "+" + (turnCount - shownTurn) + " more queued"),
+      );
+    }
+    for (const item of mailboxItems) {
+      const li = el("li", "queue-item queue-item-mailbox");
+      li.dataset.messageId = item.id;
+      const kind = el(
+        "span",
+        "queue-kind queue-kind-mailbox",
+        "Mailbox · " + (mailKindLabel[item.type] || item.type || "Message"),
+      );
+      li.append(kind);
+      if (item.label) {
+        const from = el("span", "queue-from", item.label);
+        from.title = item.from || item.label;
+        li.append(from);
+      }
+      const text = item.summary || item.id;
+      const body = el("span", "queue-text", text);
+      body.title = text;
+      const dismissBtn = el("button", "queue-dismiss-btn", "Dismiss");
+      dismissBtn.type = "button";
+      dismissBtn.disabled = clearingQueue;
+      dismissBtn.title = "Dismiss this pending mailbox item";
+      dismissBtn.onclick = () => {
+        void dismissMailbox({ messageIds: [item.id] });
+      };
+      li.append(body, dismissBtn);
+      list.append(li);
+    }
+  }
   function showTurn(status, queue) {
     const working = isWorking(status);
     if (working) {
       if (!workingSince) workingSince = Date.now();
-      if (!workingTicker)
-        workingTicker = setInterval(() => paintWorking(), 1000);
+      startWorkingTimer();
       paintWorking(status);
     } else {
       stopWorkingTimer();
@@ -902,17 +1129,8 @@ export function mountConversation(
     }
     $("#delivery-mode").hidden = !working || input.disabled;
     stopButton.hidden = !stopTarget;
-    const box = $("#turn-queue");
-    box.hidden = !queue?.count;
-    const signature = queue?.count ? JSON.stringify(queue) : "";
-    if (box.dataset.signature === signature) return;
-    box.dataset.signature = signature;
-    box.querySelector("summary").textContent = queue?.count ? "Queued · " + queue.count : "";
-    const list = box.querySelector("ol");
-    list.replaceChildren();
-    for (const [key, label] of [["steering", "Steer"], ["followUp", "Follow-up"]])
-      for (const text of queue?.[key] || []) list.append(el("li", "", label + " · " + text));
-    if (queue?.count > list.children.length) list.append(el("li", "", "+" + (queue.count - list.children.length)));
+    lastQueue = queue || null;
+    renderTurnQueue();
   }
   const stopButton = $("#stop-turn");
   stopButton.onclick = async () => {
@@ -1044,6 +1262,7 @@ export function mountConversation(
       )
         throw error;
       Object.assign(project, current);
+      if (!analysis) notifyShell("instance-changed", current);
       return command("state", observation);
     }
   }
@@ -1175,6 +1394,8 @@ export function mountConversation(
         notifyShell("attention", status);
       const finishedWork =
         previousStatus && isWorking(previousStatus) && !isWorking(status);
+      // Actor tools and finished Leader turns can update watches or mailbox state.
+      if (finishedWork) notifyShell("refresh-runtime");
       if (previousStatus !== status) {
         surface.dataset.activity = isWorking(status)
           ? "running"
@@ -1217,12 +1438,17 @@ export function mountConversation(
       const commit = () => {
         if (turn !== epoch) return;
         if (switching) {
+          cancelAnimationFrame(toolRenderFrame);
+          toolRenderFrame = 0;
           disposeCodeBlocks(feed);
           releaseImages(feed);
           feed.replaceChildren();
           streamView.reset();
+          previewCtrl?.resetSession?.();
         }
         if (rows && render(rows)) {
+          cancelAnimationFrame(toolRenderFrame);
+          toolRenderFrame = 0;
           pendingToolPaint = false;
           transcriptVersion = (view || s).transcriptVersion || "";
         }
@@ -1381,6 +1607,14 @@ export function mountConversation(
   document.addEventListener(
     "selectionchange",
     () => {
+      if (
+        !waitingForSelection &&
+        !selectionBody &&
+        getSelection()?.isCollapsed
+      ) {
+        if (streamView.visible) streamView.resume();
+        return;
+      }
       if (!selectionFrame)
         selectionFrame = requestAnimationFrame(updateSelection);
     },
@@ -1985,6 +2219,26 @@ export function mountConversation(
   );
   return {
     layout,
+    setWatches,
+    setRuntime(data) {
+      if (!data) return;
+      runtimeMailbox = {
+        mailboxStates: data.mailboxStates || {},
+        retiredActorIds: Array.isArray(data.retiredActorIds)
+          ? data.retiredActorIds
+          : [],
+        pendingMailbox: Array.isArray(data.pendingMailbox)
+          ? data.pendingMailbox
+          : [],
+      };
+      syncMailboxCardStates(feed, runtimeMailbox);
+      renderTurnQueue();
+    },
+    syncInstance(next) {
+      if (analysis || !project || !next?.instance || project.instance === next.instance) return;
+      Object.assign(project, next);
+      catalogSession = null;
+    },
     setRestarting(active, instance) {
       if (analysis) return;
       restarting = active;
@@ -2036,6 +2290,8 @@ export function mountConversation(
       epoch++;
       poller.cancel(paneId);
       clearTimeout(timer);
+      cancelAnimationFrame(toolRenderFrame);
+      toolRenderFrame = 0;
       stopWorkingTimer();
       cancelAnimationFrame(selectionFrame);
       abort.abort();
@@ -2043,6 +2299,7 @@ export function mountConversation(
       streamView.dispose();
       for (const dialog of root.querySelectorAll("dialog[open]"))
         dialog.close();
+      disposeCodeBlocks(root);
       releaseImages(root);
     },
   };

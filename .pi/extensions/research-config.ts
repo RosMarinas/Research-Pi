@@ -6,7 +6,7 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Container, type SelectItem, SelectList, Text } from "@earendil-works/pi-tui";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,8 +77,35 @@ export function registerModelSettings(pi: ExtensionAPI, {
 	// Native Pi can load this extension without the Research Pi launcher.
 	ensureResearchPiConfig(configPath);
 	const load = () => readResearchPiConfig(configPath);
+	let cachedTiersStamp: string | undefined;
+	let cachedModelServiceTiers: Record<string, string> | undefined;
+	const configStamp = () => {
+		const info = statSync(configPath);
+		return `${info.ino}:${info.size}:${info.mtimeMs}`;
+	};
+	const loadModelServiceTiers = () => {
+		try {
+			const stamp = configStamp();
+			if (cachedModelServiceTiers && cachedTiersStamp === stamp) return cachedModelServiceTiers;
+			const tiers = load().pi.modelServiceTiers;
+			cachedTiersStamp = stamp;
+			cachedModelServiceTiers = tiers;
+			return tiers;
+		} catch {
+			cachedTiersStamp = undefined;
+			cachedModelServiceTiers = undefined;
+			return load().pi.modelServiceTiers;
+		}
+	};
 	const save = (config: ResearchConfig) => {
 		const saved = writeResearchPiConfig(configPath, config);
+		try {
+			cachedTiersStamp = configStamp();
+			cachedModelServiceTiers = saved.pi.modelServiceTiers;
+		} catch {
+			cachedTiersStamp = undefined;
+			cachedModelServiceTiers = undefined;
+		}
 		for (const [key, value] of Object.entries(researchPiEnvironment(saved))) {
 			if (/^RESEARCH_PI_(?:SUBAGENT_|CODEX_)/.test(key)) process.env[key] = value;
 		}
@@ -356,7 +383,10 @@ export function registerModelSettings(pi: ExtensionAPI, {
 			await handler(`leader speed ${value}`, ctx);
 		},
 	});
-	pi.on("before_provider_request", (event, ctx) => leaderServiceTierPayload(event.payload, ctx.model, load().pi.modelServiceTiers));
+	pi.on("before_provider_request", (event, ctx) => {
+		if (!supportsLeaderSpeed(ctx.model)) return undefined;
+		return leaderServiceTierPayload(event.payload, ctx.model, loadModelServiceTiers());
+	});
 	return handler;
 }
 

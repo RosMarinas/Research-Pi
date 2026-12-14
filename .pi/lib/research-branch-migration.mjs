@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { chmod, copyFile, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { createResearchBranchBinding, researchBranchContext } from "./research-branches.mjs";
 import { assertResearchBranchQuiescent, readRuntimeEvents, readRuntimeSnapshot, resolveResearchRuntime, runtimeSessionInheritancePolicy, runtimeSessionProjectContext } from "./research-runtime.mjs";
 import { captureResearchCode } from "./research-branch-history.mjs";
 import { replaceResearchFile } from "./research-ledger-storage.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
+import { readSessionIdentity } from "./lazy-session-history.mjs";
 
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 async function readJson(path) {
@@ -16,13 +18,20 @@ function alive(pid) {
 	if (!Number.isInteger(pid) || pid <= 0) return false;
 	try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
 }
+async function canonicalDir(path) {
+	try { return await realpath(path); }
+	catch { return resolve(path); }
+}
+
 async function requireStoppedHosts(stateRoot, workspaces) {
 	const root = join(stateRoot, "native-hosts");
 	let hosts; try { hosts = await readdir(root); }
 	catch (error) { if (error.code === "ENOENT") return; throw error; }
+	const canonicalWorkspaces = new Set(await Promise.all([...workspaces].map(canonicalDir)));
 	for (const host of hosts) {
 		const record = await readJson(join(root, host, "access.json"));
-		if (record && workspaces.has(resolve(record.cwd)) && alive(record.pid)) {
+		if (!record?.cwd || !alive(record.pid)) continue;
+		if (workspaces.has(resolve(record.cwd)) || canonicalWorkspaces.has(await canonicalDir(record.cwd))) {
 			throw new Error(`Stop the Native Host for ${record.cwd} before migrating; PID ${record.pid} is still alive`);
 		}
 	}
@@ -30,11 +39,17 @@ async function requireStoppedHosts(stateRoot, workspaces) {
 async function workspaceSessions(sessionDir, workspaceRoot) {
 	let files; try { files = await readdir(sessionDir); }
 	catch (error) { if (error.code === "ENOENT") return []; throw error; }
+	const canonicalWorkspace = await canonicalDir(workspaceRoot);
 	const result = [];
 	for (const name of files.filter(name => name.endsWith(".jsonl"))) {
-		const path = join(sessionDir, name), bytes = await readFile(path, "utf8");
-		const header = JSON.parse(bytes.split("\n", 1)[0]);
-		if (header.type === "session" && resolve(header.cwd) === workspaceRoot) result.push({ path, id: header.id, bytes });
+		const path = join(sessionDir, name);
+		let header;
+		try { header = readSessionIdentity(path); } catch { continue; }
+		if (!header?.cwd) continue;
+		const resolvedCwd = resolve(header.cwd);
+		if (resolvedCwd === workspaceRoot || resolvedCwd === canonicalWorkspace || await canonicalDir(header.cwd) === canonicalWorkspace) {
+			result.push({ path, id: header.id });
+		}
 	}
 	return result;
 }
@@ -89,7 +104,11 @@ export async function migrateLegacyResearchBranch(input) {
 			at: new Date().toISOString(), sourceLedger: source.ledgerPath };
 		if (!previous) {
 			await writeFile(join(backupDir, "legacy.events.jsonl"), bytes, { flag: "wx", mode: 0o400 });
-			for (const session of sessions) await writeFile(join(backupDir, "sessions", session.path.split("/").at(-1)), session.bytes, { flag: "wx", mode: 0o400 });
+			for (const session of sessions) {
+				const destination = join(backupDir, "sessions", basename(session.path));
+				await copyFile(session.path, destination, fsConstants.COPYFILE_EXCL);
+				await chmod(destination, 0o400);
+			}
 			await replaceResearchFile(receiptPath, `${JSON.stringify(receipt)}\n`);
 		}
 		// Fence earlier, cached append implementations too. The immutable legacy

@@ -202,13 +202,14 @@ function mountInlineImageViewer(body, { src, alt, path, width, height, onOpenLig
 }
 
 function renderDelimited(body, source, delimiter, lineStart, lineEnd, parseDelimited) {
-  const rows = parseDelimited(source, delimiter);
+  const maxRows = 500;
+  const rows = parseDelimited(source, delimiter, maxRows + 1);
+  const truncated = rows.length > maxRows;
+  const visibleRows = truncated ? rows.slice(0, maxRows) : rows;
   const toolbar = body.ownerDocument.createElement("div");
   toolbar.className = "pi-csv-toolbar";
   const summary = body.ownerDocument.createElement("span");
-  const maxRows = 500;
-  const visibleRows = rows.slice(0, maxRows);
-  summary.textContent = rows.length > maxRows ? `${maxRows} / ${rows.length} rows` : `${rows.length} rows`;
+  summary.textContent = truncated ? `${maxRows}+ rows` : `${rows.length} rows`;
   const copy = body.ownerDocument.createElement("button");
   copy.type = "button";
   copy.className = "pi-csv-copy";
@@ -249,7 +250,7 @@ function renderDelimited(body, source, delimiter, lineStart, lineEnd, parseDelim
   }
   body.append(toolbar, table);
   if (lineStart) table.querySelector(`tr[data-line="${lineStart}"]`)?.scrollIntoView({ block: "center" });
-  if (rows.length > maxRows) {
+  if (truncated) {
     const note = body.ownerDocument.createElement("small");
     note.className = "pi-preview-limit";
     note.textContent = `Showing the first ${maxRows} rows. Download the full file.`;
@@ -468,6 +469,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
   actionIcon(closeFileButton, "close", "Close file preview");
   let request = 0;
   let imageRequest = 0;
+  let compareRequest = 0;
   let trigger;
   let activeImage;
   let lightboxUrl;
@@ -597,11 +599,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     ephemeralImages.clear();
   }
 
-  function closeFilePreview() {
-    request++;
-    activePath = "";
-    pane.hidden = true;
-    surface.classList.remove("preview-open");
+  function clearPreviewBody() {
     inlineImageViewer?.dispose();
     inlineImageViewer = undefined;
     videoPlayer?.dispose();
@@ -611,6 +609,14 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     disposeCodeBlocks(body);
     releaseImages(body);
     body.replaceChildren();
+  }
+
+  function closeFilePreview() {
+    request++;
+    activePath = "";
+    pane.hidden = true;
+    surface.classList.remove("preview-open");
+    clearPreviewBody();
     download.hidden = true;
     download.removeAttribute("href");
     openWith.hidden = true;
@@ -621,6 +627,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
   }
 
   function close() {
+    compareRequest++;
     closeFilePreview();
     closeImagePreview();
     artifactDrawer?.close();
@@ -746,14 +753,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     heading.title = path;
     source.textContent = path;
     source.title = path;
-    inlineImageViewer?.dispose();
-    inlineImageViewer = undefined;
-    videoPlayer?.dispose();
-    videoPlayer = undefined;
-    diffView?.dispose();
-    diffView = undefined;
-    disposeCodeBlocks(body);
-    releaseImages(body);
+    clearPreviewBody();
     skeleton(body, 4);
     download.hidden = openWith.hidden = sourceToggle.hidden = compareHead.hidden = true;
     fileActions.hide();
@@ -882,13 +882,11 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     fileActions.hide();
     compareHead.hidden = true;
     download.hidden = true;
-    inlineImageViewer?.dispose();
-    inlineImageViewer = undefined;
-    videoPlayer?.dispose();
+    clearPreviewBody();
     const seq = ++request;
     const { mountVideoPlayer } = await import("./media-player.js");
     if (seq !== request || signal.aborted) return;
-    body.replaceChildren();
+    clearPreviewBody();
     videoPlayer = mountVideoPlayer(body, {
       src: item.url,
       initialTime: item.videoTime,
@@ -909,6 +907,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     if (!project || !activePath) return;
     const path = activePath;
     const sequence = ++request;
+    clearPreviewBody();
     skeleton(body, 4);
     try {
       const [diff, { renderDiff }] = await Promise.all([
@@ -917,8 +916,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
       ]);
       if (sequence !== request) return;
       heading.textContent = `${path.split("/").at(-1)} · HEAD`;
-      body.replaceChildren();
-      diffView?.dispose();
+      clearPreviewBody();
       diffView = renderDiff(body, diff.text);
     } catch (error) {
       if (sequence === request) body.textContent = error instanceof Error ? error.message : String(error);
@@ -1047,14 +1045,20 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     getHistoricalArtifacts,
     onOpen: openArtifact,
     onCompareImages: async (items) => {
+      const seq = ++compareRequest;
       comparison?.close?.();
+      comparison = undefined;
       const { openImageCompare } = await import("./image-compare.js");
-      if (!signal.aborted) comparison = openImageCompare(root, items, getProject()?.id);
+      if (!signal.aborted && seq === compareRequest)
+        comparison = openImageCompare(root, items, getProject()?.id);
     },
     onCompareVideos: async (items) => {
+      const seq = ++compareRequest;
       comparison?.close?.();
+      comparison = undefined;
       const { openVideoCompare } = await import("./media-compare.js");
-      if (!signal.aborted) comparison = openVideoCompare(root, items, getProject()?.id);
+      if (!signal.aborted && seq === compareRequest)
+        comparison = openVideoCompare(root, items, getProject()?.id);
     },
   });
 
@@ -1062,12 +1066,14 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
   close.openFiles = () => artifactDrawer.open();
   close.toggleFiles = artifactDrawer.toggle;
   close.openChangedFiles = () => artifactDrawer.openChanged();
+  close.resetSession = () => artifactDrawer?.resetSession();
   close.dispose = () => {
     close();
     fileLinksDispose?.();
     fileLayout.dispose();
     artifactDrawer?.dispose();
     comparison?.close?.();
+    comparison = undefined;
     disposeCodeBlocks(root);
     listeners.abort();
     closeFileButton.onclick = null;

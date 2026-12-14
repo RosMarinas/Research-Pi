@@ -28,6 +28,7 @@ import {
 } from "../lib/project-view.mjs";
 import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 import {
+	getSubagentRuntimeAdapter,
 	notifyLeaderAttachmentChanged,
 	registerRuntimeUiAdapter,
 } from "../lib/research-runtime-adapters.mjs";
@@ -73,10 +74,11 @@ import {
 	initializeResearchRuntime,
 	listResearchBranches,
 	resolveResearchRuntime,
+	isRespondableRuntimeAsk,
 	isRuntimeActorAttached,
 	pendingRuntimeMessages,
 	readRuntimeSnapshot,
-	reconcileCodexRuntimeAsks,
+	reconcileStaleRuntimeMailbox,
 	recordRuntimeHandoff,
 	requestRuntimeSessionRotation,
 	requestRuntimeSessionInheritance,
@@ -88,6 +90,7 @@ import {
 	runtimeSessionProjectContext,
 	settleRuntimeActorActivation,
 	settleRuntimeMessage,
+	settleRuntimeMessages,
 	settleRuntimeSessionRotation,
 	settleRuntimeSessionInheritance,
 	startRuntimeActorActivation,
@@ -123,9 +126,26 @@ const MESSAGE_TYPES = new Set(["ask", "reply", "notify", "result"]);
 const ACTIVE_ACTION_STATUSES = new Set(["starting", "running", "cancelling"]);
 const RECOVERABLE_ACTION_STATUSES = new Set([...ACTIVE_ACTION_STATUSES, "input_required"]);
 const CODEX_TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
+const TERMINAL_ASK_ACTION_STATES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
 const RUNTIME_DOCK_KEY = "research_runtime_dock";
 const WORKSTREAM_CONTEXT_KIND = "research-workstream-context";
 const RUNTIME_MAILBOX_WATCH_INTERVAL_MS = 250;
+const DEFAULT_POST_SETTLE_WAKE_DEBOUNCE_MS = 1200;
+
+function postSettleWakeDebounceMs(): number {
+	const raw = process.env.RESEARCH_PI_MAILBOX_WAKE_DEBOUNCE_MS;
+	if (raw === undefined || raw === "") return DEFAULT_POST_SETTLE_WAKE_DEBOUNCE_MS;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_POST_SETTLE_WAKE_DEBOUNCE_MS;
+}
+
+function ctxHasPendingMessages(ctx: ExtensionContext): boolean {
+	return typeof ctx.hasPendingMessages === "function" ? Boolean(ctx.hasPendingMessages()) : false;
+}
+
+function editorHasDraft(ctx: ExtensionContext): boolean {
+	return Boolean(ctx.hasUI && typeof ctx.ui?.getEditorText === "function" && ctx.ui.getEditorText()?.trim());
+}
 const UI_DENSITY = process.env.RESEARCH_PI_UI_DENSITY === "compact" ? "compact" : "balanced";
 const UI_RUNTIME_STRIP = ["auto", "always", "off"].includes(process.env.RESEARCH_PI_UI_RUNTIME_STRIP ?? "")
 	? process.env.RESEARCH_PI_UI_RUNTIME_STRIP as "auto" | "always" | "off"
@@ -178,40 +198,292 @@ export function analysisSessionToolBlockReason(
 	return `Analysis Session cannot use ${toolName}: it may inspect local/remote evidence, including OS-sandboxed read-only project shell commands, but cannot modify code, run experiments, steer workers, or update Project State. Use analysis_send_to_leader, or /runtime promote <reason> to become the Leader Session.`;
 }
 
-export async function reconcileStaleCodexMailbox(
+function buildLiveJobResolver(
+	runtime: RuntimeContext,
+	dependencies: {
+		readJob?: typeof readCodexJob;
+		supersedeRequests?: typeof supersedePendingCodexRequests;
+		getAdapter?: typeof getSubagentRuntimeAdapter;
+	} = {},
+) {
+	const readJob = dependencies.readJob ?? readCodexJob;
+	const supersedeRequests = dependencies.supersedeRequests ?? supersedePendingCodexRequests;
+	const getAdapter = dependencies.getAdapter ?? getSubagentRuntimeAdapter;
+	return async ({ backend, jobId }: { backend: string | null; jobId: string; message: RuntimeMessage }) => {
+		if (!jobId) return { checked: false as const };
+		if (backend === "codex") {
+			let job;
+			try {
+				job = await readJob(jobId, {
+					expectedProjectKey: runtime.projectKey,
+					expectedResearchBranchId: runtime.branchId,
+					expectedLeaderActorId: RESEARCH_LEADER_ACTOR_ID,
+				});
+			} catch {
+				// Missing, damaged, legacy, or cross-project jobs need explicit user review.
+				return { checked: false as const };
+			}
+			if (CODEX_TERMINAL_STATUSES.has(job.status)) {
+				await supersedeRequests(job.id, { terminalStatus: job.status }).catch(() => undefined);
+			}
+			return {
+				checked: true as const,
+				job,
+				reason: CODEX_TERMINAL_STATUSES.has(job.status) ? "job_terminal" : undefined,
+			};
+		}
+		if (backend === "pi" || backend === "antigravity") {
+			const adapter = getAdapter(backend);
+			if (!adapter || typeof adapter.status !== "function") return { checked: false as const };
+			try {
+				const job = await adapter.status({ jobId });
+				if (!job) return { checked: true as const, live: false as const, reason: "session_closed" };
+				if (job.retired || job.residency === "retired") {
+					return { checked: true as const, live: false as const, reason: "actor_retired" };
+				}
+				return {
+					checked: true as const,
+					job,
+					reason: job.status !== "input_required"
+						? (CODEX_TERMINAL_STATUSES.has(job.status) ? "job_terminal" : "request_gone")
+						: undefined,
+				};
+			} catch (error) {
+				const text = error instanceof Error ? error.message : String(error);
+				if (/Unknown subagent job/i.test(text)) {
+					return { checked: true as const, live: false as const, reason: "session_closed" };
+				}
+				return { checked: false as const };
+			}
+		}
+		return { checked: false as const };
+	};
+}
+
+export async function reconcileStaleSubagentMailbox(
 	runtime: RuntimeContext,
 	snapshot: RuntimeSnapshot,
 	dependencies: {
 		readJob?: typeof readCodexJob;
 		supersedeRequests?: typeof supersedePendingCodexRequests;
+		getAdapter?: typeof getSubagentRuntimeAdapter;
+		forSessionId?: string;
+		forAttachmentEpoch?: string;
 	} = {},
 ): Promise<RuntimeSnapshot> {
-	const readJob = dependencies.readJob ?? readCodexJob;
-	const supersedeRequests = dependencies.supersedeRequests ?? supersedePendingCodexRequests;
-	const jobIds = new Set(snapshot.messages
-		.filter((message) => message.type === "ask" && ["queued", "delivered"].includes(message.status))
-		.map((message) => String(message.metadata?.jobId ?? ""))
-		.filter(Boolean));
-	let changed = false;
-	for (const jobId of jobIds) {
-		let job;
-		try {
-			job = await readJob(jobId, {
-				expectedProjectKey: runtime.projectKey,
-				expectedResearchBranchId: runtime.branchId,
-				expectedLeaderActorId: RESEARCH_LEADER_ACTOR_ID,
-			});
-		} catch {
-			// Missing, damaged, legacy, or cross-project jobs need explicit user review.
-			continue;
-		}
-		if (CODEX_TERMINAL_STATUSES.has(job.status)) {
-			await supersedeRequests(job.id, { terminalStatus: job.status }).catch(() => undefined);
-		}
-		const settled = await reconcileCodexRuntimeAsks(runtime, job);
-		if (settled.length) changed = true;
+	const result = await reconcileStaleRuntimeMailbox(runtime, snapshot, {
+		to: RESEARCH_LEADER_ACTOR_ID,
+		forSessionId: dependencies.forSessionId,
+		forAttachmentEpoch: dependencies.forAttachmentEpoch,
+		resolveLiveJob: buildLiveJobResolver(runtime, dependencies),
+	});
+	return result.snapshot;
+}
+
+export const reconcileStaleCodexMailbox = reconcileStaleSubagentMailbox;
+
+const STALE_ACTION_LINE_GLOBAL_RE = /^[ \t]*(?:Required action:|Then call subagent with action=respond|After configuration, send only a confirmation with subagent action=respond)[^\n]*$/gim;
+const STALE_ACTION_LINE_SINGLE_RE = /^[ \t]*(?:Required action:|Then call subagent with action=respond|After configuration, send only a confirmation with subagent action=respond)[^\n]*$/im;
+const DIGEST_SECTION_RE = /^(\d+\. \[([^\n\]]+)\] [^\n]+\n)((?:   [^\n]*(?:\n|$)|\n)*)/gm;
+const DIGEST_IMPERATIVE_FOOTER = "No acknowledgement is required for results or notifications. Follow the exact required action on each open request or reconciliation card above.";
+
+function staleAskReasonLabel(
+	runtimeMessage: RuntimeMessage | undefined,
+	actorById: Map<string, RuntimeSnapshot["actors"][number]>,
+	actionById: Map<string, RuntimeSnapshot["actions"][number]>,
+	latestActionByJobId: Map<string, RuntimeSnapshot["actions"][number]>,
+	fallbackFrom?: string,
+	fallbackJobId?: string,
+): string | null {
+	const tags: string[] = [];
+	if (runtimeMessage?.status === "superseded") {
+		tags.push("SUPERSEDED");
 	}
-	return changed ? await readRuntimeSnapshot(runtime) : snapshot;
+	const from = String(runtimeMessage?.from ?? fallbackFrom ?? "").trim();
+	if (from && actorById.get(from)?.retiredAt) {
+		tags.push("ACTOR RETIRED");
+	}
+	const actionId = String(runtimeMessage?.metadata?.actionId ?? "").trim();
+	const relatesTo = String(runtimeMessage?.relatesTo ?? "").trim();
+	const jobId = String(runtimeMessage?.metadata?.jobId ?? fallbackJobId ?? "").trim();
+	const matchedAction = (actionId ? actionById.get(actionId) : undefined)
+		?? (relatesTo ? actionById.get(relatesTo) : undefined)
+		?? (jobId ? (latestActionByJobId.get(jobId) ?? actionById.get(`action:${jobId}`)) : undefined);
+	if (matchedAction && TERMINAL_ASK_ACTION_STATES.has(matchedAction.status)) {
+		tags.push("JOB TERMINAL");
+	}
+	if (!tags.length) return null;
+	return [...new Set(tags)].join(" / ");
+}
+
+function neutralizeSingleAskContent(text: string, reasonLabel: string): string {
+	const stripped = text
+		.replace(STALE_ACTION_LINE_GLOBAL_RE, "")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+	return `[EXPIRED / ${reasonLabel} — DO NOT RESPOND]\n${stripped}\n[Notice: This request is no longer active (${reasonLabel}). Do NOT call subagent action=respond.]`;
+}
+
+function neutralizeDigestContent(
+	text: string,
+	messageIds: string[],
+	staleReasonById: Map<string, string>,
+	hasRemainingLiveAskOrReconcile: boolean,
+): string {
+	let sectionIdx = 0;
+	let matchedAnySection = false;
+	let updated = text.replace(DIGEST_SECTION_RE, (full, headerLine: string, tags: string, body: string) => {
+		matchedAnySection = true;
+		const idx = sectionIdx;
+		sectionIdx += 1;
+		const idMatch = tags.match(/(?:^| \| )msg=([^|\s]+)/);
+		const msgId = idMatch?.[1] ?? messageIds[idx] ?? "";
+		const reasonLabel = staleReasonById.get(msgId);
+		if (!reasonLabel) return full;
+		const trimmedHeader = headerLine.replace(/\n$/, "");
+		const cleanedBodyLines = body
+			.split("\n")
+			.filter((line) => !STALE_ACTION_LINE_SINGLE_RE.test(line.replace(/^   /, "")));
+		while (cleanedBodyLines.length && cleanedBodyLines[cleanedBodyLines.length - 1] === "") {
+			cleanedBodyLines.pop();
+		}
+		cleanedBodyLines.push(`   [EXPIRED / ${reasonLabel} — DO NOT RESPOND: Do not call subagent action=respond.]`);
+		return `${trimmedHeader} [EXPIRED / ${reasonLabel} — DO NOT RESPOND]\n${cleanedBodyLines.join("\n")}\n`;
+	});
+	if (!matchedAnySection) {
+		const reasons = [...new Set(staleReasonById.values())].join(" / ");
+		return neutralizeSingleAskContent(text, reasons || "SUPERSEDED");
+	}
+	if (!hasRemainingLiveAskOrReconcile) {
+		updated = updated.replace(
+			DIGEST_IMPERATIVE_FOOTER,
+			"All requests in this historical digest are expired/superseded — do not respond to them.",
+		);
+	} else {
+		updated = updated.replace(
+			DIGEST_IMPERATIVE_FOOTER,
+			"No acknowledgement is required for results or notifications. Follow the exact required action only on active (non-expired) requests or reconciliation cards above.",
+		);
+	}
+	return updated;
+}
+
+function mapCustomMessageText(message: any, transform: (text: string) => string): any {
+	if (typeof message.content === "string") {
+		const next = transform(message.content);
+		return next === message.content ? message : { ...message, content: next };
+	}
+	if (Array.isArray(message.content)) {
+		let changed = false;
+		const nextContent = message.content.map((part: any) => {
+			if (part?.type !== "text" || typeof part.text !== "string") return part;
+			const nextText = transform(part.text);
+			if (nextText === part.text) return part;
+			changed = true;
+			return { ...part, text: nextText };
+		});
+		return changed ? { ...message, content: nextContent } : message;
+	}
+	return message;
+}
+
+export function sanitizeRuntimeContextMessages(
+	messages: any[],
+	snapshot: RuntimeSnapshot,
+	suppliedMessagesById?: Map<string, RuntimeMessage>,
+): any[] {
+	let runtimeMessagesById = suppliedMessagesById;
+	if (!runtimeMessagesById) {
+		const neededIds = new Set<string>();
+		for (const message of messages) {
+			if (message?.role !== "custom" || message.customType !== RUNTIME_MESSAGE_KIND) continue;
+			if (message.details?.messageId) neededIds.add(String(message.details.messageId));
+			if (Array.isArray(message.details?.messageIds)) {
+				for (const id of message.details.messageIds) if (id) neededIds.add(String(id));
+			}
+		}
+		if (!neededIds.size) return messages;
+		runtimeMessagesById = new Map<string, RuntimeMessage>();
+		for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
+			const candidate = snapshot.messages[index];
+			if (neededIds.has(candidate.id)) {
+				runtimeMessagesById.set(candidate.id, candidate);
+				if (runtimeMessagesById.size === neededIds.size) break;
+			}
+		}
+	}
+
+	let actorById: Map<string, RuntimeSnapshot["actors"][number]> | null = null;
+	let actionById: Map<string, RuntimeSnapshot["actions"][number]> | null = null;
+	let latestActionByJobId: Map<string, RuntimeSnapshot["actions"][number]> | null = null;
+	const ensureIndexes = () => {
+		if (!actorById) {
+			actorById = new Map((snapshot.actors ?? []).map((actor) => [actor.id, actor]));
+			actionById = new Map();
+			latestActionByJobId = new Map();
+			for (const action of snapshot.actions ?? []) {
+				if (!action?.id) continue;
+				actionById.set(action.id, action);
+				const externalId = String(action.externalId ?? "").trim();
+				if (externalId) latestActionByJobId.set(externalId, action);
+			}
+		}
+	};
+
+	let changed = false;
+	const nextMessages = messages.map((message) => {
+		if (message?.role !== "custom" || message.customType !== RUNTIME_MESSAGE_KIND) return message;
+		const details = message.details ?? {};
+		if (Array.isArray(details.messageIds) && details.messageIds.length > 0) {
+			const messageIds = details.messageIds.map(String).filter(Boolean);
+			const staleReasonById = new Map<string, string>();
+			let hasRemainingLiveAskOrReconcile = false;
+			for (const msgId of messageIds) {
+				const rm = runtimeMessagesById!.get(msgId);
+				if (!rm) continue;
+				if (rm.type === "ask") {
+					ensureIndexes();
+					const reason = staleAskReasonLabel(rm, actorById!, actionById!, latestActionByJobId!);
+					if (reason) staleReasonById.set(msgId, reason);
+					else if (rm.status !== "consumed") hasRemainingLiveAskOrReconcile = true;
+				} else if (rm.metadata?.status === "outcome_unknown") {
+					ensureIndexes();
+					const jobId = String(rm.metadata?.jobId ?? "").trim();
+					const matchedAction = jobId ? (latestActionByJobId!.get(jobId) ?? actionById!.get(`action:${jobId}`)) : undefined;
+					if (!matchedAction || matchedAction.status === "outcome_unknown") {
+						hasRemainingLiveAskOrReconcile = true;
+					}
+				}
+			}
+			if (!staleReasonById.size) return message;
+			const updated = mapCustomMessageText(message, (text) =>
+				neutralizeDigestContent(text, messageIds, staleReasonById, hasRemainingLiveAskOrReconcile),
+			);
+			if (updated !== message) changed = true;
+			return updated;
+		}
+		if (details.messageId) {
+			const msgId = String(details.messageId);
+			const rm = runtimeMessagesById!.get(msgId);
+			const isAsk = rm ? rm.type === "ask" : details.type === "ask";
+			if (!isAsk) return message;
+			ensureIndexes();
+			const reason = staleAskReasonLabel(
+				rm,
+				actorById!,
+				actionById!,
+				latestActionByJobId!,
+				details.from ? String(details.from) : undefined,
+				details.jobId ? String(details.jobId) : undefined,
+			);
+			if (!reason) return message;
+			const updated = mapCustomMessageText(message, (text) => neutralizeSingleAskContent(text, reason));
+			if (updated !== message) changed = true;
+			return updated;
+		}
+		return message;
+	});
+	return changed ? nextMessages : messages;
 }
 
 function sessionRoleContext(role: "analysis" | "leader", content: string): string {
@@ -554,11 +826,41 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	let localAttachmentEpoch: string | undefined;
 	let activeActivationId: string | undefined;
 	const supersededMessageIds = new Set<string>();
+	let supersededSyncedLedgerPath = "";
+	let supersededSyncedEventCount = -1;
+	const resetSupersededMessageIds = () => {
+		supersededMessageIds.clear();
+		supersededSyncedLedgerPath = "";
+		supersededSyncedEventCount = -1;
+	};
+	const syncSupersededMessageIds = (activeRuntime: RuntimeContext, snapshot: RuntimeSnapshot) => {
+		if (
+			supersededSyncedLedgerPath === activeRuntime.ledgerPath
+			&& supersededSyncedEventCount === snapshot.ledgerEventCount
+		) return;
+		if (
+			supersededSyncedLedgerPath !== activeRuntime.ledgerPath
+			|| snapshot.ledgerEventCount < supersededSyncedEventCount
+		) {
+			supersededMessageIds.clear();
+		}
+		for (const message of snapshot.messages) {
+			if (message.status === "superseded") supersededMessageIds.add(message.id);
+		}
+		supersededSyncedLedgerPath = activeRuntime.ledgerPath;
+		supersededSyncedEventCount = snapshot.ledgerEventCount;
+	};
 	let leaderDeliveryChain: Promise<unknown> = Promise.resolve();
+	let postSettleWakeTimer: ReturnType<typeof setTimeout> | null = null;
+	let postSettleWakeNonce = 0;
 	const materializedMessages = new Map<string, {
 		attachmentEpoch: string | null;
 		requestId: string | null;
 		type: string | null;
+		from: string | null;
+		jobId: string | null;
+		backend: string | null;
+		respondable: boolean | undefined;
 	}>();
 	const migrationAttemptedProjects = new Set<string>();
 	let projectViewHash = "";
@@ -625,16 +927,18 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		return actorId;
 	};
 
-	const getRuntime = async (
+	const getRuntimeWithSnapshot = async (
 		ctx: ExtensionContext,
 		options: { claim?: boolean; force?: boolean; onlyIfUnattached?: boolean; reason?: string; eventReason?: string } = {},
-	): Promise<RuntimeContext> => {
+	): Promise<{ runtime: RuntimeContext; snapshot: RuntimeSnapshot }> => {
 		const sessionId = ctx.sessionManager.getSessionId();
 		let claimSnapshot: RuntimeSnapshot | undefined;
 		if (runtime && runtimeInputCwd === ctx.cwd && localSessionId === sessionId) {
 			claimSnapshot = await readRuntimeSnapshot(runtime);
 			if (claimSnapshot.generation !== localResearchGeneration) throw new Error("This branch was rewound. Open a new Session to avoid resuming superseded research context.");
-			if (!options.claim || await isRuntimeActorAttached(runtime, RESEARCH_LEADER_ACTOR_ID, sessionId)) return runtime;
+			if (!options.claim || Boolean(runtimeActorAttachment(claimSnapshot, RESEARCH_LEADER_ACTOR_ID, sessionId))) {
+				return { runtime, snapshot: claimSnapshot };
+			}
 		} else {
 			const resolved = await resolveResearchRuntime(ctx.cwd);
 			const entries = ctx.sessionManager.getBranch();
@@ -670,8 +974,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			const existingAttachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID);
 			if (existingAttachment?.sessionId === sessionId) localAttachmentEpoch = existingAttachment.epoch ?? undefined;
 		}
-		if (options.claim && !(await isRuntimeActorAttached(runtime, RESEARCH_LEADER_ACTOR_ID, sessionId))) {
-			const snapshotForReason = claimSnapshot ?? await readRuntimeSnapshot(runtime);
+		if (options.claim && !runtimeActorAttachment(claimSnapshot, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
+			const snapshotForReason = claimSnapshot;
 			const reason = options.reason ?? (
 				options.force
 					? "explicit takeover"
@@ -696,9 +1000,17 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					ctx,
 				});
 			}
+			if (claim.status === "attached") {
+				claimSnapshot = await readRuntimeSnapshot(runtime);
+			}
 		}
-		return runtime;
+		return { runtime, snapshot: claimSnapshot };
 	};
+
+	const getRuntime = async (
+		ctx: ExtensionContext,
+		options: { claim?: boolean; force?: boolean; onlyIfUnattached?: boolean; reason?: string; eventReason?: string } = {},
+	): Promise<RuntimeContext> => (await getRuntimeWithSnapshot(ctx, options)).runtime;
 
 	const refreshProjectView = async (ctx: ExtensionContext, suppliedSnapshot?: RuntimeSnapshot, suppliedAnchor?: Awaited<ReturnType<typeof readProjectAnchor>>) => {
 		const activeRuntime = await getRuntime(ctx);
@@ -751,6 +1063,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		});
 		if (!openMessages.length) return 0;
 		return planLeaderMailboxBatch(openMessages, {
+			actors: snapshot.actors,
+			actions: snapshot.actions,
 			activeWorkstreamId,
 			wakeOnly: false,
 			triggerTurn: false,
@@ -798,7 +1112,23 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	const runtimeModelFromSnapshot = async (ctx: ExtensionContext, activeRuntime: RuntimeContext, snapshot: RuntimeSnapshot) => {
 		let view = latestProjectView;
-		if (!view) view = (await refreshProjectView(ctx, snapshot)).view;
+		if (!view) {
+			view = (await refreshProjectView(ctx, snapshot)).view;
+		} else {
+			const currentHash = projectViewRefreshFingerprint(snapshot);
+			if (currentHash !== projectViewSnapshotHash) {
+				view = buildProjectView({
+					runtime: activeRuntime,
+					snapshot,
+					git: view.git,
+					experiments: view.experiments ?? [],
+					anchor: view.anchor,
+					siblingBranches: view.siblingBranches,
+				});
+				latestProjectView = view;
+				projectViewSnapshotHash = currentHash;
+			}
+		}
 		return assembleRuntimeBoardModel(ctx, activeRuntime, snapshot, view);
 	};
 
@@ -947,6 +1277,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			triggerTurn?: boolean;
 			deferWhenBusy?: boolean;
 			wakeOnly?: boolean;
+			framingMode?: "wake" | "background";
 			workstreamId?: string;
 			includeOtherWorkstreams?: boolean;
 		} = {},
@@ -970,10 +1301,12 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		}
 		const sessionId = ctx.sessionManager.getSessionId();
 		let snapshot = await readRuntimeSnapshot(activeRuntime);
-		snapshot = await reconcileStaleCodexMailbox(activeRuntime, snapshot);
-		for (const message of snapshot.messages) {
-			if (message.status === "superseded") supersededMessageIds.add(message.id);
-		}
+		const initialAttachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, sessionId);
+		snapshot = await reconcileStaleSubagentMailbox(activeRuntime, snapshot, {
+			forSessionId: initialAttachment ? sessionId : undefined,
+			forAttachmentEpoch: initialAttachment?.epoch ?? undefined,
+		});
+		syncSupersededMessageIds(activeRuntime, snapshot);
 		const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, sessionId);
 		if (!attachment) {
 			return emptyOutcome("deferred", { deferredWaking: true });
@@ -989,7 +1322,9 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const plan = planLeaderMailboxBatch(openMessages, {
 			wakeOnly: options.wakeOnly === true,
 			triggerTurn: options.triggerTurn !== false,
+			framingMode: options.framingMode,
 			actors: snapshot.actors,
+			actions: snapshot.actions,
 			currentSessionId: sessionId,
 			activeWorkstreamId: options.workstreamId ?? activeWorkstreamId,
 			includeOtherWorkstreams: options.includeOtherWorkstreams === true,
@@ -1006,20 +1341,25 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				attachmentEpoch: attachment.epoch ?? null,
 			});
 		}
-		for (const item of plan.superseded) {
-			await settleRuntimeMessage(activeRuntime, item.message.id, "superseded", {
+		const supersededSettlements = plan.superseded.map((item) => ({
+			messageId: item.message.id,
+			status: "superseded",
+			details: {
 				actorId: RESEARCH_LEADER_ACTOR_ID,
 				sessionId,
 				attachmentEpoch: attachment.epoch ?? null,
 				reason: item.reason,
-			});
-			supersededMessageIds.add(item.message.id);
-		}
+			},
+		}));
 		let deliveredCount = 0;
 		if (plan.delivery) {
 			if (options.preempt && !ctx.isIdle()) ctx.abort();
 			const idle = ctx.isIdle();
-			if (!idle && options.deferWhenBusy) {
+			if (!idle && options.deferWhenBusy && !options.preempt) {
+				if (supersededSettlements.length) {
+					await settleRuntimeMessages(activeRuntime, supersededSettlements);
+					for (const item of plan.superseded) supersededMessageIds.add(item.message.id);
+				}
 				return emptyOutcome("deferred", {
 					supersededCount: plan.superseded.length,
 					deferredWaking: plan.shouldWake,
@@ -1040,16 +1380,23 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				},
 				idle
 					? { triggerTurn: plan.triggerTurn }
-					: { triggerTurn: false, deliverAs: "followUp" },
+					: { triggerTurn: false, deliverAs: "nextTurn" },
 			);
-			for (const message of plan.deliverableMessages) {
-				await settleRuntimeMessage(activeRuntime, message.id, "delivered", {
+			const deliveredSettlements = plan.deliverableMessages.map((message) => ({
+				messageId: message.id,
+				status: "delivered",
+				details: {
 					sessionId,
 					actorId: RESEARCH_LEADER_ACTOR_ID,
 					attachmentEpoch: attachment.epoch ?? null,
-				});
-				deliveredCount += 1;
-			}
+				},
+			}));
+			await settleRuntimeMessages(activeRuntime, [...supersededSettlements, ...deliveredSettlements]);
+			for (const item of plan.superseded) supersededMessageIds.add(item.message.id);
+			deliveredCount = plan.deliverableMessages.length;
+		} else if (supersededSettlements.length) {
+			await settleRuntimeMessages(activeRuntime, supersededSettlements);
+			for (const item of plan.superseded) supersededMessageIds.add(item.message.id);
 		}
 		const status: LeaderDeliveryOutcome["status"] = deliveredCount > 0
 			? "delivered"
@@ -1086,6 +1433,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			triggerTurn?: boolean;
 			deferWhenBusy?: boolean;
 			wakeOnly?: boolean;
+			framingMode?: "wake" | "background";
 			workstreamId?: string;
 			includeOtherWorkstreams?: boolean;
 		} = {},
@@ -1128,7 +1476,9 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	const runtimeMailboxWatcher = createRuntimeMailboxWatcher({
 		intervalMs: RUNTIME_MAILBOX_WATCH_INTERVAL_MS,
-		retryWhen: (ctx) => !ctx.isIdle() || runtimeCompactionReserved(ctx),
+		debounceMs: () => postSettleWakeDebounceMs(),
+		canWake: (ctx) => ctx.isIdle() && !ctxHasPendingMessages(ctx) && !editorHasDraft(ctx) && !runtimeCompactionReserved(ctx),
+		retryWhen: (ctx) => !ctx.isIdle() || ctxHasPendingMessages(ctx) || editorHasDraft(ctx) || runtimeCompactionReserved(ctx),
 		drain: async (activeRuntime, ctx) => {
 			if (sessionInheritancePolicy !== "project" || runtime !== activeRuntime) return null;
 			return await drainLeaderMailboxIfAttached(activeRuntime, ctx, {
@@ -1142,7 +1492,18 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			if (ctx.hasUI) ctx.ui.notify(message, "warning");
 		},
 	});
-	const stopRuntimeMailboxWatch = runtimeMailboxWatcher.stop;
+	const cancelPostSettleWake = () => {
+		postSettleWakeNonce += 1;
+		if (postSettleWakeTimer) {
+			clearTimeout(postSettleWakeTimer);
+			postSettleWakeTimer = null;
+		}
+		runtimeMailboxWatcher.cancelDebounce?.();
+	};
+	const stopRuntimeMailboxWatch = () => {
+		cancelPostSettleWake();
+		runtimeMailboxWatcher.stop();
+	};
 	const startRuntimeMailboxWatch = runtimeMailboxWatcher.start;
 
 	const dispatchMessage = async (
@@ -1158,6 +1519,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				messageId: message.id,
 				preempt: options.preempt,
 				triggerTurn: true,
+				deferWhenBusy: true,
 				wakeOnly: false,
 			});
 			return outcome.targetStatus === "deferred"
@@ -1198,6 +1560,16 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				0,
 			);
 		}
+		if (Array.isArray(details.messageIds) && details.messageIds.length > 0) {
+			const supersededInDigest = details.messageIds.filter((id) => supersededMessageIds.has(String(id))).length;
+			if (supersededInDigest === details.messageIds.length) {
+				return new Text(
+					`${theme.fg("success", "✓")} ${theme.fg("dim", `RUNTIME / DIGEST settled · ${details.messageIds.length} superseded updates`)}`,
+					0,
+					0,
+				);
+			}
+		}
 		const content = typeof message.content === "string"
 			? message.content
 			: message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
@@ -1235,8 +1607,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}
 			return card;
 		}
+		const digestSupersededCount = Array.isArray(details.messageIds)
+			? details.messageIds.filter((id) => supersededMessageIds.has(String(id))).length
+			: 0;
 		const labelSuffix = Array.isArray(details.messageIds)
-			? `${details.messageIds.length} updates`
+			? `${details.messageIds.length} updates${digestSupersededCount > 0 ? ` (${digestSupersededCount} superseded)` : ""}`
 			: (details.messageId ?? "unknown");
 		card.addChild(new Text(theme.fg("customMessageLabel", theme.bold(` RUNTIME / ${String(details.type ?? "message").toUpperCase()} `)), 0, 0));
 		card.addChild(new Text(`${theme.fg("accent", compact(details.from ?? "unknown", 54))} ${theme.fg("dim", `· ${labelSuffix}`)}`, 0, 0));
@@ -1323,7 +1698,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			? latestProjectViewReceipt(ctx.sessionManager.getBranch())
 			: undefined;
 		let view: Awaited<ReturnType<typeof refreshProjectView>>["view"] | null = null;
-		supersededMessageIds.clear();
+		resetSupersededMessageIds();
 		materializedMessages.clear();
 		if (event.reason === "new") {
 			const currentSessionId = ctx.sessionManager.getSessionId();
@@ -1379,9 +1754,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			projectViewSnapshotHash = projectViewRefreshFingerprint(snapshot);
 			projectViewDirty = false;
 		}
-		for (const message of snapshot.messages) {
-			if (message.status === "superseded") supersededMessageIds.add(message.id);
-		}
+		syncSupersededMessageIds(activeRuntime, snapshot);
 		if (sessionInheritancePolicy === "analysis") {
 			const sessionId = ctx.sessionManager.getSessionId();
 			if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
@@ -1402,7 +1775,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					ctx,
 				});
 			}
-			await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
+			await deliverLeaderMailbox(activeRuntime, ctx, {
+				snapshot,
+				triggerTurn: false,
+				deferWhenBusy: true,
+				wakeOnly: false,
+				framingMode: "background",
+			});
 		} else {
 			await emitLeaderAttachmentChanged({
 				type: "detached",
@@ -1440,7 +1819,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		runtimeInputCwd = undefined;
 		localSessionId = undefined;
 		localAttachmentEpoch = undefined;
-		supersededMessageIds.clear();
+		resetSupersededMessageIds();
 		materializedMessages.clear();
 		projectViewSnapshotHash = "";
 		projectViewDirty = true;
@@ -1454,25 +1833,27 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	pi.on("input", async (event, ctx) => {
 		if (event.source === "extension") return;
+		cancelPostSettleWake();
 		lastUserPrompt = event.text.trim();
 		if (/^\/runtime\s+analysis(?:\s|$)/.test(event.text.trim())) return;
 		try {
-			const activeRuntime = await getRuntime(ctx, { claim: sessionInheritancePolicy === "project" });
+			const { runtime: activeRuntime, snapshot } = await getRuntimeWithSnapshot(ctx, { claim: sessionInheritancePolicy === "project" });
 			attachmentLossNotified = false;
 			if (isAnalysisSession()) {
 				if (isProjectAwareSession()) {
-					await refreshProjectView(ctx);
+					projectViewDirty = true;
 				}
 			} else if (sessionInheritancePolicy === "project") {
 				startRuntimeMailboxWatch(activeRuntime, ctx);
-				const { snapshot } = await refreshProjectView(ctx);
 				const delivery = await deliverLeaderMailbox(activeRuntime, ctx, {
 					snapshot,
 					triggerTurn: false,
+					deferWhenBusy: true,
 					wakeOnly: false,
+					framingMode: "background",
 				});
 				if (delivery.deliveredCount > 0 || delivery.supersededCount > 0) {
-					await refreshProjectView(ctx);
+					projectViewDirty = true;
 				}
 			}
 		} catch (error) {
@@ -1485,7 +1866,12 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		}
 	});
 
+	pi.on("session_before_switch", () => {
+		cancelPostSettleWake();
+	});
+
 	pi.on("session_tree", (_event, ctx) => {
+		cancelPostSettleWake();
 		activeWorkstreamId = resolveSessionWorkstream(ctx.sessionManager.getBranch());
 		persistedProjectView = isProjectAwareSession() ? latestProjectViewReceipt(ctx.sessionManager.getBranch()) : undefined;
 	});
@@ -1498,8 +1884,12 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${leaderDelegationPrompt(ctx)}`;
 		}
 		if (!isProjectAwareSession()) return;
-		const activeRuntime = await getRuntime(ctx);
-		const snapshot = await readRuntimeSnapshot(activeRuntime);
+		const storedSnapshot = latestProjectViewReceipt(ctx.sessionManager.getBranch());
+		if (storedSnapshot) {
+			persistedProjectView = storedSnapshot;
+			return;
+		}
+		const { snapshot } = await getRuntimeWithSnapshot(ctx);
 		if (!isAnalysisSession() && !runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, ctx.sessionManager.getSessionId())) return;
 		const anchor = await readProjectAnchor(ctx.cwd);
 		if (
@@ -1508,11 +1898,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			|| (anchor?.fingerprint ?? null) !== (latestProjectView?.anchor?.fingerprint ?? null)
 		) {
 			await refreshProjectView(ctx, snapshot, anchor);
-		}
-		const storedSnapshot = latestProjectViewReceipt(ctx.sessionManager.getBranch());
-		if (storedSnapshot) {
-			persistedProjectView = storedSnapshot;
-			return;
 		}
 		const { content, ...details } = await ensureProjectSnapshot(ctx);
 		return {
@@ -1526,6 +1911,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
+		cancelPostSettleWake();
 		projectWorkThisRun = false;
 		projectToolsThisRun.clear();
 		if (isAnalysisSession()) return;
@@ -1555,10 +1941,21 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const activeRuntime = await getRuntime(ctx);
 		const sessionId = ctx.sessionManager.getSessionId();
 		const consumableIds = [...materializedMessages].flatMap(([messageId, materialized]) => {
-			// A blocking request is only settled when a response/approval is
-			// actually queued. Merely showing it to the Leader must not make the
-			// Runtime inbox look empty while the underlying job still waits.
-			return materialized.type === "ask" && materialized.requestId ? [] : [messageId];
+			// Only keep a blocking request unconsumed when its backend supports
+			// subagent action=respond (Codex or explicitly respondable). Non-respondable
+			// asks (Pi/Antigravity) are consumed after the Leader sees them so they never
+			// linger immortal in delivered state across epochs.
+			const respondableAsk = isRespondableRuntimeAsk({
+				type: materialized.type,
+				from: materialized.from,
+				metadata: {
+					requestId: materialized.requestId,
+					jobId: materialized.jobId,
+					backend: materialized.backend,
+					...(materialized.respondable !== undefined ? { respondable: materialized.respondable } : {}),
+				},
+			});
+			return respondableAsk ? [] : [messageId];
 		});
 		if (consumableIds.length) {
 			await consumeRuntimeMessagesForAttachment(activeRuntime, consumableIds, {
@@ -1638,11 +2035,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("context", async (event, ctx) => {
-		const activeRuntime = await getRuntime(ctx);
-		const snapshot = await readRuntimeSnapshot(activeRuntime);
-		for (const message of snapshot.messages) {
-			if (message.status === "superseded") supersededMessageIds.add(message.id);
-		}
+		const { runtime: activeRuntime, snapshot } = await getRuntimeWithSnapshot(ctx);
+		syncSupersededMessageIds(activeRuntime, snapshot);
 		const sessionId = ctx.sessionManager.getSessionId();
 		if (!isAnalysisSession() && !runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
 			ctx.abort();
@@ -1660,28 +2054,62 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			);
 			return { messages: projectResearchContextMessages(cleanMessages) };
 		}
-		const runtimeMessagesById = new Map(snapshot.messages.map((message) => [message.id, message]));
-		const messages = event.messages.filter((message) => {
-			if (isAnalysisSession() && message.role === "custom" && message.customType === RUNTIME_MESSAGE_KIND) return false;
-			if (message.role !== "custom" || message.customType !== RUNTIME_MESSAGE_KIND) return true;
-			const messageIds = [
-				...(message.details?.messageId ? [String(message.details.messageId)] : []),
-				...(Array.isArray(message.details?.messageIds) ? message.details.messageIds.map(String) : []),
-			].filter(Boolean);
-			if (!messageIds.length) return true;
-			const attachmentEpoch = String(message.details?.attachmentEpoch ?? "") || null;
-			for (const messageId of messageIds) {
-				const runtimeMessage = runtimeMessagesById.get(messageId);
-				if (runtimeMessage?.status === "queued" || runtimeMessage?.status === "delivered") {
-					materializedMessages.set(messageId, {
-						attachmentEpoch,
-						requestId: String(runtimeMessage.metadata?.requestId ?? (messageIds.length === 1 ? message.details?.requestId : "") ?? "") || null,
-						type: String(runtimeMessage.type ?? (messageIds.length === 1 ? message.details?.type : "") ?? "") || null,
-					});
+		const hasRuntimeMessages = event.messages.some(
+			(message) => message.role === "custom" && message.customType === RUNTIME_MESSAGE_KIND,
+		);
+		let messages = event.messages;
+		if (hasRuntimeMessages) {
+			if (isAnalysisSession()) {
+				messages = event.messages.filter(
+					(message) => !(message.role === "custom" && message.customType === RUNTIME_MESSAGE_KIND),
+				);
+			} else {
+				const neededIds = new Set<string>();
+				for (const message of event.messages) {
+					if (message.role !== "custom" || message.customType !== RUNTIME_MESSAGE_KIND) continue;
+					if (message.details?.messageId) neededIds.add(String(message.details.messageId));
+					if (Array.isArray(message.details?.messageIds)) {
+						for (const id of message.details.messageIds) if (id) neededIds.add(String(id));
+					}
+				}
+				if (neededIds.size > 0) {
+					const runtimeMessagesById = new Map<string, RuntimeMessage>();
+					for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
+						const candidate = snapshot.messages[index];
+						if (neededIds.has(candidate.id)) {
+							runtimeMessagesById.set(candidate.id, candidate);
+							if (runtimeMessagesById.size === neededIds.size) break;
+						}
+					}
+					for (const message of event.messages) {
+						if (message.role !== "custom" || message.customType !== RUNTIME_MESSAGE_KIND) continue;
+						const messageIds = [
+							...(message.details?.messageId ? [String(message.details.messageId)] : []),
+							...(Array.isArray(message.details?.messageIds) ? message.details.messageIds.map(String) : []),
+						].filter(Boolean);
+						if (!messageIds.length) continue;
+						const attachmentEpoch = String(message.details?.attachmentEpoch ?? "") || null;
+						for (const messageId of messageIds) {
+							const runtimeMessage = runtimeMessagesById.get(messageId);
+							if (runtimeMessage?.status === "queued" || runtimeMessage?.status === "delivered") {
+								materializedMessages.set(messageId, {
+									attachmentEpoch,
+									requestId: String(runtimeMessage.metadata?.requestId ?? (messageIds.length === 1 ? message.details?.requestId : "") ?? "") || null,
+									type: String(runtimeMessage.type ?? (messageIds.length === 1 ? message.details?.type : "") ?? "") || null,
+									from: String(runtimeMessage.from ?? (messageIds.length === 1 ? message.details?.from : "") ?? "") || null,
+									jobId: String(runtimeMessage.metadata?.jobId ?? (messageIds.length === 1 ? message.details?.jobId : "") ?? "") || null,
+									backend: String(runtimeMessage.metadata?.backend ?? (messageIds.length === 1 ? message.details?.backend : "") ?? "") || null,
+									respondable: typeof runtimeMessage.metadata?.respondable === "boolean"
+										? runtimeMessage.metadata.respondable
+										: (messageIds.length === 1 && typeof message.details?.respondable === "boolean" ? message.details.respondable : undefined),
+								});
+							}
+						}
+					}
+					messages = sanitizeRuntimeContextMessages(event.messages, snapshot, runtimeMessagesById);
 				}
 			}
-			return true;
-		});
+		}
 		return {
 			messages: materializeProjectViewContext(
 				projectResearchContextMessages(messages),
@@ -1785,16 +2213,51 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		let deferredOtherWorkstreamCount = 0;
 		if (sessionInheritancePolicy === "project") {
 			activeRuntime ??= await getRuntime(ctx);
-			const delivered = await drainLeaderMailboxIfAttached(activeRuntime, ctx, {
-				triggerTurn: true,
-				deferWhenBusy: true,
-				wakeOnly: true,
-			});
-			if (delivered?.delivered || delivered?.cleaned) runtimeChanged = true;
-			deferredOtherWorkstreamCount = delivered?.deferredOtherWorkstreamCount ?? 0;
+			const debounceMs = postSettleWakeDebounceMs();
+			if (debounceMs === 0) {
+				const delivered = await drainLeaderMailboxIfAttached(activeRuntime, ctx, {
+					triggerTurn: true,
+					deferWhenBusy: true,
+					wakeOnly: true,
+				});
+				if (delivered?.delivered || delivered?.cleaned) runtimeChanged = true;
+				deferredOtherWorkstreamCount = delivered?.deferredOtherWorkstreamCount ?? 0;
+			} else {
+				const snapshot = await readRuntimeSnapshot(activeRuntime);
+				deferredOtherWorkstreamCount = deferredOtherWorkstreamCountForSnapshot(snapshot, ctx.sessionManager.getSessionId());
+				cancelPostSettleWake();
+				const expectedNonce = postSettleWakeNonce;
+				const expectedRuntime = activeRuntime;
+				postSettleWakeTimer = setTimeout(() => {
+					postSettleWakeTimer = null;
+					void (async () => {
+						if (expectedNonce !== postSettleWakeNonce) return;
+						if (sessionInheritancePolicy !== "project" || runtime !== expectedRuntime) return;
+						if (!ctx.isIdle() || ctxHasPendingMessages(ctx) || editorHasDraft(ctx) || runtimeCompactionReserved(ctx)) {
+							runtimeMailboxWatcher.wake();
+							return;
+						}
+						const delivered = await drainLeaderMailboxIfAttached(expectedRuntime, ctx, {
+							triggerTurn: true,
+							deferWhenBusy: true,
+							wakeOnly: true,
+						});
+						if (expectedNonce !== postSettleWakeNonce) return;
+						if (delivered?.delivered || delivered?.cleaned) {
+							projectViewDirty = true;
+							await refreshStatus(ctx);
+						} else if ((delivered?.deferredOtherWorkstreamCount ?? 0) > 0) {
+							await refreshStatus(ctx);
+						}
+					})().catch((error) => {
+						if (ctx.hasUI) ctx.ui.notify(`Runtime mailbox wake failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+					});
+				}, debounceMs);
+				postSettleWakeTimer.unref?.();
+			}
 		}
 		if (runtimeChanged) {
-			await refreshProjectView(ctx);
+			projectViewDirty = true;
 			await refreshStatus(ctx);
 		} else if (deferredOtherWorkstreamCount > 0) {
 			await refreshStatus(ctx);
@@ -1923,6 +2386,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 						const delivery = await deliverLeaderMailbox(activeRuntime, ctx, {
 							snapshot,
 							triggerTurn: true,
+							deferWhenBusy: true,
 							wakeOnly: false,
 						});
 						if (delivery.deliveredCount > 0 || delivery.supersededCount > 0) {
@@ -1983,7 +2447,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					persistedProjectView = undefined;
 					attachmentLossNotified = false;
 					const { snapshot } = await refreshProjectView(ctx);
-					await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
+					await deliverLeaderMailbox(activeRuntime, ctx, {
+						snapshot,
+						triggerTurn: false,
+						deferWhenBusy: true,
+						wakeOnly: false,
+						framingMode: "background",
+					});
 					ctx.ui.notify("This Session is now the Leader Session. Execution tools and the durable Leader mailbox are active; a previous Leader will stop at its next model boundary.", "warning");
 					await refreshStatus(ctx);
 					return;
@@ -2052,7 +2522,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 						ctx,
 					});
 					const { snapshot } = await refreshProjectView(ctx);
-					await deliverLeaderMailbox(activeRuntime, ctx, { snapshot, triggerTurn: false, wakeOnly: false });
+					await deliverLeaderMailbox(activeRuntime, ctx, {
+						snapshot,
+						triggerTurn: false,
+						deferWhenBusy: true,
+						wakeOnly: false,
+						framingMode: "background",
+					});
 					ctx.ui.notify("Project inheritance restored. ProjectView and open mailbox messages will enter subsequent turns.", "info");
 					await refreshStatus(ctx);
 					return;
@@ -2210,6 +2686,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				if (attachment && sessionInheritancePolicy === "project") {
 					await deliverLeaderMailbox(activeRuntime, ctx, {
 						triggerTurn: true,
+						deferWhenBusy: true,
 						wakeOnly: false,
 					});
 				}
@@ -2261,16 +2738,29 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("mailbox", {
-		description: "Inspect mailbox, or /mailbox clear to dismiss Leader messages while retaining requests awaiting answers",
+		description: "Inspect mailbox, or /mailbox clear [--all] to dismiss Leader messages (retaining live respondable requests unless --all)",
 		handler: async (args, ctx) => {
 			try {
-				const mode = args.trim();
-				if (!["", "all", "clear"].includes(mode)) throw new Error("Usage: /mailbox [all|clear]");
+				const parts = args.trim().split(/\s+/).filter(Boolean);
+				const sub = parts[0] ?? "";
+				const flag = parts[1] ?? "";
+				const valid = (sub === "" && !flag)
+					|| (sub === "all" && !flag)
+					|| (sub === "clear" && (!flag || flag === "--all") && parts.length <= 2);
+				if (!valid) throw new Error("Usage: /mailbox [all|clear [--all]]");
 				const activeRuntime = await getRuntime(ctx);
-				if (mode !== "clear") { ctx.ui.notify(inboxLines(await readRuntimeSnapshot(activeRuntime), mode === "all"), "info"); return; }
+				if (sub !== "clear") { ctx.ui.notify(inboxLines(await readRuntimeSnapshot(activeRuntime), sub === "all"), "info"); return; }
 				if (isAnalysisSession()) throw new Error("Clear the mailbox from the attached Leader Session.");
-				const result = await clearRuntimeMailbox(activeRuntime, { sessionId: ctx.sessionManager.getSessionId(), attachmentEpoch: localAttachmentEpoch });
-				ctx.ui.notify(`Cleared ${result.cleared} Leader messages; retained ${result.retainedRequests} requests awaiting answers. History and running jobs are unchanged; already injected messages cannot be recalled.`, "info");
+				const includeAllAsks = flag === "--all";
+				const result = await clearRuntimeMailbox(activeRuntime, {
+					sessionId: ctx.sessionManager.getSessionId(),
+					attachmentEpoch: localAttachmentEpoch,
+					includeAllAsks,
+					resolveLiveJob: buildLiveJobResolver(activeRuntime),
+				});
+				syncSupersededMessageIds(activeRuntime, await readRuntimeSnapshot(activeRuntime));
+				await refreshStatus(ctx);
+				ctx.ui.notify(`Reconciled ${result.reconciled} stale and cleared ${result.cleared} Leader messages; retained ${result.retainedRequests} live requests awaiting answers. History and running jobs are unchanged; already injected messages cannot be recalled.`, "info");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 			}

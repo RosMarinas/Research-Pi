@@ -14,13 +14,20 @@ import { residentRequest } from "../.pi/lib/web-terminal.mjs";
 import { stopNativeRuntime } from "../.pi/lib/native-runtime-launcher.mjs";
 import { chooseFolder, droppedFolder } from "./folder-picker.mjs";
 import {
+  activeWatches,
   actorDelegationBoard,
   actorNetwork,
   actorTimeline,
+  readRuntimeActionHistory,
+  runtimeMailboxState,
   runtimeRows,
   experimentHistory,
 } from "./runtime-panel.mjs";
-import { workspaceIndex } from "./worktrees.mjs";
+import {
+  cachedWorkspaceEntry,
+  invalidateWorkspaceIndex,
+  workspaceIndex,
+} from "./worktrees.mjs";
 import {
   listWorktreeFiles,
   searchWorktreeFiles,
@@ -113,7 +120,25 @@ if (serverConfig.tailscale) {
     chooseAvailable: serverConfig.autoHttpsPort,
   });
 }
-let allowedOrigins = new Map();
+let allowedOrigins =
+  serverConfig.port > 0
+    ? buildAllowedOrigins({
+        port: serverConfig.port,
+        tailscaleOrigin: tailnet?.origin,
+      })
+    : new Map();
+function ensureAllowedOrigins() {
+  if (!allowedOrigins.size) {
+    const addr = server.address();
+    if (addr && typeof addr === "object" && addr.port) {
+      allowedOrigins = buildAllowedOrigins({
+        port: addr.port,
+        tailscaleOrigin: tailnet?.origin,
+      });
+    }
+  }
+  return allowedOrigins;
+}
 async function readJsonBody(req) {
   if (!req.headers["content-type"]?.startsWith("application/json")) {
     throw Object.assign(new Error("JSON required"), { status: 415 });
@@ -133,6 +158,10 @@ async function readJsonBody(req) {
   }
 }
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
+async function readWatches() {
+  const saved = await json(join(root, "supervisor", "watches.json")).catch(() => null);
+  return Array.isArray(saved?.watches) ? saved.watches : [];
+}
 const hostsDir = join(root, "native-hosts");
 async function projectById(id) {
   if (!/^[a-f0-9]{24}(?:-analysis)?$/.test(id)) return null;
@@ -155,25 +184,46 @@ async function projectById(id) {
     return null;
   }
 }
+const PROJECTS_TTL_MS = 1500;
+let projectsCache = null;
+let projectsInFlight = null;
+function invalidateWorkspaceState() {
+  projectsCache = null;
+  invalidateWorkspaceIndex(root);
+}
 async function projectForRead(id) {
   if (!/^[a-f0-9]{24}(?:-analysis)?$/.test(id)) return null;
   return (
     (await projectById(id)) ||
+    cachedWorkspaceEntry(root, id) ||
     (await workspaceIndex(install, root, await projects())).find((p) => p.id === id) ||
     null
   );
 }
-async function projects() {
-  const ids = await readdir(hostsDir).catch((e) => {
-    if (e.code === "ENOENT") return [];
-    throw e;
+async function projects({ fresh = false } = {}) {
+  const now = Date.now();
+  if (!fresh && projectsCache && now - projectsCache.at < PROJECTS_TTL_MS) {
+    return projectsCache.value;
+  }
+  if (!fresh && projectsInFlight) return await projectsInFlight;
+  const task = (async () => {
+    const ids = await readdir(hostsDir).catch((e) => {
+      if (e.code === "ENOENT") return [];
+      throw e;
+    });
+    const live = (await Promise.all(ids.map(projectById)))
+      .filter(Boolean)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    await bridges.prune(new Set(live.map((h) => h.id))).catch(() => {});
+    await Promise.all(live.map((h) => bridges.ensure(h).catch(() => {})));
+    const result = live.filter((host) => !host.id.endsWith("-analysis"));
+    projectsCache = { at: Date.now(), value: result };
+    return result;
+  })().finally(() => {
+    if (projectsInFlight === task) projectsInFlight = null;
   });
-  const live = (await Promise.all(ids.map(projectById)))
-    .filter(Boolean)
-    .sort((a, b) => a.name.localeCompare(b.name));
-  await bridges.prune(new Set(live.map((h) => h.id))).catch(() => {});
-  await Promise.all(live.map((h) => bridges.ensure(h).catch(() => {})));
-  return live.filter(host => !host.id.endsWith("-analysis"));
+  projectsInFlight = task;
+  return await task;
 }
 // Actor panes render their own transcript. Keep only the Leader session metadata.
 function actorSession({ entries, turn, ...state }) {
@@ -181,11 +231,66 @@ function actorSession({ entries, turn, ...state }) {
 }
 // A pane acknowledges a transcript only after rendering it. Compare content rather
 // than row counts so replacements, retries and changed tool results are detected.
+const rowDigestObjects = new WeakMap();
+const scopeRowDigests = new Map();
+const MAX_DIGEST_SCOPES = 32;
+const MAX_DIGEST_CACHE_BYTES = 4 * 1024 * 1024;
+const MAX_CACHED_ROW_CHARS = 65536;
+let totalDigestCacheBytes = 0;
+
+function evictScopeDigests() {
+  while (
+    scopeRowDigests.size > MAX_DIGEST_SCOPES ||
+    (totalDigestCacheBytes > MAX_DIGEST_CACHE_BYTES && scopeRowDigests.size > 1)
+  ) {
+    const oldestKey = scopeRowDigests.keys().next().value;
+    const oldest = scopeRowDigests.get(oldestKey);
+    scopeRowDigests.delete(oldestKey);
+    totalDigestCacheBytes -= oldest?.bytes || 0;
+  }
+}
+
 function conditionalTranscript(view, field, known, scope) {
   const digest = (value) =>
     createHash("sha256").update(JSON.stringify(value)).digest("base64url");
   const rows = view[field];
-  const versions = Array.isArray(rows) ? rows.map(digest) : null;
+  let versions = null;
+  if (Array.isArray(rows)) {
+    const scopeKey = JSON.stringify([field, scope]);
+    const prevScope = scopeRowDigests.get(scopeKey);
+    const prevRows = prevScope?.rows || null;
+    const nextRows = new Map();
+    let nextBytes = 0;
+    versions = rows.map((row, idx) => {
+      if (row && typeof row === "object") {
+        const cachedObj = rowDigestObjects.get(row);
+        if (cachedObj) return cachedObj;
+      }
+      const serialized = JSON.stringify(row);
+      const rowKey =
+        row && typeof row === "object" && typeof row.id === "string" && row.id
+          ? row.id
+          : idx;
+      const prev = prevRows?.get(rowKey);
+      const hash =
+        prev && prev.json === serialized
+          ? prev.hash
+          : createHash("sha256").update(serialized).digest("base64url");
+      if (row && typeof row === "object") rowDigestObjects.set(row, hash);
+      if (serialized.length <= MAX_CACHED_ROW_CHARS) {
+        nextRows.set(rowKey, { json: serialized, hash });
+        nextBytes += serialized.length * 2 + 64;
+      }
+      return hash;
+    });
+    if (prevScope) {
+      totalDigestCacheBytes -= prevScope.bytes;
+      scopeRowDigests.delete(scopeKey);
+    }
+    scopeRowDigests.set(scopeKey, { rows: nextRows, bytes: nextBytes });
+    totalDigestCacheBytes += nextBytes;
+    evictScopeDigests();
+  }
   const version = digest([scope, versions]);
   view.transcriptVersion = version;
   if (known === version) delete view[field];
@@ -217,6 +322,7 @@ const allowed = new Set([
   "thinking.set",
   "catalog.command",
   "session.new", "session.fork", "session.fork.status", "session.fork.choices",
+  "session.clearQueue", "queue.clear",
   "workflow.start", "workflow.action", "session.controls", "session.stats", "session.name",
   "tree.navigate", "tree.status", "tree.cancel",
   "terminal.command",
@@ -282,6 +388,7 @@ const files = bundleManifest
         "worktree-tree",
         "feed-rows",
         "tool-activity",
+        "watch-times",
         "research-events",
         "evidence",
         "feed-render",
@@ -382,7 +489,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const ctx = resolveRequestContext({
       headers: req.headers,
-      allowedOrigins,
+      allowedOrigins: ensureAllowedOrigins(),
       tailscaleLogin: tailnet?.login,
     });
     const url = new URL(req.url, ctx.origin);
@@ -548,7 +655,8 @@ const server = http.createServer(async (req, res) => {
       } catch {
         throw Error("Failed to start Host; check the project's Host logs");
       }
-      const found = (await projects()).find((p) => p.cwd === cwd);
+      invalidateWorkspaceState();
+      const found = (await projects({ fresh: true })).find((p) => p.cwd === cwd);
       if (!found) throw Error("Project Host is not ready yet");
       await bridges.ensure(found);
       return output(200, { id: found.id });
@@ -562,6 +670,7 @@ const server = http.createServer(async (req, res) => {
       if (!host && req.method === "POST") {
         // The terminal launcher serializes startup and reuses a concurrent launch.
         await runHostCommand(["runtime", "start", "--analysis", "--workspace", leader.cwd]);
+        invalidateWorkspaceState();
         host = await projectById(id);
       }
       if (!host || host.cwd !== leader.cwd) return output(404, { error: "Analysis Host is offline" });
@@ -577,6 +686,7 @@ const server = http.createServer(async (req, res) => {
       if (lifecycleRoute[2] === "stop") {
         await stopNativeRuntime(project);
         await bridges.dispose(project.id);
+        invalidateWorkspaceState();
         return output(200, { ok: true, id: project.id });
       }
       try {
@@ -584,6 +694,7 @@ const server = http.createServer(async (req, res) => {
       } catch {
         throw Error("Failed to restart Host; check the project's Host logs");
       }
+      invalidateWorkspaceState();
       const restarted = await projectById(project.id);
       if (!restarted || restarted.instance === project.instance)
         throw Error("Host restart did not produce a new instance");
@@ -594,17 +705,87 @@ const server = http.createServer(async (req, res) => {
         instance: restarted.instance,
       });
     }
+    const mailboxDismissRoute =
+      /^\/api\/worktrees\/([a-f0-9]{24}(?:-analysis)?)\/mailbox\/dismiss$/.exec(
+        path,
+      );
+    if (mailboxDismissRoute) {
+      if (req.method !== "POST")
+        return output(405, { error: "Method not allowed" });
+      const treeId = mailboxDismissRoute[1];
+      const tree = await projectForRead(treeId);
+      if (!tree) return output(404, { error: "Worktree not found" });
+      const runtimeApi = await import(
+        pathToFileURL(join(install, ".pi/lib/research-runtime.mjs"))
+      );
+      const scope = await runtimeApi.resolveResearchRuntime(tree.cwd, {
+        runtimeRoot: join(root, "runtime/projects"),
+      });
+      const clearAll = input.clearAll === true;
+      const includeTurnQueue = input.includeTurnQueue === true;
+      const rawIds = Array.isArray(input.messageIds)
+        ? input.messageIds
+            .filter((id) => typeof id === "string" && id.trim())
+            .map((id) => id.trim())
+            .slice(0, 200)
+        : [];
+      let dismissedIds = [];
+      let snapshot;
+      if (clearAll) {
+        const res = await runtimeApi.clearRuntimeMailbox(scope, {
+          includeAllAsks: true,
+          reason: "dismissed_by_user",
+        });
+        dismissedIds = Array.isArray(res?.dismissedIds) ? res.dismissedIds : [];
+        snapshot = await runtimeApi.readRuntimeSnapshot(scope);
+      } else if (rawIds.length) {
+        const res = await runtimeApi.dismissRuntimeMailboxMessages(
+          scope,
+          rawIds,
+          { to: "research-leader", reason: "dismissed_by_user" },
+        );
+        snapshot =
+          res?.snapshot || (await runtimeApi.readRuntimeSnapshot(scope));
+        dismissedIds = Array.isArray(res?.dismissedIds)
+          ? res.dismissedIds
+          : [];
+      } else {
+        snapshot = await runtimeApi.readRuntimeSnapshot(scope);
+      }
+
+      let turnQueueCleared = false;
+      if (includeTurnQueue) {
+        const liveHost = await projectById(treeId);
+        if (liveHost) {
+          try {
+            const bridge = await bridges.ensure(liveHost);
+            await bridge.clearQueue(
+              typeof input.sessionId === "string" && input.sessionId
+                ? input.sessionId
+                : undefined,
+            );
+            turnQueueCleared = true;
+          } catch {
+            // Best-effort when host is offline, reconnecting, or not yet restarted.
+          }
+        }
+      }
+
+      const mailbox = runtimeMailboxState(snapshot, runtimeApi);
+      return output(200, {
+        ok: true,
+        dismissedIds,
+        turnQueueCleared,
+        ...mailbox,
+      });
+    }
     const runtimeRoute =
       /^\/api\/worktrees\/([a-f0-9]{24}(?:-analysis)?)\/(runtime|timeline|board|experiments|topology|memory-entry|watch-job)$/.exec(
         path,
       );
     if (req.method === "GET" && runtimeRoute) {
       const treeId = runtimeRoute[1];
-      const tree =
-        (await projectById(treeId)) ||
-        (await workspaceIndex(install, root, await projects())).find(
-          (p) => p.id === treeId,
-        );
+      const tree = await projectForRead(treeId);
       if (!tree) return output(404, { error: "Worktree not found" });
       const runtimeApi = await import(
         pathToFileURL(join(install, ".pi/lib/research-runtime.mjs"))
@@ -614,12 +795,10 @@ const server = http.createServer(async (req, res) => {
       });
       const query = url.searchParams;
       if (runtimeRoute[2] === "watch-job") {
-        const watch = await json(
-          join(root, "supervisor", "watches.json"),
-        ).catch(() => ({ watches: [] }));
+        const watches = await readWatches();
         return output(
           200,
-          watch.watches
+          watches
             .filter(
               (w) =>
                 w.kind === "slurm" &&
@@ -690,7 +869,7 @@ const server = http.createServer(async (req, res) => {
             snapshot,
             scope.workspaceKey,
             runtimeApi,
-            await runtimeApi.readRuntimeEvents(scope),
+            await readRuntimeActionHistory(scope),
           ),
         );
       if (runtimeRoute[2] === "timeline")
@@ -700,10 +879,17 @@ const server = http.createServer(async (req, res) => {
             snapshot,
             scope.workspaceKey,
             runtimeApi,
-            await runtimeApi.readRuntimeEvents(scope),
+            await readRuntimeActionHistory(scope),
           ),
         );
-      return output(200, runtimeRows(snapshot, scope.workspaceKey, runtimeApi));
+      const rows = runtimeRows(snapshot, scope.workspaceKey, runtimeApi);
+      if (!query.has("watches") && !query.has("mailbox")) return output(200, rows);
+      const mailbox = runtimeMailboxState(snapshot, runtimeApi);
+      return output(200, {
+        rows,
+        watches: activeWatches(await readWatches(), scope, tree.cwd),
+        ...mailbox,
+      });
     }
     if (req.method === "GET" && path === "/api/worktree-status") {
       return output(200, Object.fromEntries(bridges.statuses(sidebarLeaderStatus)));
@@ -735,8 +921,11 @@ const server = http.createServer(async (req, res) => {
         const bridge = await bridges.ensure(project);
         const checkOtherOwners = async (target) => {
           const base = join(root, "native-hosts");
+          const isAnalysis = project.id.endsWith("-analysis");
+          const dirs = await readdir(base).catch(() => []);
           await Promise.all(
-            (await readdir(base)).map(async (dir) => {
+            dirs.map(async (dir) => {
+              if (dir.endsWith("-analysis") !== isAnalysis) return;
               const rec = await json(join(base, dir, "access.json")).catch(
                 () => null,
               );
@@ -751,8 +940,8 @@ const server = http.createServer(async (req, res) => {
               } catch {
                 return;
               }
-              const reply = await residentRequest(rec);
-              if (reply.state?.sessionId === target)
+              const reply = await residentRequest(rec).catch(() => null);
+              if (reply?.state?.sessionId === target)
                 throw Error("Session is currently open in another Host");
             }),
           );
@@ -929,21 +1118,68 @@ const server = http.createServer(async (req, res) => {
     if (events && req.method === "GET") {
       const project = await projectById(events[1]);
       // A worktree switch can close the EventSource while host discovery awaits I/O.
-      if (res.destroyed) return;
+      if (res.destroyed || res.writableEnded) return;
       if (!project) throw Error("Project is not connected");
       const bridge = await bridges.ensure(project);
-      if (res.destroyed) return;
+      if (res.destroyed || res.writableEnded) return;
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         Connection: "keep-alive",
       });
-      res.write("event: connection\ndata: " + JSON.stringify(!!bridge.state?.ready) + "\n\n");
+      const SSE_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
+      const SSE_HEARTBEAT_MS = 25_000;
+      let closed = false;
+      let heartbeat = null;
+      let unsubscribeBridge = null;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        unsubscribeBridge?.();
+        unsubscribeBridge = null;
+      };
+      const writeSse = (chunk) => {
+        if (closed || res.destroyed || res.writableEnded) {
+          cleanup();
+          return false;
+        }
+        if (res.writableLength > SSE_MAX_BUFFERED_BYTES) {
+          cleanup();
+          res.destroy();
+          return false;
+        }
+        try {
+          res.write(chunk);
+          return true;
+        } catch {
+          cleanup();
+          res.destroy();
+          return false;
+        }
+      };
+      if (
+        !writeSse(
+          "event: connection\ndata: " +
+            JSON.stringify(!!bridge.state?.ready) +
+            "\n\n",
+        )
+      )
+        return;
       const previewText = createTextPreview();
-      const unsubscribe = bridge.subscribe((event) => {
+      unsubscribeBridge = bridge.subscribe((event) => {
+        if (closed || res.destroyed || res.writableEnded) {
+          cleanup();
+          return;
+        }
         try {
           if (!event) return;
           if (event.type === "status" && event.key === "tokenSpeed") {
-            res.write("event: speed\ndata: " + JSON.stringify(event.value ?? "") + "\n\n");
+            writeSse(
+              "event: speed\ndata: " + JSON.stringify(event.value ?? "") + "\n\n",
+            );
             return;
           }
           const ended =
@@ -957,58 +1193,80 @@ const server = http.createServer(async (req, res) => {
             )
           ) {
             const t = event.event;
-            res.write(
-              "event: tool\ndata: " +
-                JSON.stringify({
-                  id: t.toolCallId,
-                  tool: t.toolName,
-                  args: toolArgs(t.args, t.toolName || t.name || t.tool),
-                  phase:
-                    t.type === "tool_execution_start"
-                      ? "running"
-                      : t.isError
-                        ? "failed"
-                        : "completed",
-                  at: Date.now(),
-                }) +
-                "\n\n",
-            );
+            if (
+              !writeSse(
+                "event: tool\ndata: " +
+                  JSON.stringify({
+                    id: t.toolCallId,
+                    tool: t.toolName,
+                    args: toolArgs(t.args, t.toolName || t.name || t.tool),
+                    phase:
+                      t.type === "tool_execution_start"
+                        ? "running"
+                        : t.isError
+                          ? "failed"
+                          : "completed",
+                    at: Date.now(),
+                  }) +
+                  "\n\n",
+              )
+            )
+              return;
           }
-          if (ended?.role === "assistant" && ended.stopReason === "error")
-            res.write(
-              "event: model-error\ndata: " +
-                JSON.stringify(ended.errorMessage || "Model request failed") +
-                "\n\n",
-            );
-          if (event.type === "notice")
-            res.write(
-              "event: notice\ndata: " +
-                JSON.stringify({
-                  message: String(event.message || ""),
-                  kind: event.kind || "info",
-                }) +
-                "\n\n",
-            );
+          if (ended?.role === "assistant" && ended.stopReason === "error") {
+            if (
+              !writeSse(
+                "event: model-error\ndata: " +
+                  JSON.stringify(ended.errorMessage || "Model request failed") +
+                  "\n\n",
+              )
+            )
+              return;
+          }
+          if (event.type === "notice") {
+            if (
+              !writeSse(
+                "event: notice\ndata: " +
+                  JSON.stringify({
+                    message: String(event.message || ""),
+                    kind: event.kind || "info",
+                  }) +
+                  "\n\n",
+              )
+            )
+              return;
+          }
           const delta = event.type === "agent_event" && previewText(event.event);
-          if (delta)
-            res.write(
+          if (delta) {
+            writeSse(
               "event: delta\ndata: " +
-                JSON.stringify(url.searchParams.get("stream") === "message"
-                  ? { text: delta, timestamp: event.event.message?.timestamp }
-                  : delta) +
+                JSON.stringify(
+                  url.searchParams.get("stream") === "message"
+                    ? { text: delta, timestamp: event.event.message?.timestamp }
+                    : delta,
+                ) +
                 "\n\n",
             );
-          else if (event.type === "state" && event.state)
-            res.write(
+          } else if (event.type === "state" && event.state) {
+            writeSse(
               "event: changed\ndata: " +
                 JSON.stringify(actorSession(event.state)) +
                 "\n\n",
             );
-          else if (["dialog", "dialog_closed"].includes(event.type))
-            res.write("event: changed\ndata: {}\n\n");
-        } catch {}
+          } else if (["dialog", "dialog_closed"].includes(event.type)) {
+            writeSse("event: changed\ndata: {}\n\n");
+          }
+        } catch {
+          cleanup();
+          res.destroy();
+        }
       });
-      res.on("close", unsubscribe);
+      heartbeat = setInterval(() => {
+        writeSse(": keepalive\n\n");
+      }, SSE_HEARTBEAT_MS);
+      heartbeat.unref?.();
+      res.once("close", cleanup);
+      res.once("error", cleanup);
       return;
     }
     const match = /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/command$/.exec(path);
@@ -1075,6 +1333,9 @@ const server = http.createServer(async (req, res) => {
         ])
       : null;
     const result = await readWhilePending(key, async () => {
+      if (input.method === "session.clearQueue" || input.method === "queue.clear") {
+        return await bridge.clearQueue(input.sessionId);
+      }
       try {
         return await bridge.command(input);
       } catch (error) {
@@ -1150,7 +1411,7 @@ const server = http.createServer(async (req, res) => {
                     ? "unconfirmed"
                     : row.phase,
                 ...eventMetadata(source),
-                ...researchReceipt(row.tool, result?.details),
+                ...researchReceipt(row.tool, result?.details ?? (row.tool === "watch_run" ? result : null)),
                 recordId: row.tool === "record_experiment" ? result?.details?.id : undefined,
                 args: toolArgs(args, row.tool),
                 hits: memoryHits(result?.details, row.text, row.tool),
@@ -1193,14 +1454,17 @@ process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
 await new Promise((resolveListen, rejectListen) => {
   server.once("error", rejectListen);
-  server.listen(serverConfig.port, "127.0.0.1", resolveListen);
+  server.listen(serverConfig.port, "127.0.0.1", () => {
+    const port = server.address().port;
+    allowedOrigins = buildAllowedOrigins({
+      port,
+      tailscaleOrigin: tailnet?.origin,
+    });
+    resolveListen();
+  });
 });
 const actualPort = server.address().port;
 const localOrigin = "http://127.0.0.1:" + actualPort;
-allowedOrigins = buildAllowedOrigins({
-  port: actualPort,
-  tailscaleOrigin: tailnet?.origin,
-});
 if (tailnet && tailscaleLib) {
   tailnetServe = tailscaleLib.startWebTailnet({
     httpsPort: tailnet.httpsPort,

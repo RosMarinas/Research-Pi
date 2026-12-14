@@ -1,6 +1,6 @@
 import { starterCards, stageStarter } from "./starter-cards.js";
 import { createSidebar } from "./sidebar.js";
-import { subscribeWorkspace } from "./workspace-events.js";
+import { subscribeWorkspace, openEventStream } from "./workspace-events.js";
 import { statusLabel } from "./status.js";
 import { skeleton, waitFor, setText } from "./ui.js";
 import { createPanePoller } from "./pane-poll.js";
@@ -26,6 +26,7 @@ const restarts = new Map();
 let streamState = "connecting";
 const runtimeCache = new Map();
 const runtimeReads = new Set();
+const rosterReads = new Map();
 const paintedRuntime = new WeakMap();
 const store = "rpi-workspace-layout-v1";
 const { known: oldKnown, ...saved } = JSON.parse(
@@ -309,20 +310,29 @@ async function readRuntime(p, force = false) {
   )
     return;
   runtimeReads.add(p.id);
+  const instance = p.instance;
   let data;
   try {
-    const [rows, dock] = await Promise.all([
-      api("/api/worktrees/" + p.id + "/runtime"),
+    const [runtime, dock] = await Promise.all([
+      api("/api/worktrees/" + p.id + "/runtime?watches=1"),
       p.connected ? api("/api/projects/" + p.id + "/command", {
         instance: p.instance, method: "runtime", params: { view: "dock" },
       }).then(reply => reply.result).catch(() => null) : null,
     ]);
-    data = { rows, dock };
+    data = {
+      rows: runtime.rows ?? runtime,
+      watches: runtime.watches ?? [],
+      mailboxStates: runtime.mailboxStates ?? {},
+      retiredActorIds: runtime.retiredActorIds ?? [],
+      pendingMailbox: runtime.pendingMailbox ?? [],
+      dock,
+    };
   } catch (err) {
     data = { error: err.message };
   } finally {
     runtimeReads.delete(p.id);
   }
+  if (restarts.has(p.id) || p.instance !== instance) return;
   const signature = JSON.stringify(data);
   const previous = runtimeCache.get(p.id);
   if (previous?.signature === signature) {
@@ -344,10 +354,20 @@ async function readRuntime(p, force = false) {
   }
 }
 function runtimeBadge(button, p) {
-  const { rows, dock } = runtimeCache.get(p.id) || {};
+  const { rows, dock, watches, mailboxStates, retiredActorIds, pendingMailbox } =
+    runtimeCache.get(p.id) || {};
   if (button.id === "runtime-count") {
-    const strip = button.getRootNode().querySelector("#leader-dock");
-    strip.hidden = !dock || button.getRootNode().host.dataset.actor !== "leader";
+    const root = button.getRootNode();
+    root.host.client?.setWatches(watches);
+    if (mailboxStates || retiredActorIds || pendingMailbox) {
+      root.host.client?.setRuntime?.({
+        mailboxStates: mailboxStates || {},
+        retiredActorIds: retiredActorIds || [],
+        pendingMailbox: pendingMailbox || [],
+      });
+    }
+    const strip = root.querySelector("#leader-dock");
+    strip.hidden = !dock || root.host.dataset.actor !== "leader";
     if (!strip.hidden) {
       const role = dock.policy === "analysis" ? "Analysis session" : dock.policy === "clean" ? "Clean context" :
         dock.attached ? "Leader here" : dock.owner ? "Leader elsewhere" : "Leader detached";
@@ -458,6 +478,7 @@ function makeRuntime(id) {
     else {
       paintRuntime(panel);
       readRuntime(p);
+      if (workspacePollsStarted) scheduleRuntimePoll();
     }
   }
   history.onclick = () => show(true);
@@ -611,12 +632,47 @@ function mountChat(content, node) {
       workspace.leaderStatus = actorId;
       nav();
     }
+    if (!analysis && action === "instance-changed" && actorId?.instance) {
+      if (workspace.instance !== actorId.instance) {
+        Object.assign(workspace, actorId);
+        const listed = projects.find((item) => item.id === workspace.id);
+        if (listed && listed !== workspace) Object.assign(listed, actorId);
+        actorListState(workspace.id).checked = 0;
+        runtimeCache.delete(workspace.id);
+        for (const frame of frames.values()) {
+          if (frame !== content && frame.dataset.actor !== analysisPane)
+            frame.client?.syncInstance?.(actorId);
+        }
+      }
+    }
     if (action === "attention" && document.hidden) {
       markAttention(workspace, node.actor, actorId);
     }
     if (action === "actor") {
       const target = actorId === "research-leader" ? "leader" : actorId;
       if (target === "leader" || actors.some(a => a.id === target)) openTile(workspace, target, node.id);
+    }
+    if (action === "runtime-mailbox-updated" && actorId) {
+      const cached = runtimeCache.get(workspace.id) || { rows: [], watches: [] };
+      const next = {
+        ...cached,
+        mailboxStates: actorId.mailboxStates ?? cached.mailboxStates ?? {},
+        retiredActorIds: actorId.retiredActorIds ?? cached.retiredActorIds ?? [],
+        pendingMailbox: actorId.pendingMailbox ?? cached.pendingMailbox ?? [],
+        checked: Date.now(),
+      };
+      next.signature = JSON.stringify({
+        rows: next.rows,
+        watches: next.watches,
+        mailboxStates: next.mailboxStates,
+        retiredActorIds: next.retiredActorIds,
+        pendingMailbox: next.pendingMailbox,
+        dock: next.dock,
+      });
+      runtimeCache.set(workspace.id, next);
+      for (const frame of frames.values()) {
+        frame.client?.setRuntime?.(next);
+      }
     }
     if (action === "refresh-runtime") void readRuntime(workspace, true);
     if (action === "runtime") {
@@ -652,11 +708,14 @@ function mountChat(content, node) {
         });
         if (restarts.has(workspace.id)) content.client.setRestarting(true);
         if (analysis) {
-          const stream = new EventSource("/api/projects/" + paneHost.id + "/events?stream=message");
-          content.analysisEvents = stream;
-          for (const type of ["changed", "notice", "speed", "delta", "model-error", "tool"])
-            stream.addEventListener(type, e => content.client.event(type, e.data));
-          stream.onopen = () => content.client.event("changed", "{}");
+          content.analysisEvents = openEventStream(
+            "/api/projects/" + paneHost.id + "/events?stream=message",
+            {
+              events: ["changed", "notice", "speed", "delta", "model-error", "tool"],
+              onEvent: (type, e) => content.client?.event(type, e.data),
+              onOpen: () => content.client?.event("changed", "{}"),
+            },
+          );
         }
         const header = content.shadowRoot.querySelector("main > header");
         bindDrag(header, node.actor, workspace, node.id);
@@ -1096,16 +1155,26 @@ async function readRoster(p) {
   const cached = actorListState(p.id);
   if (cached.instance === p.instance && Date.now() - cached.checked < 4500)
     return cached.rows;
-  const { result } = await api("/api/projects/" + p.id + "/command", {
+  const key = p.id + "\0" + (p.instance || "");
+  const inFlight = rosterReads.get(key);
+  if (inFlight) return inFlight;
+  const request = api("/api/projects/" + p.id + "/command", {
     id: crypto.randomUUID(),
     instance: p.instance,
     method: "actors",
     params: { view: "sidebar" },
-  });
-  cached.rows = result || [];
-  cached.instance = p.instance;
-  cached.checked = Date.now();
-  return cached.rows;
+  })
+    .then(({ result }) => {
+      cached.rows = result || [];
+      cached.instance = p.instance;
+      cached.checked = Date.now();
+      return cached.rows;
+    })
+    .finally(() => {
+      if (rosterReads.get(key) === request) rosterReads.delete(key);
+    });
+  rosterReads.set(key, request);
+  return request;
 }
 async function refreshActors() {
   if (!project?.connected || restarts.has(project.id)) return;
@@ -1311,13 +1380,19 @@ $("#openProject form").onsubmit = async (e) => {
   }
 };
 new ResizeObserver(draw).observe(board);
+let workspacePollsStarted = false;
 function pollWorkspace(id, delay, run) {
+  const nextDelay = () => (typeof delay === "function" ? delay() : delay);
   const tick = () => {
-    run();
-    poller.schedule(id, id, tick, delay);
+    Promise.resolve()
+      .then(run)
+      .catch(() => {})
+      .finally(() => poller.schedule(id, id, tick, nextDelay()));
   };
-  poller.schedule(id, id, tick, delay);
+  poller.schedule(id, id, tick, nextDelay());
+  return () => poller.schedule(id, id, tick, nextDelay());
 }
+let scheduleRuntimePoll = () => {};
 async function refreshLeaderStatuses() {
   const current = project;
   const states = await api("/api/worktree-status");
@@ -1332,20 +1407,36 @@ async function refreshLeaderStatuses() {
   }
   if (changed) nav();
 }
-pollWorkspace("workspace-leader-status", 4000, () => refreshLeaderStatuses().catch(() => {}));
-pollWorkspace("workspace-roster", 20000, () => {
-  refreshActors();
-  if (
-    project &&
-    (project.connected || canvas.querySelector(".runtime-pane")) &&
-    !canvas.querySelector(".runtime-body:not([hidden])")
-  )
-    readRuntime(project);
-});
-pollWorkspace("workspace-runtime", 5000, () => {
-  if (project && canvas.querySelector(".runtime-body:not([hidden])"))
-    readRuntime(project);
-});
+function startWorkspacePolls() {
+  if (workspacePollsStarted) return;
+  workspacePollsStarted = true;
+  pollWorkspace("workspace-leader-status", 4000, () => refreshLeaderStatuses());
+  pollWorkspace("workspace-roster", 20000, async () => {
+    await refreshActors();
+    if (
+      project &&
+      (project.connected || canvas.querySelector(".runtime-pane")) &&
+      !canvas.querySelector(".runtime-body:not([hidden])") &&
+      Date.now() - (runtimeCache.get(project.id)?.checked || 0) >= 19000
+    )
+      await readRuntime(project);
+  });
+  scheduleRuntimePoll = pollWorkspace(
+    "workspace-runtime",
+    () => (canvas.querySelector(".runtime-body:not([hidden])") ? 5000 : 20000),
+    () => {
+      if (!project) return;
+      const visible = Boolean(canvas.querySelector(".runtime-body:not([hidden])"));
+      if (visible) return readRuntime(project);
+      if (
+        (runtimeCache.get(project.id)?.watches?.length ||
+          runtimeCache.get(project.id)?.pendingMailbox?.length) &&
+        Date.now() - (runtimeCache.get(project.id)?.checked || 0) >= 19000
+      )
+        return readRuntime(project);
+    },
+  );
+}
 const restore = make("button", "", "☰");
 restore.id = "restore-sidebar";
 restore.setAttribute("aria-label", "Expand sidebar");
@@ -1405,6 +1496,7 @@ function workspaceTitle(title) {
 }
 async function bootWorkspace() {
   await discover();
+  startWorkspacePolls();
   const p =
     projects.find((x) => x.id === (saved.project || legacyProject)) ||
     projects.find((x) => x.connected) ||

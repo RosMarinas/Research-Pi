@@ -1,27 +1,110 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 
 const RUN_TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const JOB_TERMINAL = new Set(["completed", "failed", "cancelled"]);
+const MAX_STATE_CACHE_ENTRIES = 64;
+const stateCache = new Map();
 const stamp = () => new Date().toISOString();
 const statePath = (jobRoot) => join(dirname(resolve(jobRoot)), "execution-resources.json");
 
-async function readState(jobRoot) {
+function emptyState() {
+	return { version: 1, claims: {}, runs: [] };
+}
+
+function indexStateByJob(state) {
+	const byJob = new Map();
+	const ensure = (jobId) => {
+		let entry = byJob.get(jobId);
+		if (!entry) {
+			entry = { runs: [], claims: [] };
+			byJob.set(jobId, entry);
+		}
+		return entry;
+	};
+	for (const [jobId, claim] of Object.entries(state?.claims ?? {})) {
+		if (Array.isArray(claim?.resources) && claim.resources.length) {
+			ensure(jobId).claims = claim.resources;
+		}
+	}
+	for (const run of state?.runs ?? []) {
+		if (run?.jobId) ensure(run.jobId).runs.push(run);
+	}
+	return byJob;
+}
+
+async function readStateFresh(jobRoot) {
 	try { return JSON.parse(await readFile(statePath(jobRoot), "utf8")); }
-	catch (error) { if (error.code === "ENOENT") return { version: 1, claims: {}, runs: [] }; throw error; }
+	catch (error) { if (error.code === "ENOENT") return emptyState(); throw error; }
+}
+
+async function readStateCached(jobRoot) {
+	const path = statePath(jobRoot);
+	let info;
+	try {
+		info = await stat(path, { bigint: true });
+	} catch (error) {
+		if (error?.code === "ENOENT") {
+			stateCache.delete(path);
+			return { state: emptyState(), byJob: new Map(), exists: false };
+		}
+		throw error;
+	}
+	const cached = stateCache.get(path);
+	if (
+		cached
+		&& cached.ino === info.ino
+		&& cached.size === info.size
+		&& cached.mtimeNs === info.mtimeNs
+		&& cached.ctimeNs === info.ctimeNs
+	) {
+		return cached;
+	}
+	let state;
+	try {
+		state = JSON.parse(await readFile(path, "utf8"));
+	} catch (error) {
+		if (error?.code === "ENOENT") {
+			stateCache.delete(path);
+			return { state: emptyState(), byJob: new Map(), exists: false };
+		}
+		throw error;
+	}
+	const entry = {
+		ino: info.ino,
+		size: info.size,
+		mtimeNs: info.mtimeNs,
+		ctimeNs: info.ctimeNs,
+		state,
+		byJob: indexStateByJob(state),
+		exists: true,
+	};
+	stateCache.delete(path);
+	stateCache.set(path, entry);
+	while (stateCache.size > MAX_STATE_CACHE_ENTRIES) {
+		stateCache.delete(stateCache.keys().next().value);
+	}
+	return entry;
 }
 
 async function changeState(jobRoot, change) {
 	const path = statePath(jobRoot);
 	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 	return withOwnerFileLock(`${path}.lock`, async () => {
-		const state = await readState(jobRoot);
+		const state = await readStateFresh(jobRoot);
 		const result = await change(state);
-		const temporary = `${path}.tmp`;
-		await writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
-		await rename(temporary, path);
+		const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+		try {
+			await writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
+			await rename(temporary, path);
+		} catch (error) {
+			await unlink(temporary).catch(() => undefined);
+			throw error;
+		} finally {
+			stateCache.delete(path);
+		}
 		return result;
 	});
 }
@@ -42,7 +125,7 @@ async function refreshClaim(state, jobRoot, jobId) {
 	catch (error) { if (error.code === "ENOENT") return; throw error; }
 	// Unknown outcomes and missing workers are not proof that remote work stopped.
 	if (!JOB_TERMINAL.has(job.status)) return;
-	if (job.status !== "completed" && job.sideEffect?.startedAt) return;
+	if (job.status !== "completed" && job.sideEffect?.startedAt && !job.sideEffect?.reconciledAt) return;
 	const active = state.runs.filter((run) => run.jobId === jobId && !RUN_TERMINAL.has(run.status));
 	const held = new Set(active.flatMap((run) => run.resources));
 	claim.resources = claim.resources.filter((key) => held.has(key));
@@ -65,9 +148,10 @@ export async function reserveCodexResources(jobRoot, jobId, input) {
 
 export async function releaseCodexResources(jobRoot, jobId, { beforeStart = false, note } = {}) {
 	// Do not create a registry for ordinary jobs that never requested resources.
-	const state = await readState(jobRoot);
-	if (!state.claims[jobId]) return;
+	const { state } = await readStateCached(jobRoot);
+	if (!state.claims?.[jobId]) return;
 	return changeState(jobRoot, async (current) => {
+		if (!current.claims?.[jobId]) return;
 		if (beforeStart) delete current.claims[jobId];
 		else if (note !== undefined) {
 			const job = JSON.parse(await readFile(join(jobRoot, jobId, "job.json"), "utf8"));
@@ -82,12 +166,54 @@ export async function releaseCodexResources(jobRoot, jobId, { beforeStart = fals
 	});
 }
 
+export async function readJobResourceState(jobRoot, jobId) {
+	const { byJob } = await readStateCached(jobRoot);
+	const entry = byJob.get(jobId);
+	return {
+		runs: entry ? entry.runs.map((run) => ({ ...run, resources: [...(run.resources ?? [])], evidenceRefs: [...(run.evidenceRefs ?? [])] })) : [],
+		claims: entry ? [...entry.claims] : [],
+	};
+}
+
 export async function heldCodexResources(jobRoot, jobId) {
-	return (await readState(jobRoot)).claims[jobId]?.resources ?? [];
+	return (await readJobResourceState(jobRoot, jobId)).claims;
 }
 
 export async function listCodexExternalRuns(jobRoot, jobId) {
-	return (await readState(jobRoot)).runs.filter((run) => run.jobId === jobId);
+	return (await readJobResourceState(jobRoot, jobId)).runs;
+}
+
+export async function pruneArchivedCodexResources(jobRoot, archivedJobIds) {
+	const archived = archivedJobIds instanceof Set ? archivedJobIds : new Set(archivedJobIds ?? []);
+	if (!archived.size) return { prunedRuns: 0, prunedReleases: 0 };
+	const cached = await readStateCached(jobRoot);
+	if (!cached.exists) return { prunedRuns: 0, prunedReleases: 0 };
+	const hasPrunableRun = (cached.state.runs ?? []).some(
+		(run) => archived.has(run?.jobId) && RUN_TERMINAL.has(run?.status) && !cached.state.claims?.[run.jobId],
+	);
+	const hasPrunableRelease = (cached.state.releases ?? []).some(
+		(release) => archived.has(release?.jobId) && !cached.state.claims?.[release.jobId],
+	);
+	if (!hasPrunableRun && !hasPrunableRelease) return { prunedRuns: 0, prunedReleases: 0 };
+	return changeState(jobRoot, (state) => {
+		const claims = state.claims ?? {};
+		const runsBefore = Array.isArray(state.runs) ? state.runs.length : 0;
+		if (Array.isArray(state.runs)) {
+			state.runs = state.runs.filter(
+				(run) => !(archived.has(run?.jobId) && RUN_TERMINAL.has(run?.status) && !claims[run.jobId]),
+			);
+		}
+		const releasesBefore = Array.isArray(state.releases) ? state.releases.length : 0;
+		if (Array.isArray(state.releases)) {
+			state.releases = state.releases.filter(
+				(release) => !(archived.has(release?.jobId) && !claims[release.jobId]),
+			);
+		}
+		return {
+			prunedRuns: runsBefore - (Array.isArray(state.runs) ? state.runs.length : 0),
+			prunedReleases: releasesBefore - (Array.isArray(state.releases) ? state.releases.length : 0),
+		};
+	});
 }
 
 export async function registerCodexExternalRun(jobRoot, jobId, input) {

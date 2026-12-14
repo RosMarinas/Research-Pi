@@ -1,7 +1,7 @@
 import { watch as watchDirectory } from "node:fs";
 import { execFile as execFileCallback } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -48,6 +48,13 @@ const SLURM_ACTIVE_STATES = new Set([
 ]);
 
 const supervisors = new Map();
+const watchReadAuthCache = new Map();
+const MAX_WATCH_READ_AUTH_CACHE = 256;
+const MAX_FILE_WATCH_REGEX_BYTES = 2 * 1024 * 1024;
+const DEFAULT_SLURM_MISSING_LIMIT = 6;
+const DEFAULT_SLURM_MISSING_GRACE_MS = 60_000;
+const MAX_SLURM_BACKOFF_MS = 300_000;
+const DELIVERY_CLAIM_LEASE_MS = 30_000;
 
 function normalizeWatchId(id) {
 	const value = String(id ?? "").trim();
@@ -59,13 +66,8 @@ function createWatchId() {
 	return `watch-${Date.now().toString(36)}-${randomUUID().replaceAll("-", "").slice(0, 8)}`;
 }
 
-function parseSlurmState(raw) {
-	const lines = String(raw ?? "")
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.filter(Boolean);
-	if (!lines.length) return null;
-	const token = lines[0].split(/\s+/)[0].replace(/\+$/, "").toUpperCase();
+function parseSlurmStateToken(raw) {
+	const token = String(raw ?? "").trim().split(/\s+/)[0]?.replace(/\+$/, "").toUpperCase();
 	return token || null;
 }
 
@@ -75,6 +77,95 @@ function classifySlurmState(state) {
 	if (SLURM_FAILED_STATES.has(state)) return "failed";
 	if (SLURM_ACTIVE_STATES.has(state)) return "active";
 	return null;
+}
+
+function matchWatchedSlurmJobId(rawId, watchedSet) {
+	const cleaned = String(rawId ?? "").trim();
+	if (!cleaned) return null;
+	if (watchedSet.has(cleaned)) return cleaned;
+	const noStep = cleaned.split(".")[0];
+	if (watchedSet.has(noStep)) return noStep;
+	const base = noStep.split("_")[0];
+	if (watchedSet.has(base)) return base;
+	return null;
+}
+
+function aggregateSlurmStates(states) {
+	if (!Array.isArray(states) || !states.length) return null;
+	let activeState = null;
+	let failedState = null;
+	let completedState = null;
+	for (const state of states) {
+		const kind = classifySlurmState(state);
+		if (kind === "active" && !activeState) activeState = state;
+		else if (kind === "failed" && !failedState) failedState = state;
+		else if (kind === "completed" && !completedState) completedState = state;
+	}
+	if (activeState) return { kind: "active", state: activeState };
+	if (failedState) return { kind: "failed", state: failedState };
+	if (completedState) return { kind: "completed", state: completedState };
+	return null;
+}
+
+function parseBatchedSqueueOutput(stdout, watchedIds) {
+	const watchedSet = new Set(watchedIds);
+	const byId = new Map();
+	const push = (id, state) => {
+		let list = byId.get(id);
+		if (!list) {
+			list = [];
+			byId.set(id, list);
+		}
+		list.push(state);
+	};
+	for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		const parts = line.split(/\s+/);
+		if (parts.length >= 2) {
+			const jobKey = matchWatchedSlurmJobId(parts[0], watchedSet);
+			const state = parseSlurmStateToken(parts.slice(1).join(" "));
+			if (jobKey && state) push(jobKey, state);
+		} else if (parts.length === 1 && watchedIds.length === 1) {
+			const state = parseSlurmStateToken(parts[0]);
+			if (state && classifySlurmState(state)) push(watchedIds[0], state);
+		}
+	}
+	return byId;
+}
+
+function parseBatchedSacctOutput(stdout, watchedIds) {
+	const watchedSet = new Set(watchedIds);
+	const byId = new Map();
+	const push = (id, state) => {
+		let list = byId.get(id);
+		if (!list) {
+			list = [];
+			byId.set(id, list);
+		}
+		list.push(state);
+	};
+	for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		if (line.includes("|")) {
+			const [rawId, rawState] = line.split("|");
+			const jobKey = matchWatchedSlurmJobId(rawId, watchedSet);
+			const state = parseSlurmStateToken(rawState);
+			if (jobKey && state) push(jobKey, state);
+			continue;
+		}
+		const parts = line.split(/\s+/);
+		if (parts.length >= 2) {
+			const jobKey = matchWatchedSlurmJobId(parts[0], watchedSet);
+			const state = parseSlurmStateToken(parts.slice(1).join(" "));
+			if (jobKey && state) push(jobKey, state);
+		} else if (parts.length === 1 && watchedIds.length === 1) {
+			const state = parseSlurmStateToken(parts[0]);
+			if (state && classifySlurmState(state)) push(watchedIds[0], state);
+		}
+	}
+	return byId;
 }
 
 async function defaultExec(command, args) {
@@ -210,6 +301,24 @@ function matchesWatchFilter(watch, filter = {}) {
 	return true;
 }
 
+async function pathStatSig(path, useLstat = false) {
+	try {
+		const info = await (useLstat ? lstat(path, { bigint: true }) : stat(path, { bigint: true }));
+		return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.isSymbolicLink() ? "l" : "f"}`;
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return "missing";
+		return null;
+	}
+}
+
+function setAuthCacheEntry(key, value) {
+	watchReadAuthCache.delete(key);
+	watchReadAuthCache.set(key, value);
+	while (watchReadAuthCache.size > MAX_WATCH_READ_AUTH_CACHE) {
+		watchReadAuthCache.delete(watchReadAuthCache.keys().next().value);
+	}
+}
+
 /**
  * Authorize reading a target watch path against the project boundary,
  * sensitive-file rules, and external-read capability grants.
@@ -219,6 +328,34 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 	if (watch.ownerFullAccess !== false && researchPiFullAccessEnabled(env)) return { allowed: true };
 	const rawRoot = watch.projectRoot ?? watch.cwd ?? options.projectRoot ?? options.cwd;
 	if (!rawRoot) return { allowed: true };
+
+	const cacheKey = [
+		rawRoot,
+		watch.cwd ?? "",
+		targetPath,
+		watch.capabilitySessionId ?? "",
+		options.sessionId ?? "",
+		env.RESEARCH_PI_CAPABILITY_SESSION_ID ?? "",
+		options.capabilityStateRoot ?? env.PI_RESEARCH_CAPABILITY_DIR ?? "",
+	].join("\0");
+
+	const cached = watchReadAuthCache.get(cacheKey);
+	if (cached) {
+		const currentTargetSig = await pathStatSig(cached.candidate, true);
+		if (currentTargetSig !== null && currentTargetSig === cached.targetSig) {
+			if (cached.kind === "inside") return { allowed: true };
+			if (cached.kind === "grant" && Date.now() < cached.expiresAtMs) {
+				const [sessionSig, projectSig] = await Promise.all([
+					pathStatSig(cached.ledgerPath),
+					pathStatSig(cached.projectLedgerPath),
+				]);
+				if (sessionSig !== null && projectSig !== null && `${sessionSig}|${projectSig}` === cached.ledgerSig) {
+					return { allowed: true, grant: cached.grant };
+				}
+			}
+		}
+		watchReadAuthCache.delete(cacheKey);
+	}
 
 	const projectRoot = await resolveProjectRoot(rawRoot);
 	const candidate = watch.cwd ? resolve(watch.cwd, targetPath) : resolve(projectRoot, targetPath);
@@ -230,6 +367,10 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 				allowed: false,
 				reason: `Read authorization denied for sensitive project path: ${info.resolvedPath}`,
 			};
+		}
+		const targetSig = await pathStatSig(candidate, true);
+		if (targetSig !== null) {
+			setAuthCacheEntry(cacheKey, { kind: "inside", candidate, targetSig });
 		}
 		return { allowed: true };
 	}
@@ -265,14 +406,20 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 			continue;
 		}
 		const grants = await listCapabilityGrants(capabilityContext).catch(() => []);
-		const matchesTarget = (grant) =>
-			grant?.kind === "external-read" &&
-			(grant.directory ? isWithinRoot(grant.target, info.resolvedPath) : grant.target === info.resolvedPath);
-		const persistentGrant = grants.find(
-			(grant) => matchesTarget(grant) && (grant.scope === "session" || grant.scope === "project"),
+		const externalReadGrants = [];
+		for (const grant of grants) {
+			if (grant?.kind !== "external-read" || !grant.target) continue;
+			const canonicalTarget = await realpath(grant.target).catch(() => resolve(grant.target));
+			const matched = grant.directory
+				? isWithinRoot(canonicalTarget, info.resolvedPath)
+				: canonicalTarget === info.resolvedPath;
+			if (matched) externalReadGrants.push(grant);
+		}
+		const persistentGrant = externalReadGrants.find(
+			(grant) => grant.scope === "session" || grant.scope === "project",
 		);
 		if (!persistentGrant) {
-			if (grants.some((grant) => matchesTarget(grant) && grant.scope === "once")) {
+			if (externalReadGrants.some((grant) => grant.scope === "once")) {
 				sawOnceOnlyGrant = true;
 			}
 			continue;
@@ -286,6 +433,24 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 					reason: error instanceof Error ? error.message : String(error),
 				};
 			}
+		}
+		const [targetSig, sessionSig, projectSig] = await Promise.all([
+			pathStatSig(candidate, true),
+			pathStatSig(capabilityContext.ledgerPath),
+			pathStatSig(capabilityContext.projectLedgerPath),
+		]);
+		const expiresAtMs = persistentGrant.expiresAt ? Date.parse(persistentGrant.expiresAt) : Number.POSITIVE_INFINITY;
+		if (targetSig !== null && sessionSig !== null && projectSig !== null) {
+			setAuthCacheEntry(cacheKey, {
+				kind: "grant",
+				grant: persistentGrant,
+				candidate,
+				targetSig,
+				ledgerPath: capabilityContext.ledgerPath,
+				projectLedgerPath: capabilityContext.projectLedgerPath,
+				ledgerSig: `${sessionSig}|${projectSig}`,
+				expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : Number.POSITIVE_INFINITY,
+			});
 		}
 		return { allowed: true, grant: persistentGrant };
 	}
@@ -436,6 +601,13 @@ function buildWatchRecord(spec, nowMs) {
 export function createRunSupervisor(options = {}) {
 	const stateRoot = resolve(options.stateRoot ?? process.env.RESEARCH_PI_STATE_DIR ?? ".pi");
 	const intervalMs = Number.isFinite(options.intervalMs) && options.intervalMs > 0 ? options.intervalMs : 5000;
+	const slurmMissingLimit = Number.isInteger(options.slurmMissingLimit) && options.slurmMissingLimit > 0
+		? options.slurmMissingLimit
+		: DEFAULT_SLURM_MISSING_LIMIT;
+	const slurmMissingGraceMs = Number.isFinite(options.slurmMissingGraceMs) && options.slurmMissingGraceMs >= 0
+		? options.slurmMissingGraceMs
+		: DEFAULT_SLURM_MISSING_GRACE_MS;
+	const supervisorInstanceId = `${process.pid}:${randomUUID().slice(0, 8)}`;
 	const watchesPath = join(stateRoot, "supervisor", "watches.json");
 	const lockPath = join(stateRoot, "supervisor", "watches.lock");
 	const clock = options.now ?? (() => Date.now());
@@ -465,14 +637,32 @@ export function createRunSupervisor(options = {}) {
 	const registerScope = (scope) => {
 		const normalized = normalizeScope(scope);
 		if (!normalized) return null;
-		registeredScopes.set(scopeKey(normalized), normalized);
+		const key = scopeKey(normalized);
+		const existing = registeredScopes.get(key);
+		if (existing) {
+			existing.count += 1;
+		} else {
+			registeredScopes.set(key, { scope: normalized, count: 1 });
+		}
 		return normalized;
+	};
+
+	const unregisterScope = (scope) => {
+		const normalized = normalizeScope(scope);
+		if (!normalized) return false;
+		const key = scopeKey(normalized);
+		const existing = registeredScopes.get(key);
+		if (!existing) return false;
+		existing.count -= 1;
+		if (existing.count <= 0) registeredScopes.delete(key);
+		if (!hasPendingWork()) stopTimer();
+		return true;
 	};
 
 	const matchesRegisteredScopes = (watch) => {
 		if (registeredScopes.size === 0) return true;
-		for (const scope of registeredScopes.values()) {
-			if (watchMatchesScope(watch, scope)) return true;
+		for (const entry of registeredScopes.values()) {
+			if (watchMatchesScope(watch, entry.scope)) return true;
 		}
 		return false;
 	};
@@ -572,6 +762,24 @@ export function createRunSupervisor(options = {}) {
 		return { allowed: true };
 	};
 
+	const readFileTailUtf8 = async (path, size, maxBytes = MAX_FILE_WATCH_REGEX_BYTES) => {
+		const handle = await open(path, "r");
+		try {
+			const start = Math.max(0, size - maxBytes);
+			const length = Math.max(0, size - start);
+			const buffer = Buffer.allocUnsafe(length);
+			let offset = 0;
+			while (offset < length) {
+				const { bytesRead } = await handle.read(buffer, offset, length - offset, start + offset);
+				if (!bytesRead) break;
+				offset += bytesRead;
+			}
+			return buffer.subarray(0, offset).toString("utf8");
+		} finally {
+			await handle.close();
+		}
+	};
+
 	const probeFileWatch = async (watch) => {
 		if (typeof probeOverrides.file === "function") {
 			return await probeOverrides.file(publicWatch(watch));
@@ -586,17 +794,31 @@ export function createRunSupervisor(options = {}) {
 		if (info?.isFile && !info.isFile()) return { settled: false };
 		if (watch.nonEmpty && !(info?.size > 0)) return { settled: false };
 		if (watch.compiledRegex) {
+			const sig = info && Number.isFinite(info.mtimeMs) && Number.isFinite(info.size)
+				? `${info.ino ?? ""}:${info.size}:${info.mtimeMs}`
+				: null;
+			if (sig && watch._lastRegexSig === sig) return { settled: false };
 			let content;
 			try {
-				content = await probeReadFile(watch.path);
+				if (!probeOverrides.readFile && Number.isFinite(info?.size) && info.size > MAX_FILE_WATCH_REGEX_BYTES) {
+					content = await readFileTailUtf8(watch.path, info.size, MAX_FILE_WATCH_REGEX_BYTES);
+				} else {
+					content = await probeReadFile(watch.path);
+				}
 			} catch (error) {
 				if (error?.code === "ENOENT") return { settled: false };
 				throw error;
 			}
 			const text = String(content ?? "");
-			if (watch.nonEmpty && text.length === 0) return { settled: false };
+			if (watch.nonEmpty && text.length === 0) {
+				watch._lastRegexSig = sig;
+				return { settled: false };
+			}
 			watch.compiledRegex.lastIndex = 0;
-			if (!watch.compiledRegex.test(text)) return { settled: false };
+			if (!watch.compiledRegex.test(text)) {
+				watch._lastRegexSig = sig;
+				return { settled: false };
+			}
 			return {
 				settled: true,
 				status: "completed",
@@ -630,6 +852,18 @@ export function createRunSupervisor(options = {}) {
 			}
 		}
 		if (alive) return { settled: false };
+
+		if (watch.exitCodeFile || watch.successFile) {
+			const auth = await checkWatchAuthorization(watch);
+			if (!auth.allowed) {
+				return {
+					settled: true,
+					status: "failed",
+					summary: auth.reason,
+					authError: auth.reason,
+				};
+			}
+		}
 
 		let exitCode = null;
 		let exitFailed = false;
@@ -685,51 +919,114 @@ export function createRunSupervisor(options = {}) {
 		};
 	};
 
-	const probeSlurmWatch = async (watch) => {
-		if (typeof probeOverrides.slurm === "function") {
-			return await probeOverrides.slurm(publicWatch(watch));
+	const slurmOutcomeFromAggregate = (watch, agg) => {
+		watch.errorStreak = 0;
+		watch.nextProbeAt = 0;
+		watch.missingCount = 0;
+		watch.firstMissingAt = null;
+		watch.slurmState = agg.state;
+		if (agg.kind === "completed") {
+			return { settled: true, status: "completed", summary: `Slurm job ${watch.jobId} reached state ${agg.state}.` };
 		}
-		let squeueState = null;
+		if (agg.kind === "failed") {
+			return { settled: true, status: "failed", summary: `Slurm job ${watch.jobId} ended with state ${agg.state}.` };
+		}
+		return { settled: false };
+	};
+
+	const probeSlurmBatch = async (slurmWatches) => {
+		const results = new Map();
+		if (!slurmWatches.length) return results;
+		const uniqueJobIds = [...new Set(slurmWatches.map((watch) => watch.jobId))];
+		let squeueStates = new Map();
 		let squeueError = null;
+		let squeueUnavailable = false;
 		try {
-			const squeueRes = await probeExec("squeue", ["-h", "-j", watch.jobId, "-o", "%T"]);
-			squeueState = parseSlurmState(squeueRes?.stdout);
+			const squeueRes = await probeExec("squeue", ["-h", "-j", uniqueJobIds.join(","), "-o", "%A %T"]);
+			squeueStates = parseBatchedSqueueOutput(squeueRes?.stdout, uniqueJobIds);
+			if (squeueRes?.code !== 0) {
+				const stderrText = String(squeueRes?.stderr ?? "").trim();
+				if (!/invalid job id/i.test(stderrText)) {
+					squeueError = new Error(stderrText || `squeue exited with code ${squeueRes?.code ?? 1}`);
+				}
+			}
 		} catch (error) {
 			squeueError = error;
-		}
-		if (squeueState) {
-			watch.slurmState = squeueState;
-			const kind = classifySlurmState(squeueState);
-			if (kind === "completed") {
-				return { settled: true, status: "completed", summary: `Slurm job ${watch.jobId} reached state ${squeueState}.` };
-			}
-			if (kind === "failed") {
-				return { settled: true, status: "failed", summary: `Slurm job ${watch.jobId} ended with state ${squeueState}.` };
-			}
-			if (kind === "active") return { settled: false };
+			if (error?.code === "ENOENT") squeueUnavailable = true;
 		}
 
-		let sacctRes;
-		try {
-			sacctRes = await probeExec("sacct", ["-n", "-X", "-j", watch.jobId, "-o", "State"]);
-		} catch (error) {
-			if (squeueError) throw squeueError;
-			throw error;
+		const missingJobIds = [];
+		const squeueAggById = new Map();
+		for (const jobId of uniqueJobIds) {
+			const agg = aggregateSlurmStates(squeueStates.get(jobId));
+			if (agg) squeueAggById.set(jobId, agg);
+			else missingJobIds.push(jobId);
 		}
-		const sacctState = parseSlurmState(sacctRes?.stdout);
-		if (sacctState) {
-			watch.slurmState = sacctState;
-			const kind = classifySlurmState(sacctState);
-			if (kind === "completed") {
-				return { settled: true, status: "completed", summary: `Slurm job ${watch.jobId} reached state ${sacctState}.` };
+
+		let sacctStates = new Map();
+		let sacctError = null;
+		let sacctClean = false;
+		if (!squeueUnavailable && missingJobIds.length > 0) {
+			try {
+				const sacctRes = await probeExec("sacct", ["-n", "-P", "-X", "-j", missingJobIds.join(","), "-o", "JobIDRaw,State"]);
+				sacctStates = parseBatchedSacctOutput(sacctRes?.stdout, missingJobIds);
+				if (sacctRes?.code === 0) {
+					sacctClean = true;
+				} else {
+					sacctError = new Error(String(sacctRes?.stderr ?? "").trim() || `sacct exited with code ${sacctRes?.code ?? 1}`);
+				}
+			} catch (error) {
+				sacctError = error;
 			}
-			if (kind === "failed") {
-				return { settled: true, status: "failed", summary: `Slurm job ${watch.jobId} ended with state ${sacctState}.` };
-			}
-			if (kind === "active") return { settled: false };
 		}
-		if (squeueError) throw squeueError;
-		return { settled: false };
+
+		const nowMs = clock();
+		const applyErrorBackoff = (watch, error) => {
+			watch.errorStreak = (watch.errorStreak ?? 0) + 1;
+			const backoffMs = Math.min(MAX_SLURM_BACKOFF_MS, intervalMs * (2 ** Math.min(watch.errorStreak, 6)));
+			watch.nextProbeAt = nowMs + backoffMs;
+			results.set(watch.id, { error });
+		};
+
+		for (const watch of slurmWatches) {
+			const squeueAgg = squeueAggById.get(watch.jobId);
+			if (squeueAgg) {
+				results.set(watch.id, { outcome: slurmOutcomeFromAggregate(watch, squeueAgg) });
+				continue;
+			}
+			if (squeueUnavailable) {
+				applyErrorBackoff(watch, squeueError);
+				continue;
+			}
+			const sacctAgg = aggregateSlurmStates(sacctStates.get(watch.jobId));
+			if (sacctAgg) {
+				results.set(watch.id, { outcome: slurmOutcomeFromAggregate(watch, sacctAgg) });
+				continue;
+			}
+			if (sacctError || squeueError) {
+				applyErrorBackoff(watch, sacctError ?? squeueError);
+				continue;
+			}
+			if (sacctClean) {
+				watch.errorStreak = 0;
+				watch.nextProbeAt = 0;
+				watch.missingCount = (watch.missingCount ?? 0) + 1;
+				watch.firstMissingAt ??= nowMs;
+				const ageMs = nowMs - watch.createdAtMs;
+				if (watch.missingCount >= slurmMissingLimit && ageMs >= slurmMissingGraceMs) {
+					results.set(watch.id, {
+						outcome: {
+							settled: true,
+							status: "failed",
+							summary: `Slurm job ${watch.jobId} was not found in squeue or sacct after ${watch.missingCount} consecutive probes; it may have been purged or submitted to another cluster.`,
+						},
+					});
+					continue;
+				}
+			}
+			results.set(watch.id, { outcome: { settled: false } });
+		}
+		return results;
 	};
 
 	const normalizeProbeOutcome = (watch, outcome) => {
@@ -744,13 +1041,14 @@ export function createRunSupervisor(options = {}) {
 				settled: true,
 				status,
 				summary: outcome.summary ?? `${watch.label} settled with status ${status}.`,
+				...(outcome.authError ? { authError: outcome.authError } : {}),
 			};
 		}
 		return { settled: false };
 	};
 
 	const evaluateWatch = async (watch) => {
-		if (watch.kind === "file" || watch.kind === "pid") {
+		if (watch.kind === "file") {
 			const auth = await checkWatchAuthorization(watch);
 			if (!auth.allowed) {
 				return {
@@ -764,38 +1062,91 @@ export function createRunSupervisor(options = {}) {
 		let rawOutcome;
 		if (watch.kind === "file") rawOutcome = await probeFileWatch(watch);
 		else if (watch.kind === "pid") rawOutcome = await probePidWatch(watch);
-		else rawOutcome = await probeSlurmWatch(watch);
+		else if (typeof probeOverrides.slurm === "function") rawOutcome = await probeOverrides.slurm(publicWatch(watch));
+		else rawOutcome = { settled: false };
 		return normalizeProbeOutcome(watch, rawOutcome);
 	};
 
 	const fireDueTimer = async (watch) => {
 		if (clock() < Date.parse(watch.at)) return;
-		// Serialize delivery with cancellation and any other Host serving this timer.
-		return withPersistedWatchesLock(async (merged) => {
+		// Claim timer firing under watches.lock, then invoke onSettled outside the lock.
+		const claimed = await withPersistedWatchesLock(async (merged) => {
 			const record = merged.get(watch.id);
 			if (!record) {
 				watches.delete(watch.id);
-				return;
+				return null;
 			}
 			watch.at = record.at;
 			const dueMs = Date.parse(record.at);
-			if (disposed || clock() < dueMs) return;
+			if (disposed || clock() < dueMs) return null;
+			const claimAtMs = Date.parse(record.firingClaimedAt ?? "");
+			if (
+				record.firingAt === record.at
+				&& record.firingOwner !== supervisorInstanceId
+				&& Number.isFinite(claimAtMs)
+				&& clock() - claimAtMs < DELIVERY_CLAIM_LEASE_MS
+			) {
+				return null;
+			}
 			const firedAt = new Date(clock()).toISOString();
 			const fired = { ...watch, status: "completed", settledAt: firedAt, updatedAt: firedAt, summary: watch.label, lastError: null };
-			const delivery = await onSettled?.(publicWatch(fired));
-			let next = { ...fired, deliveryState: "delivered" };
+			const persistedRecord = watch.everyMs
+				? { ...record, firingAt: record.at, firingClaimedAt: firedAt, firingOwner: supervisorInstanceId }
+				: {
+					...serializePersistedWatch({ ...fired, deliveryState: "pending" }),
+					firingAt: record.at,
+					firingClaimedAt: firedAt,
+					firingOwner: supervisorInstanceId,
+				};
+			merged.set(watch.id, persistedRecord);
+			await writePersistedMap(merged);
+			return { fired, dueMs, firedAt, scheduledAt: record.at };
+		});
+		if (!claimed) return;
+
+		let delivery;
+		try {
+			delivery = await onSettled?.(publicWatch(claimed.fired));
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			watch.lastError = message;
+			await withPersistedWatchesLock(async (merged) => {
+				const current = merged.get(watch.id);
+				if (!current) return;
+				const updated = { ...current, lastError: message };
+				delete updated.firingAt;
+				delete updated.firingClaimedAt;
+				delete updated.firingOwner;
+				merged.set(watch.id, updated);
+				await writePersistedMap(merged);
+			});
+			throw error;
+		}
+
+		await withPersistedWatchesLock(async (merged) => {
+			const current = merged.get(watch.id);
+			if (!current) {
+				watches.delete(watch.id);
+				return;
+			}
 			if (watch.everyMs && !delivery?.retired) {
 				// Keep the original cadence and coalesce missed occurrences into this delivery.
-				const steps = Math.max(1, Math.floor((clock() - dueMs) / watch.everyMs) + 1);
-				next = { ...watch, at: new Date(dueMs + steps * watch.everyMs).toISOString(), updatedAt: firedAt, lastError: null };
+				const steps = Math.max(1, Math.floor((clock() - claimed.dueMs) / watch.everyMs) + 1);
+				const next = {
+					...watch,
+					at: new Date(claimed.dueMs + steps * watch.everyMs).toISOString(),
+					updatedAt: claimed.firedAt,
+					lastError: null,
+				};
 				merged.set(watch.id, serializePersistedWatch(next));
+				watches.set(watch.id, next);
 			} else {
 				merged.delete(watch.id);
+				watches.delete(watch.id);
 			}
 			await writePersistedMap(merged);
-			watches.set(watch.id, next);
-			return fired;
 		});
+		return claimed.fired;
 	};
 
 	const runPollPass = async () => {
@@ -804,16 +1155,47 @@ export function createRunSupervisor(options = {}) {
 			(watch) => watch.status === "watching" && matchesRegisteredScopes(watch),
 		);
 		const newlySettled = [];
-		// Actor cancellation may come from a different process. Stop probing
-		// even when a cancelled file or PID would otherwise never settle.
-		const persisted = active.some(watch => watch.ownerActorId) ? await readMergedPersistedMap() : null;
+		// Cancellation or timer updates may come from a different process for both
+		// Leader and Actor watches. Check disk state once per poll pass.
+		const persisted = active.length > 0 ? await readMergedPersistedMap() : null;
 
+		const liveActive = [];
 		for (const watch of active) {
 			if (disposed || watch.status !== "watching") continue;
-			if (watch.ownerActorId && persisted && !persisted.has(watch.id)) {
-				watches.delete(watch.id);
-				continue;
+			if (persisted) {
+				const diskRecord = persisted.get(watch.id);
+				if (!diskRecord) {
+					watches.delete(watch.id);
+					continue;
+				}
+				if (diskRecord.status !== "watching") {
+					if (diskRecord.status === "cancelled" || diskRecord.deliveryState !== "pending") {
+						watches.delete(watch.id);
+					} else {
+						watch.status = diskRecord.status;
+						watch.deliveryState = diskRecord.deliveryState ?? null;
+						watch.settledAt = diskRecord.settledAt ?? watch.settledAt;
+						watch.summary = diskRecord.summary ?? watch.summary;
+					}
+					continue;
+				}
+				if (watch.kind === "timer" && diskRecord.at && diskRecord.at !== watch.at) {
+					watch.at = diskRecord.at;
+				}
 			}
+			liveActive.push(watch);
+		}
+
+		const nowForSlurm = clock();
+		const batchedSlurmWatches = typeof probeOverrides.slurm === "function"
+			? []
+			: liveActive.filter((watch) => watch.kind === "slurm" && nowForSlurm >= (watch.nextProbeAt ?? 0));
+		const slurmBatchResults = batchedSlurmWatches.length > 0
+			? await probeSlurmBatch(batchedSlurmWatches)
+			: new Map();
+
+		for (const watch of liveActive) {
+			if (disposed || watch.status !== "watching") continue;
 			let outcome = { settled: false };
 			try {
 				if (watch.kind === "timer") {
@@ -821,9 +1203,17 @@ export function createRunSupervisor(options = {}) {
 					if (fired) newlySettled.push(fired);
 					continue;
 				}
-				outcome = await evaluateWatch(watch);
+				if (watch.kind === "slurm" && typeof probeOverrides.slurm !== "function") {
+					const batchEntry = slurmBatchResults.get(watch.id);
+					if (batchEntry?.error) throw batchEntry.error;
+					outcome = batchEntry?.outcome ?? { settled: false };
+				} else {
+					outcome = await evaluateWatch(watch);
+				}
 				if (disposed || watch.status !== "watching") continue;
-				watch.lastError = outcome.authError ?? null;
+				if (watch.kind !== "slurm" || slurmBatchResults.has(watch.id) || typeof probeOverrides.slurm === "function") {
+					watch.lastError = outcome.authError ?? null;
+				}
 			} catch (error) {
 				if (disposed || watch.status !== "watching") continue;
 				watch.lastError = error instanceof Error ? error.message : String(error);
@@ -875,41 +1265,58 @@ export function createRunSupervisor(options = {}) {
 
 		for (const watch of pendingDelivery) {
 			if (disposed || watch.status === "cancelled" || watch.deliveryState !== "pending") continue;
-			const persistedNow = await readPersistedRecords();
-			const diskEntry = persistedNow.find((item) => item?.id === watch.id);
-			if (!diskEntry || diskEntry.status === "cancelled" || diskEntry.deliveryState !== "pending") {
-				watch.deliveryState = null;
-				watches.delete(watch.id);
-				continue;
-			}
-			const snapshot = publicWatch(watch);
-			if (onSettled) {
-				try {
-					await onSettled(snapshot);
-					watch.deliveryState = "delivered";
-					watch.lastError = null;
-					watch.updatedAt = new Date(clock()).toISOString();
-					await withPersistedWatchesLock(async (merged) => {
-						if (merged.delete(watch.id)) {
-							await writePersistedMap(merged);
-						}
-					});
-				} catch (error) {
-					watch.deliveryState = "pending";
-					watch.lastError = error instanceof Error ? error.message : String(error);
-					watch.updatedAt = new Date(clock()).toISOString();
-					await withPersistedWatchesLock(async (merged) => {
-						if (merged.has(watch.id)) {
-							merged.set(watch.id, serializePersistedWatch(watch));
-							await writePersistedMap(merged);
-						}
-					});
+			const claim = await withPersistedWatchesLock(async (merged) => {
+				const diskEntry = merged.get(watch.id);
+				if (!diskEntry || diskEntry.status === "cancelled" || diskEntry.deliveryState !== "pending") {
+					watch.deliveryState = null;
+					watches.delete(watch.id);
+					return { status: "gone" };
 				}
-			} else {
+				const claimedAtMs = Date.parse(diskEntry.deliveryClaimedAt ?? "");
+				if (
+					diskEntry.deliveryClaimOwner
+					&& diskEntry.deliveryClaimOwner !== supervisorInstanceId
+					&& Number.isFinite(claimedAtMs)
+					&& clock() - claimedAtMs < DELIVERY_CLAIM_LEASE_MS
+				) {
+					return { status: "leased" };
+				}
+				if (!onSettled) {
+					merged.delete(watch.id);
+					await writePersistedMap(merged);
+					watch.deliveryState = "delivered";
+					watch.updatedAt = new Date(clock()).toISOString();
+					watches.delete(watch.id);
+					return { status: "no_handler" };
+				}
+				merged.set(watch.id, {
+					...diskEntry,
+					deliveryClaimedAt: new Date(clock()).toISOString(),
+					deliveryClaimOwner: supervisorInstanceId,
+				});
+				await writePersistedMap(merged);
+				return { status: "claimed" };
+			});
+			if (claim.status !== "claimed") continue;
+			const snapshot = publicWatch(watch);
+			try {
+				await onSettled(snapshot);
 				watch.deliveryState = "delivered";
+				watch.lastError = null;
 				watch.updatedAt = new Date(clock()).toISOString();
 				await withPersistedWatchesLock(async (merged) => {
 					if (merged.delete(watch.id)) {
+						await writePersistedMap(merged);
+					}
+					watches.delete(watch.id);
+				});
+			} catch (error) {
+				watch.deliveryState = "pending";
+				watch.lastError = error instanceof Error ? error.message : String(error);
+				watch.updatedAt = new Date(clock()).toISOString();
+				await withPersistedWatchesLock(async (merged) => {
+					if (merged.has(watch.id)) {
+						merged.set(watch.id, serializePersistedWatch(watch));
 						await writePersistedMap(merged);
 					}
 				});
@@ -1055,6 +1462,7 @@ export function createRunSupervisor(options = {}) {
 				localWatch.updatedAt = nowIso;
 				localWatch.settledAt = nowIso;
 				localWatch.summary = `${localWatch.label} cancelled.`;
+				watches.delete(normalized);
 				return publicWatch(localWatch);
 			}
 
@@ -1078,6 +1486,36 @@ export function createRunSupervisor(options = {}) {
 		if (disposed) return [];
 		if (scope !== undefined) registerScope(scope);
 		const records = await readPersistedRecords();
+		const diskById = new Map();
+		for (const item of records) {
+			if (item && typeof item === "object" && item.id) diskById.set(item.id, item);
+		}
+		// Sync deletions and in-place timer/status updates for watches already loaded in memory.
+		for (const [id, local] of [...watches.entries()]) {
+			const diskRecord = diskById.get(id);
+			if (!diskRecord) {
+				if (local.status === "watching" || local.deliveryState === "pending") {
+					watches.delete(id);
+				}
+				continue;
+			}
+			if (local.kind === "timer" && diskRecord.kind === "timer" && diskRecord.at && diskRecord.at !== local.at) {
+				local.at = diskRecord.at;
+				local.updatedAt = diskRecord.updatedAt ?? local.updatedAt;
+			}
+			if (diskRecord.status === "cancelled") {
+				watches.delete(id);
+			} else if (diskRecord.status !== local.status && TERMINAL_STATUSES.has(diskRecord.status)) {
+				if (diskRecord.deliveryState === "pending") {
+					local.status = diskRecord.status;
+					local.deliveryState = "pending";
+					local.settledAt = diskRecord.settledAt ?? local.settledAt;
+					local.summary = diskRecord.summary ?? local.summary;
+				} else {
+					watches.delete(id);
+				}
+			}
+		}
 		const loaded = [];
 		const nowMs = clock();
 		for (const item of records) {
@@ -1100,6 +1538,7 @@ export function createRunSupervisor(options = {}) {
 			}
 		}
 		if (hasPendingWork()) ensureTimer();
+		else stopTimer();
 		return loaded;
 	};
 
@@ -1137,6 +1576,7 @@ export function createRunSupervisor(options = {}) {
 		observeRegistrations,
 		rehydrate,
 		registerScope,
+		unregisterScope,
 		pollOnce,
 		dispose,
 		setOnSettled(handler) {

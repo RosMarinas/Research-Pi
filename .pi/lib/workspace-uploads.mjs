@@ -1,5 +1,9 @@
+import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
+
+const UPLOAD_PATH_PATTERN =
+  /^tmp\/research-pi-uploads\/([0-9a-f-]{36})\/([^/\\\x00-\x1f]+)$/;
 
 export function imageType(bytes) {
   if (bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")))
@@ -16,15 +20,31 @@ export function imageType(bytes) {
 }
 
 export function isUploadPath(path) {
-  return typeof path === "string" && /^tmp\/research-pi-uploads\/[0-9a-f-]{36}\/[^/\\\x00-\x1f]+$/.test(path);
+  if (typeof path !== "string") return false;
+  const match = UPLOAD_PATH_PATTERN.exec(path);
+  return Boolean(match && match[2] !== "." && match[2] !== "..");
 }
 export async function openUpload(cwd, path) {
   if (!isUploadPath(path))
     throw Error("Invalid attachment path");
   const base = await realpath(cwd),
-    target = join(base, path);
-  if (target !== (await realpath(target))) throw Error("Attachment path changed");
-  return open(target, "r");
+    uploadsRoot = join(base, "tmp", "research-pi-uploads"),
+    target = join(base, path),
+    realTarget = await realpath(target);
+  if (target !== realTarget) throw Error("Attachment path changed");
+  const rel = relative(uploadsRoot, realTarget);
+  const parts = rel.split(sep);
+  if (
+    !rel ||
+    isAbsolute(rel) ||
+    parts.length !== 2 ||
+    !/^[0-9a-f-]{36}$/.test(parts[0]) ||
+    !parts[1] ||
+    parts[1] === "." ||
+    parts[1] === ".."
+  )
+    throw Error("Invalid attachment path");
+  return open(realTarget, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
 }
 export async function uploadedImages(cwd, paths) {
   if (!Array.isArray(paths) || paths.length > 4) throw Error("Invalid image attachments");

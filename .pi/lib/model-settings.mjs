@@ -60,12 +60,30 @@ export function parseAntigravityModels(output) {
 	}).filter(Boolean);
 }
 
+const MAX_CATALOG_BYTES = 256 * 1024;
+const KILL_GRACE_MS = 2000;
+
+function terminateWithEscalation(child) {
+	if (!child || child.exitCode !== null || child.signalCode !== null) return undefined;
+	try { child.kill("SIGTERM"); } catch {}
+	const killTimer = setTimeout(() => {
+		if (child.exitCode === null && child.signalCode === null) {
+			try { child.kill("SIGKILL"); } catch {}
+		}
+	}, KILL_GRACE_MS);
+	killTimer.unref();
+	return killTimer;
+}
+
 export function listAntigravityModels({ cwd, agyBin = process.env.PI_ANTIGRAVITY_BIN ?? "agy", timeoutMs = 15000 } = {}) {
 	return new Promise((resolve, reject) => {
 		const child = spawn(agyBin, ["models"], { cwd, env: sanitizeBoundaryEnvironment(process.env), stdio: ["ignore", "pipe", "pipe"], shell: false });
 		let stdout = "";
 		let stderr = "";
+		let stdoutBytes = 0;
+		let stderrBytes = 0;
 		let settled = false;
+		let killTimer;
 		const finish = (error) => {
 			if (settled) return;
 			settled = true;
@@ -74,13 +92,31 @@ export function listAntigravityModels({ cwd, agyBin = process.env.PI_ANTIGRAVITY
 			else resolve(parseAntigravityModels(stdout));
 		};
 		const timer = setTimeout(() => {
-			child.kill();
+			killTimer = terminateWithEscalation(child);
 			finish(new Error("Antigravity model catalog timed out; authenticate agy and retry /models"));
 		}, timeoutMs);
-		child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
-		child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
-		child.on("error", finish);
-		child.on("exit", (code) => finish(code === 0 ? undefined : new Error(stderr.trim() || `agy models exited (${code})`)));
+		child.stdout.on("data", (chunk) => {
+			if (stdoutBytes >= MAX_CATALOG_BYTES) return;
+			const remaining = MAX_CATALOG_BYTES - stdoutBytes;
+			const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+			stdoutBytes += slice.length;
+			stdout += slice.toString("utf8");
+		});
+		child.stderr.on("data", (chunk) => {
+			if (stderrBytes >= MAX_CATALOG_BYTES) return;
+			const remaining = MAX_CATALOG_BYTES - stderrBytes;
+			const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+			stderrBytes += slice.length;
+			stderr += slice.toString("utf8");
+		});
+		child.on("error", (error) => {
+			if (killTimer) clearTimeout(killTimer);
+			finish(error);
+		});
+		child.on("close", (code, signal) => {
+			if (killTimer) clearTimeout(killTimer);
+			finish(code === 0 ? undefined : new Error(stderr.trim() || `agy models exited (${code ?? signal})`));
+		});
 	});
 }
 
@@ -91,21 +127,29 @@ export function listCodexModels({ cwd, codexBin = process.env.PI_CODEX_BIN ?? "c
 		const child = spawn(codexBin, ["app-server", "--stdio"], { cwd, stdio: ["pipe", "pipe", "ignore"], shell: false });
 		const lines = createInterface({ input: child.stdout });
 		const models = [];
+		const seenCursors = new Set();
 		let settled = false;
+		let killTimer;
 		const finish = (error) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
 			lines.close();
 			child.stdin.end();
-			child.kill();
+			killTimer = terminateWithEscalation(child);
 			if (error) reject(error); else resolve(models.filter((model) => !model.hidden));
 		};
 		const timer = setTimeout(() => finish(new Error("Codex model catalog timed out; check codex login and retry /models")), timeoutMs);
 		const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
-		child.on("error", (error) => finish(error));
+		child.on("error", (error) => {
+			if (killTimer) clearTimeout(killTimer);
+			finish(error);
+		});
 		child.stdin.on("error", (error) => finish(error));
-		child.on("exit", (code) => finish(new Error(`Codex model catalog exited (${code}); check codex login`)));
+		child.on("close", (code, signal) => {
+			if (killTimer) clearTimeout(killTimer);
+			finish(new Error(`Codex model catalog exited (${code ?? signal}); check codex login`));
+		});
 		lines.on("line", (line) => {
 			let message;
 			try { message = JSON.parse(line); } catch { return; }
@@ -116,8 +160,11 @@ export function listCodexModels({ cwd, codexBin = process.env.PI_CODEX_BIN ?? "c
 				send({ id: 2, method: "model/list", params: { limit: 100 } });
 			} else {
 				models.push(...(message.result?.data ?? []));
-				if (message.result?.nextCursor) send({ id: 2, method: "model/list", params: { limit: 100, cursor: message.result.nextCursor } });
-				else finish();
+				const nextCursor = message.result?.nextCursor;
+				if (nextCursor && !seenCursors.has(nextCursor)) {
+					seenCursors.add(nextCursor);
+					send({ id: 2, method: "model/list", params: { limit: 100, cursor: nextCursor } });
+				} else finish();
 			}
 		});
 		send({ id: 1, method: "initialize", params: { clientInfo: { name: "research_pi_models", version: "1.0.0" }, capabilities: { experimentalApi: true } } });
