@@ -1,5 +1,6 @@
 import { open } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
+import { redactConversationText } from "./sensitive-text.mjs";
 
 const MAX_COMMAND_LENGTH = 600;
 const MAX_OUTPUT_TAIL = 2000;
@@ -190,7 +191,7 @@ export function compactCodexAuditEvent(message, options = {}) {
 	const params = message.params ?? {};
 	const item = params.item ?? {};
 	if (method === "item/completed" && item.type === "agentMessage" && typeof item.text === "string") {
-		const text = SENSITIVE_TEXT.test(item.text) ? "[protected content]" : item.text.slice(0, 16000);
+		const text = item.secret || item.metadata?.secret ? "[protected content]" : redactConversationText(item.text).slice(0, 16000);
 		return { ...activityBase(message, options.timestamp), category: "assistant", text, summary: "Assistant message", phase: "completed" };
 	}
 	const summary = describeCodexNotification(message);

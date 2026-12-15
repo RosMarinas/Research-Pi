@@ -1,17 +1,49 @@
 import { openVsCodeTerminal } from "./vscode-terminal.mjs";
 import { captureTerminalContext, launchTerminal, terminalCommand } from "./terminal-launcher.mjs";
-import { readFile, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { CodexActivityCursor } from "./codex-activity.mjs";
+import { CodexActivityCursor, hasSensitiveCodexText } from "./codex-activity.mjs";
+import { indexSessionHistory } from "./lazy-session-history.mjs";
 import { directedMessageText, publicSubagentText } from "./subagent-activity.mjs";
 import { readCodexJob, publicJobView } from "./codex-jobs.mjs";
-import { queueSubagentMessage } from "./runtime-subagents.mjs";
+import { queueSubagentMessage, subagentBelongsToWorkspace } from "./runtime-subagents.mjs";
 import { runtimeActorRetired, readRuntimeSnapshot, resolveResearchRuntime, resolveRuntimeActor, runtimeActorBackend, runtimeActorTarget, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
 
 const runFile = promisify(execFile);
 const active = (status) => ["starting", "running", "input_required", "cancelling"].includes(status);
+const isCompletion = event => event.completion || event.summary === "turn completed";
+const isSecret = value => value?.secret || value?.metadata?.secret;
+const normalized = text => text.replace(/\s+/g, " ").trim();
+
+// Old Pi journals have no entry IDs. Only recover an unambiguous message_end
+// from the same job and session. Never rewrite either file.
+async function recoverPiReplies(stateRoot, runtime, actor, job, events) {
+	const hidden = events.filter(e => e.category === "assistant" && !isCompletion(e) &&
+		e.text === "[protected content]" && !isSecret(e));
+	if (!hidden.length || !job.backendSessionId) return;
+	const stored = JSON.parse(await readFile(join(stateRoot, "subagents", job.id, "job.json"), "utf8"));
+	if (stored.id !== job.id || stored.actorId !== actor.id || stored.sessionId !== job.backendSessionId ||
+		!stored.resumeSessionFile || !subagentBelongsToWorkspace(stored, runtime)) return;
+	const file = await realpath(stored.resumeSessionFile);
+	if (dirname(file) !== await realpath(join(stateRoot, "subagents", "pi-sessions"))) return;
+	const history = indexSessionHistory(file);
+	const header = history?.entries[0];
+	if (header?.id !== stored.sessionId || await realpath(header.cwd) !== await realpath(stored.cwd)) return;
+	const replies = history.entries.filter(e => e.type === "message" && e.message?.role === "assistant");
+	for (const event of hidden) {
+		const at = Date.parse(event.timestamp);
+		const matches = replies.filter(e => Math.abs(Date.parse(e.timestamp) - at) <= 1000);
+		if (matches.length !== 1) continue;
+		const { message } = matches[0];
+		if (isSecret(matches[0]) || isSecret(message)) continue;
+		const text = typeof message.content === "string" ? message.content :
+			message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+		if (event.summary && event.summary !== "[protected content]" && !normalized(text).startsWith(event.summary.replace(/\.\.\.$/, ""))) continue;
+		if (hasSensitiveCodexText(text)) event.text = publicSubagentText(text.trim());
+	}
+}
 
 export async function createSubagentWatchClient({ cwd, stateRoot }) {
 	stateRoot = resolve(stateRoot);
@@ -50,7 +82,7 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		const action = actor.action;
 		const jobId = action?.externalId ?? actor.metadata?.latestJobId;
 		let job = { id: jobId, status: action?.status ?? "registered", model: actor.model, thinking: actor.thinking,
-			error: action?.status === "failed" ? publicSubagentText(action.metadata?.progress) : undefined,
+			error: action?.status === "failed" ? publicSubagentText(action.metadata?.progress, 16000, "lifecycle") : undefined,
 			progress: action?.metadata?.progress, result: { summary: action?.metadata?.summary }, ...action?.metadata };
 		if (backend === "codex" && jobId) {
 			const info = await stat(join(stateRoot, "codex", "jobs", jobId, "job.json")).catch(() => null);
@@ -67,10 +99,14 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 			if (!cursors.has(jobId)) cursors.set(jobId, new CodexActivityCursor(join(stateRoot, backend === "codex" ? "codex/jobs" : "subagents", jobId, "events.jsonl")));
 			const cursor = cursors.get(jobId);
 			events = await cursor.poll();
+			if (backend === "pi" && cursor.replyLookupSession !== job.backendSessionId) {
+				cursor.replyLookupSession = job.backendSessionId;
+				await recoverPiReplies(stateRoot, runtime, actor, job, events).catch(() => {});
+			}
 			// Old journals erased the initial dispatch when its text mentioned e.g. "token".
 			// Recover only that first turn from this job's saved task, never a follow-up.
 			const initial = events.find(e => e.category === "message" && e.source === RESEARCH_LEADER_ACTOR_ID
-				&& e.turn === 1 && !e.messageId && e.text === "[protected content]");
+				&& e.turn === 1 && !e.messageId && !isSecret(e) && e.text === "[protected content]");
 			if (initial && backend === "pi" && cursor.taskLookupStamp !== stamp) {
 				cursor.taskLookupStamp = stamp;
 				const stored = await readFile(join(stateRoot, "subagents", jobId, "result.json"), "utf8")
@@ -97,9 +133,10 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 export function subagentWatchTranscript(view) {
 	const rows = [];
 	const tools = new Map();
+	let lastReply;
 	for (const event of view.events) {
-		const text = event.category === "message" && event.source === RESEARCH_LEADER_ACTOR_ID
-			? directedMessageText(event.text) : publicSubagentText(event.text ?? event.summary ?? "");
+		const text = isSecret(event) ? "[protected content]" :
+			publicSubagentText(event.text ?? event.summary, 16000, event.category);
 		if (!text) continue;
 		const previous = rows.at(-1);
 		if (event.category === "tool" && event.tool) {
@@ -115,7 +152,13 @@ export function subagentWatchTranscript(view) {
 		} else if (event.category === "assistant_delta" && previous?.streaming && previous.turn === event.turn) previous.text += text;
 		else if (event.category === "assistant") {
 			if (previous?.streaming && previous.turn === event.turn) rows.pop();
-			if (rows.at(-1)?.text !== text) rows.push({ kind: "assistant", text, timestamp: event.timestamp, turn: event.turn });
+			// A lifecycle/tool row can intervene between message_end and done.
+			if (lastReply && lastReply.turn === event.turn) {
+				if (rows.at(-1) === lastReply && lastReply.text === text) continue;
+				if (isCompletion(event) && (lastReply.text === text || text === "[protected content]" || lastReply.text === "[protected content]")) continue;
+			}
+			lastReply = { kind: "assistant", text, timestamp: event.timestamp, turn: event.turn };
+			rows.push(lastReply);
 		} else if (event.category === "assistant_delta") rows.push({ kind: "assistant", text, timestamp: event.timestamp, turn: event.turn, streaming: true });
 		else if (event.category === "message") {
 			// Directed Runtime messages are shown below with their sender and receipt.
@@ -124,8 +167,10 @@ export function subagentWatchTranscript(view) {
 			}
 		} else rows.push({ kind: "tool", text: [text, event.outputTail].filter(Boolean).join("\n"), timestamp: event.timestamp });
 	}
-	const summary = publicSubagentText(view.job.result?.summary ?? view.job.result?.working_synthesis);
-	if (summary && !rows.some((row) => row.kind === "assistant" && row.text === summary)) {
+	for (const row of rows) if (row.streaming) row.text = publicSubagentText(row.text);
+	const summary = directedMessageText(view.job.result?.summary ?? view.job.result?.working_synthesis, isSecret(view.job.result));
+	const comparison = normalized(summary);
+	if (summary && lastReply?.text !== "[protected content]" && !rows.some(row => row.kind === "assistant" && normalized(row.text) === comparison)) {
 		rows.push({ kind: "assistant", text: summary, timestamp: view.job.finishedAt ?? view.actor.updatedAt });
 	}
 	for (const message of view.messages) {
