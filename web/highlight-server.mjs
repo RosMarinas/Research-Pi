@@ -48,15 +48,9 @@ const theme = {
   tokenColors,
 };
 function resolveShikiEntry(install) {
-  try {
-    return pathToFileURL(
-      createRequire(join(install, "package.json")).resolve("shiki"),
-    ).href;
-  } catch {
-    return pathToFileURL(
-      join(install, ".pi/agent/oracle-runtime/node_modules/shiki/dist/index.mjs"),
-    ).href;
-  }
+  return pathToFileURL(
+    createRequire(join(install, "package.json")).resolve("shiki"),
+  ).href;
 }
 
 function hasOverlongLine(code, maxLineLen = 8192) {
