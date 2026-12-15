@@ -12,6 +12,7 @@ node_modules
 !.env.example
 
 .pi/sessions/
+.pi/media-blobs/
 .pi/research/*.jsonl
 .pi/memory/
 .pi/codex/

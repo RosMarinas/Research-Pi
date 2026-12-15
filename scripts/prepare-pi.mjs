@@ -61,7 +61,64 @@ function prepareSteering(coreDir) {
 	if (prepared !== agent) writeFileSync(agentPath, prepared);
 }
 
+function prepareSessionMediaExternalizer(codingAgentDir) {
+	const managerPath = join(codingAgentDir, "dist", "core", "session-manager.js");
+	const source = readFileSync(managerPath, "utf8");
+	const helperHeader = `export const CURRENT_SESSION_VERSION = 3;
+const RESEARCH_PI_EXTERNALIZE_ENTRY = Symbol.for("research-pi.externalize-session-entry");
+function serializeResearchPiSessionEntry(entry, sessionFile) {
+    const externalize = globalThis[RESEARCH_PI_EXTERNALIZE_ENTRY];
+    if (typeof externalize === "function") {
+        try {
+            return JSON.stringify(externalize(entry, sessionFile));
+        }
+        catch { }
+    }
+    return JSON.stringify(entry);
+}`;
+	const edits = [
+		[
+			"export const CURRENT_SESSION_VERSION = 3;",
+			helperHeader,
+			"function serializeResearchPiSessionEntry(entry, sessionFile)",
+		],
+		[
+			`        try {\n            for (const entry of this.fileEntries) {\n                writeFileSync(fd, \`\${JSON.stringify(entry)}\\n\`);\n            }\n        }`,
+			`        try {\n            for (const entry of this.fileEntries) {\n                writeFileSync(fd, \`\${serializeResearchPiSessionEntry(entry, this.sessionFile)}\\n\`);\n            }\n        }`,
+			"writeFileSync(fd, `${serializeResearchPiSessionEntry(entry, this.sessionFile)}\\n`);",
+		],
+		[
+			`            try {\n                for (const e of this.fileEntries) {\n                    writeFileSync(fd, \`\${JSON.stringify(e)}\\n\`);\n                }\n            }`,
+			`            try {\n                for (const e of this.fileEntries) {\n                    writeFileSync(fd, \`\${serializeResearchPiSessionEntry(e, this.sessionFile)}\\n\`);\n                }\n            }`,
+			"writeFileSync(fd, `${serializeResearchPiSessionEntry(e, this.sessionFile)}\\n`);",
+		],
+		[
+			`        else {\n            appendFileSync(this.sessionFile, \`\${JSON.stringify(entry)}\\n\`);\n        }`,
+			`        else {\n            appendFileSync(this.sessionFile, \`\${serializeResearchPiSessionEntry(entry, this.sessionFile)}\\n\`);\n        }`,
+			"appendFileSync(this.sessionFile, `${serializeResearchPiSessionEntry(entry, this.sessionFile)}\\n`);",
+		],
+		[
+			`            for (const entry of sourceEntries) {\n                if (entry.type !== "session") {\n                    writeFileSync(fd, \`\${JSON.stringify(entry)}\\n\`);\n                }\n            }`,
+			`            for (const entry of sourceEntries) {\n                if (entry.type !== "session") {\n                    writeFileSync(fd, \`\${serializeResearchPiSessionEntry(entry, newSessionFile)}\\n\`);\n                }\n            }`,
+			"writeFileSync(fd, `${serializeResearchPiSessionEntry(entry, newSessionFile)}\\n`);",
+		],
+	];
+	let updated = source;
+	for (const [before, after, sentinel] of edits) {
+		if (updated.includes(sentinel)) continue;
+		if (updated.split(before).length !== 2) {
+			throw new Error("Pi SessionManager implementation changed; review the media blob externalizer integration.");
+		}
+		updated = updated.replace(before, () => after);
+	}
+	if (updated !== source) writeFileSync(managerPath, updated);
+}
+
 export function preparePi() {
+	const codingAgentManifest = realpathSync(findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url));
+	if (JSON.parse(readFileSync(codingAgentManifest, "utf8")).version !== "1.10.0")
+		throw new Error("Review the Pi SessionManager integration before updating Coding Agent.");
+	prepareSessionMediaExternalizer(dirname(codingAgentManifest));
 	const coreManifest = realpathSync(findPackageJSON("@earendil-works/pi-agent-core", import.meta.resolve("@earendil-works/pi-coding-agent")));
 	if (JSON.parse(readFileSync(coreManifest, "utf8")).version !== "1.10.0")
 		throw Error("Review the Pi sampling integration before updating Agent Core.");

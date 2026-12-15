@@ -2147,12 +2147,14 @@ export async function reconcileStaleRuntimeMailbox(runtime, snapshot, options = 
 	const actorById = new Map((currentSnapshot.actors ?? []).map((actor) => [actor.id, actor]));
 	const { actionById, latestActionByJobId } = buildActionLookup(currentSnapshot.actions);
 	const latestTerminalResultIdxByJobId = new Map();
+	const latestTerminalResultIdxByActor = new Map();
 	const latestTerminalResultIdxByActorJob = new Map();
 	for (let index = 0; index < allMessages.length; index += 1) {
 		const message = allMessages[index];
 		if (message?.type !== "result") continue;
 		const status = message.metadata?.status;
 		if (status && !TERMINAL_ASK_ACTION_STATES.has(status)) continue;
+		if (message.from) latestTerminalResultIdxByActor.set(message.from, index);
 		const jobId = String(message.metadata?.jobId ?? "").trim();
 		if (jobId) {
 			latestTerminalResultIdxByJobId.set(jobId, index);
@@ -2179,12 +2181,23 @@ export async function reconcileStaleRuntimeMailbox(runtime, snapshot, options = 
 			markSuperseded(message, "generation_rewound");
 			continue;
 		}
+		const isPassiveNotify = message.type === "notify" && message.metadata?.kind !== "analysis_handoff";
 		// 2. Retired sender actor
 		const senderActor = actorById.get(message.from);
-		if (senderActor?.retiredAt) {
-			const isPassiveNotify = message.type === "notify" && message.metadata?.kind !== "analysis_handoff";
-			if (message.type === "ask" || isPassiveNotify) {
-				markSuperseded(message, "actor_retired");
+		if (senderActor?.retiredAt && (message.type === "ask" || isPassiveNotify)) {
+			markSuperseded(message, "actor_retired");
+			continue;
+		}
+		// 2b. Passive notify strictly superseded by a later terminal result (even if already consumed)
+		if (isPassiveNotify) {
+			const jobId = String(message.metadata?.jobId ?? "").trim();
+			const latestActorResultIdx = message.from ? latestTerminalResultIdxByActor.get(message.from) : undefined;
+			const latestJobResultIdx = jobId ? latestTerminalResultIdxByJobId.get(jobId) : undefined;
+			if (
+				(latestActorResultIdx !== undefined && index < latestActorResultIdx)
+				|| (latestJobResultIdx !== undefined && index < latestJobResultIdx)
+			) {
+				markSuperseded(message, "superseded_by_terminal_result");
 				continue;
 			}
 		}
@@ -2237,6 +2250,24 @@ export async function reconcileStaleRuntimeMailbox(runtime, snapshot, options = 
 		const key = askDedupeKey(message);
 		if (key && index < latestAskIndexByKey.get(key)) {
 			markSuperseded(message, "request_replaced");
+		}
+	}
+
+	// 5b. Coalesce multiple surviving open passive notify messages from the same actor
+	const latestPassiveNotifyIndexByActor = new Map();
+	for (const { index, message } of openEntries) {
+		if (supersededReasonById.has(message.id)) continue;
+		if (message.type === "notify" && message.metadata?.kind !== "analysis_handoff" && message.from) {
+			latestPassiveNotifyIndexByActor.set(message.from, index);
+		}
+	}
+	for (const { index, message } of openEntries) {
+		if (supersededReasonById.has(message.id)) continue;
+		if (message.type === "notify" && message.metadata?.kind !== "analysis_handoff" && message.from) {
+			const latestIdx = latestPassiveNotifyIndexByActor.get(message.from);
+			if (latestIdx !== undefined && index < latestIdx) {
+				markSuperseded(message, "coalesced_newer_notify");
+			}
 		}
 	}
 
