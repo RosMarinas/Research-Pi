@@ -13,7 +13,7 @@ import {
 	runtimeSessionInheritancePolicy,
 } from "../lib/research-runtime.mjs";
 import { resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
-import { authorizeWatchReadPath, getRunSupervisor } from "../lib/run-supervisor.mjs";
+import { getRunSupervisor } from "../lib/run-supervisor.mjs";
 
 export const RUN_SUPERVISOR_ACTOR_ID = "run-supervisor";
 
@@ -82,27 +82,45 @@ function formatWatchSummaryLine(watch: any): string {
 export default function runSupervisorExtension(pi: ExtensionAPI) {
 	const stateRoot = resolve(process.env.RESEARCH_PI_STATE_DIR ?? ".pi");
 	let lastCwd: string | undefined;
+	const registeredScopes = new Map<string, { projectKey: string; branchId: string | null; workspaceKey: string }>();
 	const supervisor = getRunSupervisor({
 		stateRoot,
 		onSettled: (watch: any) => recordWatchSettledMessage(watch, lastCwd),
 	});
+
+	const trackScope = (scope: { projectKey: string; branchId: string | null; workspaceKey: string }, registerOnSupervisor = true) => {
+		const key = `${scope.projectKey}:${scope.branchId ?? ""}:${scope.workspaceKey ?? ""}`;
+		if (registeredScopes.has(key)) return false;
+		registeredScopes.set(key, scope);
+		if (registerOnSupervisor) supervisor.registerScope(scope);
+		return true;
+	};
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx?.cwd) {
 			lastCwd = ctx.cwd;
 			try {
 				const runtime = await resolveResearchRuntime(ctx.cwd);
-				await supervisor.observeRegistrations({
+				const scope = {
 					projectKey: runtime.projectKey,
 					branchId: runtime.branchId ?? null,
 					workspaceKey: runtime.workspaceKey,
-				});
+				};
+				const isNewScope = trackScope(scope, false);
+				await supervisor.observeRegistrations(isNewScope ? scope : undefined);
 				return;
 			} catch {
 				// Fall back to unscoped rehydrate if runtime cannot be resolved.
 			}
 		}
 		await supervisor.rehydrate();
+	});
+
+	pi.on("session_shutdown", () => {
+		for (const scope of registeredScopes.values()) {
+			supervisor.unregisterScope?.(scope);
+		}
+		registeredScopes.clear();
 	});
 
 	pi.registerTool({
@@ -172,11 +190,13 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 						`Watch ${params.id} belongs to sibling branch ${existing.branchId ?? "default"} and cannot be cancelled from branch ${runtime.branchId ?? "default"}`,
 					);
 				}
-				await supervisor.rehydrate({
+				const scope = {
 					projectKey: runtime.projectKey,
 					branchId: runtime.branchId ?? null,
 					workspaceKey: runtime.workspaceKey,
-				});
+				};
+				trackScope(scope);
+				await supervisor.rehydrate();
 				const cancelled = await supervisor.cancel(params.id);
 				if (!cancelled) {
 					throw new Error(`Watch ${params.id} is no longer active or was not found`);
@@ -193,32 +213,13 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 			if (!params.kind) throw new Error("watch_run action='start' requires kind ('file' | 'pid' | 'slurm' | 'timer')");
 			const targetCwd = runtime.workspaceRoot ?? ctx.cwd;
 			const capabilitySessionId = process.env.RESEARCH_PI_CAPABILITY_SESSION_ID ?? sessionId;
-			const pathsToAuthorize = params.kind === "file"
-				? [params.path].filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-				: params.kind === "pid"
-					? [params.exitCodeFile, params.successFile].filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-					: [];
-			for (const targetPath of pathsToAuthorize) {
-				const auth = await authorizeWatchReadPath(
-					targetPath,
-					{
-						cwd: targetCwd,
-						projectRoot: targetCwd,
-						capabilitySessionId,
-					},
-					{ sessionId: capabilitySessionId },
-				);
-				if (!auth.allowed) {
-					throw new Error(auth.reason ?? `Read authorization denied for path: ${targetPath}`);
-				}
-			}
 
 			const explicitWorkstreamId = typeof params.workstreamId === "string" && params.workstreamId.trim()
 				? params.workstreamId.trim()
 				: null;
 			const workstreamId = explicitWorkstreamId ?? resolveSessionWorkstream(ctx.sessionManager.getBranch?.() ?? []);
 			const track = runtimeResearchTrack(snapshot);
-			supervisor.registerScope({
+			trackScope({
 				projectKey: runtime.projectKey,
 				branchId: runtime.branchId ?? null,
 				workspaceKey: runtime.workspaceKey,

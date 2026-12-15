@@ -1,5 +1,6 @@
 import { open } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
+import { redactConversationText } from "./sensitive-text.mjs";
 
 const MAX_COMMAND_LENGTH = 600;
 const MAX_OUTPUT_TAIL = 2000;
@@ -15,6 +16,13 @@ function now() {
 
 function compactWhitespace(value) {
 	return String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+export function hasSensitiveCodexText(value) {
+	const text = String(value ?? "");
+	if (!text) return false;
+	if (SENSITIVE_TEXT.test(text)) return true;
+	return /[\r\n\t]/.test(text) && SENSITIVE_TEXT.test(compactWhitespace(text));
 }
 
 export function sanitizeCodexActivityText(value, max = 400, protectedLabel = "[protected]") {
@@ -183,7 +191,7 @@ export function compactCodexAuditEvent(message, options = {}) {
 	const params = message.params ?? {};
 	const item = params.item ?? {};
 	if (method === "item/completed" && item.type === "agentMessage" && typeof item.text === "string") {
-		const text = SENSITIVE_TEXT.test(item.text) ? "[protected content]" : item.text.slice(0, 16000);
+		const text = item.secret || item.metadata?.secret ? "[protected content]" : redactConversationText(item.text).slice(0, 16000);
 		return { ...activityBase(message, options.timestamp), category: "assistant", text, summary: "Assistant message", phase: "completed" };
 	}
 	const summary = describeCodexNotification(message);
@@ -269,7 +277,7 @@ export function compactCodexAuditEvent(message, options = {}) {
  */
 export function projectCodexActivityUpdate(message, options = {}) {
 	if (message?.method !== "item/started" && message?.method !== "item/completed") return null;
-	const record = compactCodexAuditEvent(message, options);
+	const record = Object.hasOwn(options, "record") ? options.record : compactCodexAuditEvent(message, options);
 	if (!record?.summary || !record?.category) return null;
 	if (record.category === "assistant") return null; // Visible text is not a job-state transition.
 	const at = record.timestamp ?? options.timestamp ?? now();
@@ -365,12 +373,14 @@ export class CodexActivityCursor {
 				this.decoder = new StringDecoder("utf8"); this.skippingLine = false;
 			}
 			this.identity = identity;
-			if (!this.initialized) {
+			const isInitial = !this.initialized;
+			if (isInitial) {
 				this.offset = Math.max(0, stat.size - this.initialBytes);
 				this.skippingLine = this.offset > 0;
 				this.initialized = true;
 			}
-			let remaining = Math.min(stat.size - this.offset, this.pollBytes);
+			const maxReadBytes = isInitial ? Math.max(this.pollBytes, this.initialBytes) : this.pollBytes;
+			let remaining = Math.min(stat.size - this.offset, maxReadBytes);
 			const buffer = Buffer.allocUnsafe(Math.min(this.chunkBytes, Math.max(0, remaining)));
 			while (remaining > 0) {
 				const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, remaining), this.offset);

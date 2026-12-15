@@ -2,8 +2,62 @@ import { createConnection, createServer } from "node:net";
 import { chmod, readFile, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { createNdjsonReader } from "../.pi/lib/web-terminal.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const BRIDGE_MAX_LINE_BYTES = 64 * 1024 * 1024;
+const TERMINAL_MAX_LINE_BYTES = 4 * 1024 * 1024;
+// These operations return/track receipts keyed by request.id on the Host.
+const OPERATION_ID_METHODS = new Set([
+  "session.new",
+  "session.resume",
+  "session.import",
+  "session.fork",
+  "workflow.start",
+]);
+
+function compactBridgeState(state) {
+  if (!state || typeof state !== "object") return state;
+  const { entries, ...rest } = state;
+  if (!Array.isArray(entries)) {
+    if (state.lastTurnRole || state.lastStopReason) {
+      return {
+        ...rest,
+        entries: [
+          {
+            message: {
+              role: state.lastTurnRole,
+              stopReason: state.lastStopReason,
+            },
+          },
+        ],
+      };
+    }
+    return rest;
+  }
+  const summary = [];
+  const lastConv = entries.findLast((e) =>
+    ["user", "assistant"].includes(e?.message?.role),
+  );
+  const lastAny = entries.at(-1);
+  if (lastConv) {
+    summary.push({
+      message: {
+        role: lastConv.message.role,
+        stopReason: lastConv.message.stopReason,
+      },
+    });
+  }
+  if (lastAny && lastAny !== lastConv) {
+    summary.push({
+      message: {
+        role: lastAny.message?.role,
+        stopReason: lastAny.message?.stopReason,
+      },
+    });
+  }
+  return { ...rest, entries: summary };
+}
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -48,7 +102,6 @@ export function sendTerminalEnter(record) {
   }
   return new Promise((resolve, reject) => {
     const socket = createConnection(record.terminalSocket);
-    let buffer = "";
     let settled = false;
     const finish = (error) => {
       if (settled) return;
@@ -74,17 +127,15 @@ export function sendTerminalEnter(record) {
         }) + "\n",
       );
     });
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString();
-      let end;
-      while ((end = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, end);
-        buffer = buffer.slice(end + 1);
+    const onData = createNdjsonReader({
+      maxLineBytes: TERMINAL_MAX_LINE_BYTES,
+      onOverflow: (err) => finish(err),
+      onLine: (line) => {
         let event;
         try {
           event = JSON.parse(line);
         } catch {
-          continue;
+          return;
         }
         if (event?.type === "terminal_snapshot") {
           settled = true;
@@ -97,10 +148,11 @@ export function sendTerminalEnter(record) {
             }) + "\n",
             () => resolve(),
           );
-          return;
+          return false;
         }
-      }
+      },
     });
+    socket.on("data", onData);
   });
 }
 
@@ -159,6 +211,7 @@ export function createHostBridgePool({ stateRoot } = {}) {
       server: null,
       state: { ready: false, cwd: record.cwd },
       createdAt: Date.now(),
+      disconnectedAt: Date.now(),
       disposed: false,
       pending: new Map(),
       listeners: new Set(),
@@ -182,25 +235,30 @@ export function createHostBridgePool({ stateRoot } = {}) {
         entry.socket.destroy();
       }
       entry.socket = socket;
+      entry.disconnectedAt = 0;
+      socket.peerInstance = null;
       for (const waiter of entry.connectWaiters) {
         clearTimeout(waiter.timer);
         waiter.resolve(true);
       }
       entry.connectWaiters.clear();
 
-      let buffer = "";
       socket.on("error", () => {});
-      socket.on("data", (chunk) => {
-        buffer += chunk.toString();
-        let end;
-        while ((end = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, end);
-          buffer = buffer.slice(end + 1);
+      const onData = createNdjsonReader({
+        maxLineBytes: BRIDGE_MAX_LINE_BYTES,
+        onOverflow: () => {
+          socket.destroy();
+        },
+        onLine: (line) => {
           let event;
           try {
             event = JSON.parse(line);
           } catch {
-            continue;
+            return;
+          }
+          const peerInstance = event?.instance ?? event?.state?.instance;
+          if (typeof peerInstance === "string" && peerInstance) {
+            socket.peerInstance = peerInstance;
           }
           if (event?.type === "response") {
             const waiter = entry.pending.get(event.id);
@@ -214,12 +272,13 @@ export function createHostBridgePool({ stateRoot } = {}) {
             // Links are rendered by the Web Hub CLI / slash command directly.
           } else {
             if (event?.type === "state" && event.state) {
-              entry.state = event.state;
+              entry.state = compactBridgeState(event.state);
             }
             emit(event);
           }
-        }
+        },
       });
+      socket.on("data", onData);
 
       socket.on("close", () => {
         for (const [id, waiter] of entry.pending) {
@@ -230,7 +289,8 @@ export function createHostBridgePool({ stateRoot } = {}) {
         }
         if (entry.socket !== socket) return;
         entry.socket = null;
-        entry.state = { ...entry.state, ready: false };
+        entry.disconnectedAt = Date.now();
+        entry.state = { ready: false, cwd: entry.record.cwd };
         emit({ type: "state", state: entry.state });
         if (!entry.disposed && !isPidAlive(entry.record.pid)) {
           void dispose(entry.record.id).catch(() => {});
@@ -262,7 +322,8 @@ export function createHostBridgePool({ stateRoot } = {}) {
 
     entry.command = async ({ id, sessionId, method, params = {} } = {}) => {
       if (!entry.socket || entry.socket.destroyed) {
-        if (Date.now() - entry.createdAt < 3000) {
+        const since = entry.disconnectedAt || entry.createdAt;
+        if (Date.now() - since < 3000) {
           await entry.waitConnected(1800);
         }
       }
@@ -270,17 +331,26 @@ export function createHostBridgePool({ stateRoot } = {}) {
         if (method === "state") return entry.state;
         throw new Error("Native bridge is reconnecting");
       }
-      // Retries share a delivery receipt at the Host, but each caller needs
-      // its own socket response even when the two HTTP requests overlap.
+      // Retries share a delivery receipt at the Host, while each RPC uses a
+      // unique internal commandId unless the Host indexes the receipt by id.
       const deliveryId = ["prompt", "actor.send"].includes(method) ? id : undefined;
-      const commandId = deliveryId ? randomUUID() : id || randomUUID();
+      const commandId =
+        OPERATION_ID_METHODS.has(method) && typeof id === "string" && id
+          ? id
+          : randomUUID();
+      if (entry.pending.has(commandId)) {
+        throw new Error("Command with this ID is already in flight");
+      }
       const socket = entry.socket;
       const result = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          entry.pending.delete(commandId);
+        const waiter = { socket, resolve, reject, timer: null };
+        waiter.timer = setTimeout(() => {
+          if (entry.pending.get(commandId) === waiter) {
+            entry.pending.delete(commandId);
+          }
           reject(new Error("Native bridge command timed out"));
         }, 35_000);
-        entry.pending.set(commandId, { socket, resolve, reject, timer });
+        entry.pending.set(commandId, waiter);
         socket.write(
           JSON.stringify({
             type: "command",
@@ -292,8 +362,10 @@ export function createHostBridgePool({ stateRoot } = {}) {
           }) + "\n",
           (error) => {
             if (error) {
-              entry.pending.delete(commandId);
-              clearTimeout(timer);
+              if (entry.pending.get(commandId) === waiter) {
+                entry.pending.delete(commandId);
+              }
+              clearTimeout(waiter.timer);
               reject(new Error("Native bridge disconnected"));
             }
           },
@@ -307,6 +379,36 @@ export function createHostBridgePool({ stateRoot } = {}) {
 
     entry.getState = () => entry.command({ method: "state" });
 
+    entry.clearQueue = async (sessionId) => {
+      let targetSessionId = sessionId || entry.state?.sessionId;
+      if (!targetSessionId) {
+        const current = await entry.getState().catch(() => null);
+        targetSessionId = current?.sessionId;
+      }
+      if (!targetSessionId) {
+        throw new Error("Host session is not ready");
+      }
+      try {
+        return await entry.command({
+          sessionId: targetSessionId,
+          method: "session.controls",
+          params: { name: "queue.clear" },
+        });
+      } catch (error) {
+        if (
+          error?.message === "Unknown Web control" ||
+          error?.message === "Unsupported Web operation"
+        ) {
+          return await entry.command({
+            sessionId: targetSessionId,
+            method: "session.clearQueue",
+            params: {},
+          });
+        }
+        throw error;
+      }
+    };
+
     entry.subscribe = (listener) => {
       entry.listeners.add(listener);
       return () => {
@@ -319,7 +421,6 @@ export function createHostBridgePool({ stateRoot } = {}) {
       const socket = createConnection(targetRecord.terminalSocket);
       const eventListeners = new Set();
       const closeListeners = new Set();
-      let buffer = "";
       let closed = false;
 
       const close = () => {
@@ -346,25 +447,24 @@ export function createHostBridgePool({ stateRoot } = {}) {
           }) + "\n",
         );
       });
-      socket.on("data", (chunk) => {
-        buffer += chunk.toString();
-        let end;
-        while ((end = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, end);
-          buffer = buffer.slice(end + 1);
+      const onData = createNdjsonReader({
+        maxLineBytes: TERMINAL_MAX_LINE_BYTES,
+        onOverflow: () => close(),
+        onLine: (line) => {
           let event;
           try {
             event = JSON.parse(line);
           } catch {
-            continue;
+            return;
           }
           for (const fn of eventListeners) {
             try {
               fn(event);
             } catch {}
           }
-        }
+        },
       });
+      socket.on("data", onData);
 
       return {
         sendInput(data) {
@@ -395,10 +495,24 @@ export function createHostBridgePool({ stateRoot } = {}) {
 
   async function ensure(record) {
     if (!record?.id) throw new Error("Missing project id");
-    if (inFlight.has(record.id)) {
-      return await inFlight.get(record.id);
+    while (inFlight.has(record.id)) {
+      const active = inFlight.get(record.id);
+      if (
+        active.pid === record.pid &&
+        active.instance === record.instance &&
+        active.bridgeSocket === record.bridgeSocket
+      ) {
+        return await active.promise;
+      }
+      await active.promise.catch(() => {});
     }
-    const task = (async () => {
+    const flight = {
+      pid: record.pid,
+      instance: record.instance,
+      bridgeSocket: record.bridgeSocket,
+      promise: null,
+    };
+    flight.promise = (async () => {
       const existing = bridges.get(record.id);
       if (existing && !existing.disposed) {
         if (
@@ -408,7 +522,18 @@ export function createHostBridgePool({ stateRoot } = {}) {
           return existing;
         }
         if (existing.record.bridgeSocket === record.bridgeSocket) {
-          if (existing.socket && !existing.socket.destroyed) {
+          const liveSocket = existing.socket && !existing.socket.destroyed;
+          const peerMatchesNew =
+            liveSocket &&
+            (existing.socket.peerInstance === record.instance ||
+              (existing.socket.peerInstance == null &&
+                existing.record.pid !== record.pid &&
+                !isPidAlive(existing.record.pid)));
+          if (peerMatchesNew) {
+            existing.record = record;
+            return existing;
+          }
+          if (liveSocket) {
             existing.socket.destroy();
           }
           existing.socket = null;
@@ -420,17 +545,20 @@ export function createHostBridgePool({ stateRoot } = {}) {
           existing.record = record;
           existing.state = { ready: false, cwd: record.cwd };
           existing.createdAt = Date.now();
+          existing.disconnectedAt = Date.now();
           return existing;
         }
         await disposeEntry(existing);
       }
       return await createEntry(record);
     })();
-    inFlight.set(record.id, task);
+    inFlight.set(record.id, flight);
     try {
-      return await task;
+      return await flight.promise;
     } finally {
-      inFlight.delete(record.id);
+      if (inFlight.get(record.id) === flight) {
+        inFlight.delete(record.id);
+      }
     }
   }
 

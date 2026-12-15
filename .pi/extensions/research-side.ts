@@ -15,6 +15,9 @@ import {
 	sideRecords,
 	sideUsageLine,
 } from "../lib/research-side.mjs";
+import { appendFullAccessPrompt, researchPiFullAccessEnabled } from "../lib/project-boundary.mjs";
+import { runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
+import { applyResearchIdentity } from "./research-mode.ts";
 
 interface SideRecord {
 	id: string;
@@ -249,16 +252,35 @@ export default function (pi: ExtensionAPI) {
 					],
 					timestamp: Date.now(),
 				});
+				const initialPolicy = process.env.RESEARCH_PI_INITIAL_SESSION_MODE === "analysis" ? "analysis" : "project";
+				const sessionPolicy = runtimeSessionInheritancePolicy(branch, null, null, initialPolicy);
+				let systemPrompt = applyResearchIdentity(ctx.getSystemPrompt());
+				if (researchPiFullAccessEnabled() && sessionPolicy !== "analysis") {
+					systemPrompt = appendFullAccessPrompt(systemPrompt);
+				}
+				const hasToolApi = typeof pi.getAllTools === "function" && typeof pi.getActiveTools === "function";
+				const tools = hasToolApi
+					? (() => {
+							const byName = new Map(pi.getAllTools().map((tool) => [tool.name, tool]));
+							return pi
+								.getActiveTools()
+								.map((name) => byName.get(name))
+								.filter((tool): tool is NonNullable<typeof tool> => tool !== undefined)
+								.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+						})()
+					: [];
+				const baseSessionId = ctx.sessionManager.getSessionId();
+				const cacheSessionId = hasToolApi ? baseSessionId : `${baseSessionId}:side`;
 				const response = await ctx.modelRegistry.complete(
 					ctx.model,
-					{ systemPrompt: ctx.getSystemPrompt(), messages, tools: [] },
+					{ systemPrompt, messages, tools },
 					{
 						maxTokens: Math.min(16_000, ctx.model.maxTokens || 16_000),
 						reasoningEffort: ctx.thinkingLevel ?? "max",
 						toolChoice: "none",
 						cacheRetention: "short",
 						signal: ctx.signal,
-						sessionId: ctx.sessionManager.getSessionId(),
+						sessionId: cacheSessionId,
 					},
 				);
 				const answer = textFromResponse(response);

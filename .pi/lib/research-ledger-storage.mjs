@@ -3,6 +3,7 @@ import { open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { gzip, gunzip } from "node:zlib";
 import { promisify } from "node:util";
+import { tryWithOwnerFileLock } from "./owner-file-lock.mjs";
 
 const compress = promisify(gzip), expand = promisify(gunzip);
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -18,8 +19,8 @@ export async function readResearchSnapshotFile(runtime) {
 	try {
 		raw = await readFile(researchSnapshotPath(runtime), "utf8");
 	} catch (error) {
-		if (error?.code === "ENOENT") return { status: "missing", snapshot: null };
-		return { status: "corrupt", snapshot: null };
+		if (error?.code === "ENOENT") return { status: "missing", snapshot: null, fileBytes: 0 };
+		return { status: "corrupt", snapshot: null, fileBytes: 0 };
 	}
 	try {
 		const parsed = JSON.parse(raw);
@@ -29,21 +30,72 @@ export async function readResearchSnapshotFile(runtime) {
 			|| typeof parsed.ino !== "number" || !Number.isFinite(parsed.ino)
 			|| !Number.isInteger(parsed.byteOffset) || parsed.byteOffset < 0
 			|| !Number.isInteger(parsed.revision) || parsed.revision < 0
+			|| !Array.isArray(parsed.seenEventIds)
 			|| !parsed.state || typeof parsed.state !== "object"
 			|| parsed.state.revision !== parsed.revision
 		) {
-			return { status: "corrupt", snapshot: null };
+			return { status: "corrupt", snapshot: null, fileBytes: 0 };
 		}
-		return { status: "ok", snapshot: parsed };
+		return { status: "ok", snapshot: parsed, fileBytes: Buffer.byteLength(raw, "utf8") };
 	} catch {
-		return { status: "corrupt", snapshot: null };
+		return { status: "corrupt", snapshot: null, fileBytes: 0 };
 	}
 }
 
-export async function writeResearchSnapshotFile(runtime, snapshot) {
+/** Read only the leading metadata fields and byte size of snapshot.json without parsing the whole file. */
+export async function readResearchSnapshotHeader(runtime) {
+	let handle;
 	try {
-		await replaceResearchFile(researchSnapshotPath(runtime), `${JSON.stringify(snapshot)}\n`, { mode: 0o600 });
-		return true;
+		handle = await open(researchSnapshotPath(runtime), "r");
+		const info = await handle.stat();
+		const prefixLength = Math.min(512, info.size);
+		if (prefixLength === 0) return null;
+		const buffer = Buffer.allocUnsafe(prefixLength);
+		let offset = 0;
+		while (offset < prefixLength) {
+			const { bytesRead } = await handle.read(buffer, offset, prefixLength - offset, offset);
+			if (bytesRead === 0) break;
+			offset += bytesRead;
+		}
+		const prefix = buffer.subarray(0, offset).toString("utf8");
+		const match = /^\{"version":(\d+),"ino":(\d+),"byteOffset":(\d+),"revision":(\d+),/.exec(prefix);
+		if (!match) return null;
+		return {
+			version: Number(match[1]),
+			ino: Number(match[2]),
+			byteOffset: Number(match[3]),
+			revision: Number(match[4]),
+			fileBytes: info.size,
+		};
+	} catch {
+		return null;
+	} finally {
+		await handle?.close().catch(() => undefined);
+	}
+}
+
+export async function writeResearchSnapshotFile(runtime, snapshot, options = {}) {
+	const snapshotPath = researchSnapshotPath(runtime);
+	try {
+		const locked = await tryWithOwnerFileLock(`${snapshotPath}.lock`, async () => {
+			if (options.force !== true) {
+				const existing = await readResearchSnapshotHeader(runtime);
+				if (existing && existing.version === snapshot.version && existing.ino === snapshot.ino && existing.byteOffset >= snapshot.byteOffset) {
+					options.onResult?.({ written: false, skipped: "already_advanced", fileBytes: existing.fileBytes, byteOffset: existing.byteOffset });
+					return false;
+				}
+			}
+			const content = `${JSON.stringify(snapshot)}\n`;
+			await replaceResearchFile(snapshotPath, content, { mode: 0o600 });
+			const fileBytes = Buffer.byteLength(content, "utf8");
+			options.onResult?.({ written: true, skipped: null, fileBytes, byteOffset: snapshot.byteOffset });
+			return true;
+		}, { staleMs: options.staleMs ?? 60_000 });
+		if (!locked.acquired) {
+			options.onResult?.({ written: false, skipped: "locked", fileBytes: 0, byteOffset: 0 });
+			return false;
+		}
+		return Boolean(locked.value);
 	} catch {
 		// Best-effort sidecar cache: read-only callers must never fail.
 		return false;
@@ -62,16 +114,19 @@ export async function removeResearchSnapshotFile(runtime) {
 export async function readResearchLedgerRange(ledgerPath, startOffset, expectedIno) {
 	const handle = await open(ledgerPath, "r");
 	try {
-		const info = await handle.stat();
-		if (expectedIno !== undefined && info.ino !== expectedIno) {
-			return { status: "ino_mismatch", ino: info.ino, size: info.size, buffer: null };
+		const info = await handle.stat({ bigint: true });
+		const ino = Number(info.ino);
+		const size = Number(info.size);
+		const mtimeNs = info.mtimeNs;
+		if (expectedIno !== undefined && ino !== expectedIno) {
+			return { status: "ino_mismatch", ino, size, mtimeNs, buffer: null };
 		}
-		if (startOffset > info.size) {
-			return { status: "rewound", ino: info.ino, size: info.size, buffer: null };
+		if (startOffset > size) {
+			return { status: "rewound", ino, size, mtimeNs, buffer: null };
 		}
-		const length = info.size - startOffset;
+		const length = size - startOffset;
 		if (length === 0) {
-			return { status: "ok", ino: info.ino, size: info.size, buffer: Buffer.alloc(0) };
+			return { status: "ok", ino, size, mtimeNs, buffer: Buffer.alloc(0) };
 		}
 		const buffer = Buffer.allocUnsafe(length);
 		let offset = 0;
@@ -82,8 +137,9 @@ export async function readResearchLedgerRange(ledgerPath, startOffset, expectedI
 		}
 		return {
 			status: "ok",
-			ino: info.ino,
-			size: info.size,
+			ino,
+			size,
+			mtimeNs,
 			buffer: offset === length ? buffer : buffer.subarray(0, offset),
 		};
 	} finally {

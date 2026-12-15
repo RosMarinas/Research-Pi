@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, open, unlink, readdir } from "node:fs/promises";
+import { mkdir, readFile, open, unlink, readdir, rename, stat, truncate } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { residentWebDirectory, findResidentWeb } from "./web-resident.mjs";
@@ -112,8 +112,26 @@ export async function listNativeRuntimes(stateRoot) {
     .sort((a, b) => String(a.cwd).localeCompare(String(b.cwd)));
 }
 
+const HOST_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+async function rotateHostLogIfNeeded(logPath) {
+  try {
+    const info = await stat(logPath);
+    if (info.size <= HOST_LOG_MAX_BYTES) return;
+    await rename(logPath, `${logPath}.1`).catch(async () => {
+      await truncate(logPath, 0).catch(() => {});
+    });
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      // Proceed to open log even if stat failed transiently.
+    }
+  }
+}
+
 async function launch(script, options, directory, env) {
-  const log = await open(join(directory, "host.log"), "a", 0o600);
+  const logPath = join(directory, "host.log");
+  await rotateHostLogIfNeeded(logPath);
+  const log = await open(logPath, "a", 0o600);
   let child;
   try {
     child = spawn(process.execPath, [join(options.packageRoot, ".pi/lib", script)], {

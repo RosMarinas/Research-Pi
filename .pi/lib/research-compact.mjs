@@ -1020,13 +1020,58 @@ export function normalizeResearchState(candidate, evidence) {
 	};
 }
 
+export const MAX_COMPACTION_PROMPT_EXPERIMENTS = 30;
+export const MAX_COMPACTION_PROMPT_CHECKPOINTS = 12;
+
+function selectBoundedExperiments(experiments, { activeTrackRef = null, limit = MAX_COMPACTION_PROMPT_EXPERIMENTS } = {}) {
+	if (!Array.isArray(experiments)) return [];
+	if (experiments.length <= limit) return experiments;
+	if (!activeTrackRef) return experiments.slice(-limit);
+	const selectedIndices = new Set();
+	for (let i = experiments.length - 1; i >= 0 && selectedIndices.size < limit; i -= 1) {
+		if (experiments[i]?.trackRef === activeTrackRef) selectedIndices.add(i);
+	}
+	for (let i = experiments.length - 1; i >= 0 && selectedIndices.size < limit; i -= 1) {
+		selectedIndices.add(i);
+	}
+	return experiments.filter((_, index) => selectedIndices.has(index));
+}
+
+function compactExperimentLedgerEntry(item) {
+	return {
+		ref: item.ref,
+		entryId: item.entryId,
+		id: item.id,
+		timestamp: item.timestamp,
+		validityJudgment: item.validityJudgment,
+		evidenceMode: item.evidenceMode,
+		...(item.trackRef ? { trackRef: item.trackRef } : {}),
+		contentHash: item.contentHash,
+	};
+}
+
+function compactCheckpointLedgerEntry(item) {
+	return {
+		ref: item.ref,
+		entryId: item.entryId,
+		id: item.id,
+		timestamp: item.timestamp,
+		label: item.label,
+		commit: item.commit,
+		contentHash: item.contentHash,
+	};
+}
+
 export function buildResearchCompactionPrompt({
 	conversationText,
 	previousState,
 	legacyPreviousSummary,
 	independentSessionSummary,
 	experiments,
+	experimentCount = Array.isArray(experiments) ? experiments.length : 0,
 	checkpoints,
+	checkpointCount = Array.isArray(checkpoints) ? checkpoints.length : 0,
+	activeTrackRef = null,
 	sourceCatalog,
 	sourceCatalogCount = sourceCatalog?.length ?? 0,
 	projectTransitions = [],
@@ -1037,6 +1082,14 @@ export function buildResearchCompactionPrompt({
 	const normalizedWorkstream = normalizeWorkstreamId(workstreamId ?? DEFAULT_WORKSTREAM_ID);
 	const workstreamNote = normalizedWorkstream !== DEFAULT_WORKSTREAM_ID
 		? `\nActive workstream: ${normalizedWorkstream} (focus working memory on this workstream's goal, progress, and next step; leave nextExperiment omitted unless this workstream actually plans an experiment).\n`
+		: "";
+	const selectedExperiments = selectBoundedExperiments(experiments, { activeTrackRef });
+	const selectedCheckpoints = Array.isArray(checkpoints) ? checkpoints.slice(-MAX_COMPACTION_PROMPT_CHECKPOINTS) : [];
+	const experimentWindowNote = selectedExperiments.length < experimentCount
+		? `; showing ${selectedExperiments.length} of ${experimentCount}, earlier records remain in research_memory_search/read`
+		: "";
+	const checkpointWindowNote = selectedCheckpoints.length < checkpointCount
+		? ` (newest ${selectedCheckpoints.length} of ${checkpointCount})`
 		: "";
 	return `Synthesize the following bounded evidence into the supplied research-state tool schema.
 ${workstreamNote}
@@ -1049,14 +1102,14 @@ ${text(legacyPreviousSummary, 40_000) || "None"}
 Independent non-Leader Session summary (fallible clean/analysis input, never Project authority by itself):
 ${text(independentSessionSummary, 40_000) || "None"}
 
-Recorded experiments (authoritative for their exact fields, but interpret according to validityJudgment):
-${JSON.stringify(experiments)}
+Recorded experiments (authoritative for their exact fields, but interpret according to validityJudgment${experimentWindowNote}):
+${JSON.stringify(selectedExperiments)}
 
 Recorded project research transitions (newest ${projectTransitions.length} of ${projectTransitionCount}; authoritative for active-route selection, not for experimental truth):
 ${JSON.stringify(projectTransitions)}
 
-Research checkpoints:
-${JSON.stringify(checkpoints)}
+Research checkpoints${checkpointWindowNote}:
+${JSON.stringify(selectedCheckpoints)}
 
 Allowed conversational provenance catalog (newest ${sourceCatalog.length} of ${sourceCatalogCount}; references only, full text is in the conversation; retrieve omitted entries by exact Session reference):
 ${JSON.stringify(sourceCatalog)}
@@ -1184,8 +1237,8 @@ export function buildResearchCompactionDetails({
 		workstreamId: normalizeWorkstreamId(workstreamId),
 		researchState: state,
 		evidenceLedger: {
-			experiments: evidence.experiments,
-			checkpoints: evidence.checkpoints,
+			experiments: (evidence.experiments ?? []).map(compactExperimentLedgerEntry),
+			checkpoints: (evidence.checkpoints ?? []).map(compactCheckpointLedgerEntry),
 			activeTransition: evidence.activeTransition ?? null,
 		},
 		provenance: {

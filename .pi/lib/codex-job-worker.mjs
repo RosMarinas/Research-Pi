@@ -3,9 +3,10 @@ import { uploadedImages } from "./workspace-uploads.mjs";
 import { spawn } from "node:child_process";
 import { codexModelConfigArgs, codexServiceTierParams } from "./model-settings.mjs";
 import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, watch as watchFs } from "node:fs";
 import { appendFile, mkdir, readdir, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
 	capabilityResultNeedsDetail,
 	createCapabilityGrant,
@@ -204,6 +205,7 @@ async function main() {
 	let eventLogCapped = false;
 	let stderrLogCapped = false;
 	let child;
+	const stdoutDecoder = new StringDecoder("utf8");
 	let stdoutBuffer = "";
 	let stderrTail = "";
 	let finalAgentText = "";
@@ -218,11 +220,20 @@ async function main() {
 	let cancellationRequested = false;
 	let timedOut = false;
 	let sideEffectStarted = false;
+	let abortTriggered = false;
+	let killEscalationTimer;
 	let timeout;
 	let commandTimer;
+	let jobDirWatcher;
+	let commandsDirWatcher;
+	let processingCommands = false;
+	let commandsDirty = false;
+	let turnFinished = false;
+	let activeCommandsPromise = Promise.resolve();
 	let workerLeaseTimer;
 	let workerLeaseUpdate = Promise.resolve();
 	let notificationUpdateTimer;
+	let lastNotificationFlushAt = 0;
 	let pendingNotificationUpdate = null;
 	let lastNotificationProgress = null;
 	let currentObjectiveActivity = null;
@@ -327,9 +338,11 @@ async function main() {
 	};
 
 	const writeAuditEvent = (message) => {
-		const record = rawEventTrace ? message : compactCodexAuditEvent(message);
-		if (!record) return;
+		const compacted = rawEventTrace ? null : compactCodexAuditEvent(message);
+		const record = rawEventTrace ? message : compacted;
+		if (!record) return compacted;
 		if (writeBounded(eventsStream, `${JSON.stringify(record)}\n`, "event")) workerIo.auditRecordsWritten += 1;
+		return compacted;
 	};
 
 	const cancelNotificationUpdate = () => {
@@ -344,6 +357,7 @@ async function main() {
 		const update = pendingNotificationUpdate;
 		pendingNotificationUpdate = null;
 		if (!update) return updateQueue;
+		lastNotificationFlushAt = Date.now();
 		workerIo.progressUpdatesPersisted += 1;
 		return enqueueJobUpdate(update);
 	};
@@ -351,7 +365,8 @@ async function main() {
 	const queueNotificationUpdate = (update) => {
 		pendingNotificationUpdate = { ...(pendingNotificationUpdate ?? {}), ...update };
 		if (!notificationUpdateTimer) {
-			notificationUpdateTimer = setTimeout(() => void flushNotificationUpdate(), 400);
+			const delayMs = lastNotificationFlushAt === 0 ? 100 : 400;
+			notificationUpdateTimer = setTimeout(() => void flushNotificationUpdate(), delayMs);
 		}
 	};
 
@@ -402,7 +417,9 @@ async function main() {
 			pendingRequest: publicPendingRequest(record),
 			progress: record.secret ? "waiting for direct user secret setup" : "waiting for Research Pi response",
 		});
-		return await new Promise((resolve) => pendingHumanResponses.set(record.id, { resolve, record }));
+		if (cancellationRequested) throw new Error("Codex job cancelled while waiting for human response");
+		if (timedOut) throw new Error(`Codex job timed out after ${request.timeoutMinutes} minutes while waiting for human response`);
+		return await new Promise((resolve, reject) => pendingHumanResponses.set(record.id, { resolve, reject, record }));
 	};
 
 	const handleServerRequest = async (message) => {
@@ -629,7 +646,7 @@ async function main() {
 	const handleMessage = (message) => {
 		workerIo.appServerMessagesSeen += 1;
 		if (message?.method === "item/agentMessage/delta") workerIo.deltaNotificationsSeen += 1;
-		writeAuditEvent(message);
+		const compactedRecord = writeAuditEvent(message);
 		if (message?.method && message.id !== undefined) {
 			if (!isOwnedServerRequest(message)) {
 				workerIo.foreignMessagesIgnored += 1;
@@ -709,7 +726,10 @@ async function main() {
 				contextUsage: Number.isFinite(tokens) && contextWindow > 0 ? {tokens, contextWindow} : null,
 			});
 		}
-		const activityUpdate = projectCodexActivityUpdate(message);
+		const activityUpdate = projectCodexActivityUpdate(
+			message,
+			rawEventTrace ? undefined : { record: compactedRecord },
+		);
 		if (activityUpdate?.phase === "started") {
 			const key = activityUpdate.activity.id ?? `${activityUpdate.activity.category}:${activityUpdate.activity.summary}`;
 			activeObjectiveActivities.delete(key);
@@ -739,6 +759,95 @@ async function main() {
 	};
 
 	const processCommands = async () => {
+		if (processingCommands) {
+			commandsDirty = true;
+			return activeCommandsPromise;
+		}
+		processingCommands = true;
+		const run = (async () => {
+			try {
+				do {
+					commandsDirty = false;
+					let entries = [];
+					try {
+						entries = await readdir(join(jobDir, "commands"));
+					} catch (error) {
+						if (error?.code !== "ENOENT") throw error;
+					}
+					for (const name of entries.filter((entry) => entry.endsWith(".json")).sort()) {
+						if (handledCommands.has(name)) continue;
+						handledCommands.add(name);
+						const path = join(jobDir, "commands", name);
+						let command;
+						try {
+							command = await readJson(path);
+							if (command.status !== "pending") continue;
+							const { response: commandResponse, answers: commandAnswers, ...safeCommand } = command;
+							if (command.type === "respond") {
+								const pending = pendingHumanResponses.get(command.requestId);
+								if (!pending) throw new Error(`No pending Codex request ${command.requestId}`);
+								pendingHumanResponses.delete(command.requestId);
+								pending.resolve({ response: commandResponse ?? "", answers: commandAnswers ?? null });
+							} else if (command.type === "steer" || command.type === "peer_message") {
+								if (!threadId || !activeTurnId) throw new Error("Codex job has no active turn to steer");
+								if (submittedResult && command.type === "peer_message") throw new Error("Peer handoff already submitted; message was not delivered");
+								await rpcRequest("turn/steer", {
+									threadId,
+									expectedTurnId: activeTurnId,
+									input: await turnInput(request.cwd, command.type === "peer_message" ? formatPeerMessage(command) : command.message, command.imagePaths),
+								});
+							} else if (command.type === "cancel") {
+								requestCancellation();
+							} else {
+								throw new Error(`Unsupported Codex command ${command.type}`);
+							}
+							await writeJsonAtomic(path, {
+								...safeCommand,
+								status: "applied",
+								appliedAt: now(),
+								...(command.type === "respond"
+									? {
+										responseLength: commandResponse?.length ?? JSON.stringify(commandAnswers ?? {}).length,
+										responseSha256: createHash("sha256").update(commandResponse || JSON.stringify(commandAnswers ?? {})).digest("hex"),
+									}
+									: {}),
+							});
+							if (command.runtimeMessageId) {
+								const scope = runtimeScopeOptions(request);
+								const runtime = await resolveResearchRuntime(
+									request.cwd,
+									command.runtimeRoot ? { ...scope, runtimeRoot: command.runtimeRoot } : scope,
+								);
+								await settleRuntimeMessage(runtime, command.runtimeMessageId, "delivered", { actorId: command.runtimeActorId });
+							}
+						} catch (error) {
+							const { response: _response, answers: _answers, ...safeCommand } = command ?? {};
+							await writeJsonAtomic(path, { ...safeCommand, status: "failed", failedAt: now(), error: error instanceof Error ? error.message : String(error) });
+							if (command?.runtimeMessageId) {
+								const scope = runtimeScopeOptions(request);
+								const runtime = await resolveResearchRuntime(
+									request.cwd,
+									command.runtimeRoot ? { ...scope, runtimeRoot: command.runtimeRoot } : scope,
+								);
+								await settleRuntimeMessage(runtime, command.runtimeMessageId, "superseded", { actorId: command.runtimeActorId, reason: "native_delivery_failed" });
+							}
+							enqueueJobUpdate({ progress: `command failed: ${error instanceof Error ? error.message : String(error)}` });
+						}
+					}
+				} while (commandsDirty && !turnFinished);
+			} finally {
+				processingCommands = false;
+			}
+		})();
+		activeCommandsPromise = run;
+		return run;
+	};
+
+	const checkEarlyCancel = async () => {
+		if (cancellationRequested) return true;
+		let cancelled = false;
+		const current = await readJson(join(jobDir, "job.json")).catch(() => null);
+		if (current?.status === "cancelling") cancelled = true;
 		let entries = [];
 		try {
 			entries = await readdir(join(jobDir, "commands"));
@@ -746,56 +855,36 @@ async function main() {
 			if (error?.code !== "ENOENT") throw error;
 		}
 		for (const name of entries.filter((entry) => entry.endsWith(".json")).sort()) {
-			if (handledCommands.has(name)) continue;
-			handledCommands.add(name);
 			const path = join(jobDir, "commands", name);
-			let command;
-			try {
-				command = await readJson(path);
-				if (command.status !== "pending") continue;
-				const { response: commandResponse, answers: commandAnswers, ...safeCommand } = command;
-				if (command.type === "respond") {
-					const pending = pendingHumanResponses.get(command.requestId);
-					if (!pending) throw new Error(`No pending Codex request ${command.requestId}`);
-					pendingHumanResponses.delete(command.requestId);
-					pending.resolve({ response: commandResponse ?? "", answers: commandAnswers ?? null });
-				} else if (command.type === "steer" || command.type === "peer_message") {
-					if (!threadId || !activeTurnId) throw new Error("Codex job has no active turn to steer");
-					if (submittedResult && command.type === "peer_message") throw new Error("Peer handoff already submitted; message was not delivered");
-					await rpcRequest("turn/steer", {
-						threadId,
-						expectedTurnId: activeTurnId,
-						input: await turnInput(request.cwd, command.type === "peer_message" ? formatPeerMessage(command) : command.message, command.imagePaths),
-					});
-				} else if (command.type === "cancel") {
-					requestCancellation();
-				} else {
-					throw new Error(`Unsupported Codex command ${command.type}`);
-				}
-				await writeJsonAtomic(path, {
-					...safeCommand,
-					status: "applied",
-					appliedAt: now(),
-					...(command.type === "respond"
-						? {
-							responseLength: commandResponse?.length ?? JSON.stringify(commandAnswers ?? {}).length,
-							responseSha256: createHash("sha256").update(commandResponse || JSON.stringify(commandAnswers ?? {})).digest("hex"),
-						}
-						: {}),
-				});
-				if (command.runtimeMessageId) {
-					const runtime = await resolveResearchRuntime(request.cwd, runtimeScopeOptions(request));
-					await settleRuntimeMessage(runtime, command.runtimeMessageId, "delivered", { actorId: command.runtimeActorId });
-				}
-			} catch (error) {
-				const { response: _response, answers: _answers, ...safeCommand } = command ?? {};
-				await writeJsonAtomic(path, { ...safeCommand, status: "failed", failedAt: now(), error: error instanceof Error ? error.message : String(error) });
-				if (command?.runtimeMessageId) {
-					const runtime = await resolveResearchRuntime(request.cwd, runtimeScopeOptions(request));
-					await settleRuntimeMessage(runtime, command.runtimeMessageId, "superseded", { actorId: command.runtimeActorId, reason: "native_delivery_failed" });
-				}
-				enqueueJobUpdate({ progress: `command failed: ${error instanceof Error ? error.message : String(error)}` });
+			const command = await readJson(path).catch(() => null);
+			if (command?.status === "pending" && command.type === "cancel") {
+				cancelled = true;
+				handledCommands.add(name);
+				await writeJsonAtomic(path, { ...command, status: "applied", appliedAt: now() }).catch(() => undefined);
 			}
+		}
+		if (!cancelled) return false;
+		cancellationRequested = true;
+		await writeJobUpdate((job) => ({
+			...job,
+			status: "cancelled",
+			workerPid: process.pid,
+			workerInstanceId: request.workerInstanceId,
+			finishedAt: job.finishedAt ?? now(),
+			currentActivity: null,
+			activeActivities: [],
+			activeActivityCount: 0,
+			progress: "cancelled before execution started",
+			lastActivityAt: now(),
+		}));
+		return true;
+	};
+
+	const rejectPendingHumanResponses = (reason) => {
+		const error = new Error(reason);
+		for (const [id, pending] of pendingHumanResponses) {
+			pendingHumanResponses.delete(id);
+			pending.reject(error);
 		}
 	};
 
@@ -808,16 +897,29 @@ async function main() {
 		}
 	};
 
-	const requestCancellation = () => {
-		cancellationRequested = true;
+	const abortActiveTurn = ({ reason, status = null, progress, killDelayMs = 7_000 }) => {
+		if (abortTriggered) return;
+		abortTriggered = true;
 		hostCapabilityAbort.abort();
-		enqueueJobUpdate({ status: "cancelling", progress: "interrupting Codex turn" });
+		rejectPendingHumanResponses(reason);
+		enqueueJobUpdate({ ...(status ? { status } : {}), progress });
 		if (threadId && activeTurnId) {
 			void rpcRequest("turn/interrupt", { threadId, turnId: activeTurnId }, 5000).catch(() => terminateChild("SIGTERM"));
 		} else {
 			terminateChild("SIGTERM");
 		}
-		setTimeout(() => terminateChild("SIGKILL"), 7000).unref();
+		if (killEscalationTimer) clearTimeout(killEscalationTimer);
+		killEscalationTimer = setTimeout(() => terminateChild("SIGKILL"), killDelayMs);
+		killEscalationTimer.unref();
+	};
+
+	const requestCancellation = () => {
+		cancellationRequested = true;
+		abortActiveTurn({
+			reason: "Codex job cancelled",
+			status: "cancelling",
+			progress: "interrupting Codex turn",
+		});
 	};
 
 	process.on("SIGTERM", () => {
@@ -833,7 +935,7 @@ async function main() {
 		await publishWorkerLease();
 		workerLeaseTimer = setInterval(() => {
 			void publishWorkerLease().catch(() => undefined);
-		}, 1_000);
+		}, 4_000);
 		workerLeaseTimer.unref();
 		let cancelledBeforeStart = false;
 		await writeJobUpdate((current) => {
@@ -859,7 +961,7 @@ async function main() {
 				lastActivityAt: now(),
 			};
 		});
-		if (cancelledBeforeStart) return;
+		if (cancelledBeforeStart || cancellationRequested) return;
 
 		const baseRuntime = await resolveSystemRuntimePolicy();
 		const codexBin = await resolveExecutablePath(request.codexBin, {
@@ -875,6 +977,7 @@ async function main() {
 			systemRuntime,
 			{ fullAccess: request.fullAccess === true },
 		);
+		if (await checkEarlyCancel()) return;
 		if (!request.skipSandboxPreflight) {
 			await writeJobUpdate((current) => ({
 				...current,
@@ -918,7 +1021,7 @@ async function main() {
 			writeBounded(stderrStream, chunk, "stderr");
 		});
 		child.stdout.on("data", (chunk) => {
-			stdoutBuffer += chunk.toString();
+			stdoutBuffer += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
 			const lines = stdoutBuffer.split("\n");
 			stdoutBuffer = lines.pop() ?? "";
 			for (const line of lines) {
@@ -945,6 +1048,7 @@ async function main() {
 		};
 		child.on("error", (error) => rejectAppServer(error));
 		child.on("close", (code, signal) => {
+			stdoutBuffer += stdoutDecoder.end();
 			if (stdoutBuffer.trim()) {
 				try {
 					handleMessage(JSON.parse(stdoutBuffer));
@@ -1046,6 +1150,7 @@ async function main() {
 			: await rpcRequest("thread/start", { ...threadParams, serviceName: "research_pi", dynamicTools }, 60_000);
 		registerRootThread(threadResponse?.thread?.id ?? request.continuationThreadId);
 		if (!threadId) throw new Error("Codex app-server did not return a thread id");
+		if (await checkEarlyCancel()) return;
 		if (request.mode === "executor") {
 			const startedAt = now();
 			await writeJobUpdate((current) => ({
@@ -1074,22 +1179,59 @@ async function main() {
 		if (!activeTurnId) throw new Error("Codex app-server did not return a turn id");
 		await enqueueJobUpdate({ threadId, activeTurnId, progress: "Codex turn running" });
 
-		commandTimer = setInterval(() => {
+		const triggerCommands = () => {
 			void processCommands().catch((error) => {
 				enqueueJobUpdate({ progress: `command monitor retry: ${error instanceof Error ? error.message : String(error)}` });
 			});
-		}, 300);
+		};
+		const attachCommandsWatcher = () => {
+			if (commandsDirWatcher) return;
+			try {
+				commandsDirWatcher = watchFs(join(jobDir, "commands"), { persistent: false }, () => triggerCommands());
+				commandsDirWatcher.on("error", () => {
+					commandsDirWatcher?.close();
+					commandsDirWatcher = undefined;
+				});
+			} catch {
+				// commands/ may not exist until the first command is queued.
+			}
+		};
+		try {
+			jobDirWatcher = watchFs(jobDir, { persistent: false }, (_event, name) => {
+				if (!name || name === "commands") {
+					attachCommandsWatcher();
+					triggerCommands();
+				}
+			});
+			jobDirWatcher.on("error", () => {
+				jobDirWatcher?.close();
+				jobDirWatcher = undefined;
+			});
+		} catch {
+			// Fall back cleanly to interval polling.
+		}
+		attachCommandsWatcher();
+		triggerCommands();
+		commandTimer = setInterval(triggerCommands, jobDirWatcher ? 1_500 : 300);
 		if (Number.isFinite(request.timeoutMinutes) && request.timeoutMinutes > 0) {
 			timeout = setTimeout(() => {
 				timedOut = true;
-				enqueueJobUpdate({ progress: `timeout after ${request.timeoutMinutes} minutes; interrupting turn` });
-				void rpcRequest("turn/interrupt", { threadId, turnId: activeTurnId }, 5000).catch(() => terminateChild("SIGTERM"));
+				abortActiveTurn({
+					reason: `Codex job timed out after ${request.timeoutMinutes} minutes`,
+					progress: `timeout after ${request.timeoutMinutes} minutes; interrupting turn`,
+				});
 			}, request.timeoutMinutes * 60_000);
 		}
 
 		const turn = await turnDone;
+		turnFinished = true;
 		if (timeout) clearTimeout(timeout);
 		if (commandTimer) clearInterval(commandTimer);
+		jobDirWatcher?.close();
+		jobDirWatcher = undefined;
+		commandsDirWatcher?.close();
+		commandsDirWatcher = undefined;
+		await activeCommandsPromise.catch(() => undefined);
 		await flushNotificationUpdate();
 		await updateQueue;
 		const turnFailed = turn?.status === "failed";
@@ -1103,7 +1245,7 @@ async function main() {
 		await writeJsonAtomic(resultPath, result);
 		const status = cancellationRequested ? "cancelled" : !turnFailed && !timedOut && (submittedResult || resultText) ? "completed" : "failed";
 		const settledAt = now();
-		const gitAfter = await getGitSnapshot(request.cwd);
+		const gitAfter = await getGitSnapshot(request.cwd, { fresh: true });
 		await supersedePendingCodexRequests(request.jobId, {
 			jobRoot: dirname(jobDir),
 			terminalStatus: status,
@@ -1163,9 +1305,14 @@ async function main() {
 		})).catch(() => undefined);
 	} finally {
 		hostCapabilityAbort.abort();
+		rejectPendingHumanResponses("Codex app-server worker stopped");
+		if (killEscalationTimer) clearTimeout(killEscalationTimer);
 		if (timeout) clearTimeout(timeout);
 		if (commandTimer) clearInterval(commandTimer);
 		if (workerLeaseTimer) clearInterval(workerLeaseTimer);
+		jobDirWatcher?.close();
+		commandsDirWatcher?.close();
+		await activeCommandsPromise.catch(() => undefined);
 		await workerLeaseUpdate.catch(() => undefined);
 		cancelNotificationUpdate();
 		for (const pending of pendingRpc.values()) {

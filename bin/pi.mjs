@@ -8,6 +8,7 @@ import { formatBoundaryDoctor, runBoundaryDoctorProcess } from "../.pi/lib/bound
 import { prepareAntigravityAcpProvider } from "../.pi/lib/antigravity-acp-provider.mjs";
 import {
 	ensureResearchPiConfig,
+	loadResearchPiConfigReadOnly,
 	researchPiCredentialEnvironmentNames,
 	researchPiConfigSummary,
 	researchPiDeepSeekSearchEnabled,
@@ -61,10 +62,16 @@ function ensureRuntimeLayout(config) {
 		paths.capabilityDir,
 		paths.traceDir,
 	]) {
-		mkdirSync(path, { recursive: true, mode: 0o700 });
-		chmodSync(path, 0o700);
+		if (!existsSync(path)) {
+			mkdirSync(path, { recursive: true, mode: 0o700 });
+			chmodSync(path, 0o700);
+		}
 	}
 	writeResearchPiAgentConfig(paths.agentDir, config, { coreVersion });
+}
+
+function readConfigReadOnly() {
+	return loadResearchPiConfigReadOnly(paths.configPath);
 }
 
 function prepareConfig() {
@@ -152,9 +159,10 @@ function expandUserPath(path) {
 }
 
 async function configCommand(argv) {
-	const config = prepareConfig();
-	loadConfigurationEnvironment();
 	const action = argv[0] ?? "show";
+	const readOnly = action === "path" || action === "show" || action === "themes" || (action === "web" && argv[1] === undefined);
+	const config = readOnly ? readConfigReadOnly() : prepareConfig();
+	loadConfigurationEnvironment();
 	if (action === "path") {
 		process.stdout.write(`${paths.configPath}\n`);
 		return;
@@ -242,29 +250,30 @@ export function restartSessionArgs(args, sessionId, { emptyUnpersistedSession = 
 	return selectsSession || emptyUnpersistedSession ? [...args] : [...args, ...(sessionId ? ["--session", sessionId] : ["--continue"])];
 }
 
-async function spawnCore(argv, { background = false } = {}) {
+async function spawnCore(argv, { background = false, preparedConfig } = {}) {
 	const nativeRuntime = usesResidentRuntime(argv);
 	const directMode = argv.some(arg => ["--mode", "--print", "-p", "--version", "--help", "-h"].includes(arg) || arg.startsWith("--mode="));
 	argv = argv.filter(arg => !["--resident-runtime", "--no-resident-runtime"].includes(arg));
-	const baseConfig = prepareConfig();
+	const preInformational = argv.some((arg) => ["--version", "--help", "-h"].includes(arg));
+	const baseConfig = preparedConfig ?? (preInformational ? readConfigReadOnly() : prepareConfig());
 	const web = parseWebOptions(argv, baseConfig.ui.web, { interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY) });
 	const { workspace, args: userArgs, config, sessionMode, fullAccess } = takeResearchOptions(web.args, baseConfig);
 	if (web.enabled && userArgs.some((arg) => ["--mode", "--print", "-p"].includes(arg) || arg.startsWith("--mode="))) throw new Error("--web requires interactive TUI mode");
 	if (background && !nativeRuntime) throw new Error("Background launch requires resident Runtime mode");
-	writeResearchPiAgentConfig(paths.agentDir, config, { coreVersion });
 	if (!existsSync(workspace)) throw new Error(`Research workspace does not exist: ${workspace}`);
 	loadConfigurationEnvironment();
 	applyConfigurationEnvironment(config);
-	writeResearchPiAgentConfig(paths.agentDir, config, { coreVersion, environment: process.env });
 	const informational = userArgs.some((arg) => ["--version", "--help", "-h"].includes(arg));
 	const deepSeekSearchEnabled = informational ? false : researchPiDeepSeekSearchEnabled(config, process.env);
 	const coreCli = join(packageRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
 	if (!existsSync(coreCli)) throw new Error(`Pinned Pi core is missing: ${coreCli}`);
-	prepareAntigravityAcpProvider(join(paths.agentDir, "npm", "node_modules", "pi-antigravity-acp-provider"));
 	const providerPaths = providerExtensionPaths(config);
-	for (const entry of providerPaths) {
-		if (entry.endsWith("/pi-antigravity-acp-provider/extensions/index.ts")) {
-			prepareAntigravityAcpProvider(dirname(dirname(entry)));
+	if (!informational) {
+		prepareAntigravityAcpProvider(join(paths.agentDir, "npm", "node_modules", "pi-antigravity-acp-provider"));
+		for (const entry of providerPaths) {
+			if (entry.endsWith("/pi-antigravity-acp-provider/extensions/index.ts")) {
+				prepareAntigravityAcpProvider(dirname(dirname(entry)));
+			}
 		}
 	}
 
@@ -429,7 +438,7 @@ async function psCommand(argv) {
 async function statusCommand(argv) {
 	const jsonOutput = argv.includes("--json");
 	const filtered = argv.filter((a) => a !== "--json");
-	const { workspace, sessionMode } = takeResearchOptions(filtered, prepareConfig());
+	const { workspace, sessionMode } = takeResearchOptions(filtered, readConfigReadOnly());
 	const { findNativeRuntime } = await import("../.pi/lib/native-runtime-launcher.mjs");
 	const { isPidAlive, persistentUiToken, readUiState } = await import("../web/ui-auth.mjs");
 	const host = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
@@ -474,7 +483,7 @@ async function openCommand(argv) {
 	const noBrowser = argv.includes("--no-browser");
 	const cleaned = argv.filter((a) => !["--tailscale", "--no-browser"].includes(a));
 	const config = prepareConfig();
-	const record = await spawnCore([...cleaned, "--no-web"], { background: true });
+	const record = await spawnCore([...cleaned, "--no-web"], { background: true, preparedConfig: config });
 	const { ensureWebHub } = await import("../web/ui-cli.mjs");
 	const hub = await ensureWebHub({
 		stateRoot: paths.stateRoot,
@@ -523,7 +532,7 @@ async function stopOrRestartHosts(mode, argv) {
 	if (mode === "restart" && !usesResidentRuntime(rawArgs)) {
 		throw new Error("pi restart requires resident interactive mode; use pi stop followed by a standalone invocation instead");
 	}
-	const { workspace, sessionMode } = takeResearchOptions(rawArgs, prepareConfig());
+	const { workspace, sessionMode } = takeResearchOptions(rawArgs, readConfigReadOnly());
 	const record = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
 	const sessionId = record?.state?.sessionId;
 	if (record) await stopNativeRuntime(record);
@@ -566,7 +575,7 @@ async function main() {
 		return await runWebCommand(argv.slice(1), {
 			stateRoot: paths.stateRoot,
 			installRoot: packageRoot,
-			webDefaults: prepareConfig().ui.web,
+			webDefaults: readConfigReadOnly().ui.web,
 		});
 	}
 	if (argv[0] === "watch") {
@@ -583,7 +592,7 @@ async function main() {
 		if (action === "stop" || action === "restart") return await stopOrRestartHosts(action, rest);
 		if (action === "status") return await statusCommand(rest);
 		if (action === "attach") {
-			const { workspace, sessionMode } = takeResearchOptions(rest, prepareConfig());
+			const { workspace, sessionMode } = takeResearchOptions(rest, readConfigReadOnly());
 			const { findNativeRuntime } = await import("../.pi/lib/native-runtime-launcher.mjs");
 			const { attachResidentTerminal } = await import("../.pi/lib/web-terminal.mjs");
 			const record = await findNativeRuntime(paths.stateRoot, workspace, sessionMode === "analysis");
@@ -598,7 +607,7 @@ async function main() {
 		return;
 	}
 	if (argv[0] === "doctor") {
-		const config = prepareConfig();
+		const config = readConfigReadOnly();
 		loadConfigurationEnvironment();
 		applyConfigurationEnvironment(config);
 		const { workspace } = takeResearchOptions(argv.slice(1), config);

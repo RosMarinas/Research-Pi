@@ -12,13 +12,57 @@ function formatDuration(ms) {
   return `${h}h ${m % 60}m`;
 }
 
+const shortClockFormat = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+const logClockFormat = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+const fullStampFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "short",
+  timeStyle: "medium",
+});
+
 function clockTime(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return "";
-  return new Date(ms).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+  return shortClockFormat.format(ms);
+}
+
+const maxTimelineMarks = 200;
+
+function sampleTimelineEvents(events, limit = maxTimelineMarks) {
+  if (events.length <= limit) return events;
+  const isState = (e) => !/^(Sent|Received) /.test(e.label || "");
+  const stateIndices = [];
+  const otherIndices = [];
+  for (let i = 0; i < events.length; i++) {
+    if (isState(events[i])) stateIndices.push(i);
+    else otherIndices.push(i);
+  }
+  const picked = new Set([0, events.length - 1]);
+  const addStrided = (indices, budget) => {
+    if (budget <= 0 || !indices.length) return;
+    if (indices.length <= budget) {
+      for (const idx of indices) picked.add(idx);
+      return;
+    }
+    const step = (indices.length - 1) / Math.max(1, budget - 1);
+    for (let i = 0; i < budget; i++) {
+      picked.add(indices[Math.min(indices.length - 1, Math.round(i * step))]);
+    }
+  };
+  if (stateIndices.length <= limit - 2) {
+    for (const idx of stateIndices) picked.add(idx);
+    addStrided(otherIndices, limit - picked.size);
+  } else {
+    addStrided(stateIndices, limit - picked.size);
+  }
+  return [...picked].sort((a, b) => a - b).map((idx) => events[idx]);
 }
 
 export function timelineBar(events, minAt, maxAt) {
@@ -29,27 +73,39 @@ export function timelineBar(events, minAt, maxAt) {
     Number.isFinite(maxAt) && maxAt > from
       ? maxAt
       : Date.parse(events.at(-1).at);
-  bar.title = [from, to].map((t) => new Date(t).toLocaleString()).join(" — ");
+  const formatStamp = (value) => {
+    const ms = typeof value === "number" ? value : Date.parse(value);
+    return Number.isFinite(ms) ? fullStampFormat.format(ms) : "";
+  };
+  bar.title = [from, to].map(formatStamp).join(" — ");
+  const spanMs = Math.max(1, to - from);
   const scale = (t) =>
-    Math.min(100, Math.max(0, (100 * (Date.parse(t) - from)) / Math.max(1, to - from)));
+    Math.min(100, Math.max(0, (100 * (Date.parse(t) - from)) / spanMs));
+  const sampled = sampleTimelineEvents(events, maxTimelineMarks);
+  const fragment = document.createDocumentFragment();
   let span;
-  for (const e of events) {
+  let spanLeft = 0;
+  for (const e of sampled) {
     const state = !/^(Sent|Received) /.test(e.label || "");
     const at = scale(e.at),
       mark = element("i");
     if (state && span)
-      span.style.width = Math.max(0, at - parseFloat(span.style.left)) + "%";
+      span.style.width = Math.max(0, at - spanLeft) + "%";
     statusLabel(mark, e.label);
     mark.replaceChildren();
     mark.className = state ? "time-state" : "time-event";
     mark.style.left = at + "%";
-    mark.title = new Date(e.at).toLocaleString() + " · " + e.label;
-    if (state) span = mark;
-    bar.append(mark);
+    mark.title = formatStamp(e.at) + " · " + e.label;
+    if (state) {
+      span = mark;
+      spanLeft = at;
+    }
+    fragment.append(mark);
   }
   if (span)
     span.style.width =
-      Math.max(1.5, scale(events.at(-1).at) - parseFloat(span.style.left)) + "%";
+      Math.max(1.5, scale(events.at(-1).at) - spanLeft) + "%";
+  bar.append(fragment);
   return bar;
 }
 
@@ -81,100 +137,105 @@ export function drawDelegationTree(parent, data, { open, split } = {}) {
   toolbar.append(filterGroup, search, spanLabel);
 
   const tree = element("div", "", "board-tree");
+  const emptyNotice = element("p", "No matching agents", "board-empty");
+  emptyNotice.hidden = true;
+
+  const builtRows = nodes.map((node) => {
+    const row = element("details", "", "board-row");
+    row.style.setProperty("--depth", String(Math.min(node.depth || 0, 5)));
+    const head = element("summary", "", "board-row-head");
+
+    const identity = element("span", "", "board-identity");
+    const dot = element("span", "", "board-state");
+    statusLabel(dot, node.status);
+    dot.textContent = "";
+    dot.title = node.status;
+    const name = element("strong", node.label);
+    identity.append(dot, name);
+    if (node.role) identity.append(element("small", node.role, "board-role"));
+
+    const metrics = element("span", "", "board-metrics");
+    const dur = formatDuration(node.durationMs);
+    if (dur) metrics.append(element("span", dur, "board-duration"));
+    const msgTotal = (node.msgIn || 0) + (node.msgOut || 0);
+    if (msgTotal) metrics.append(element("span", "⇄ " + msgTotal, "board-msgs"));
+
+    const gantt = element("span", "", "board-gantt");
+    if (node.events?.length) {
+      gantt.append(timelineBar(node.events, data.minAt, data.maxAt));
+    }
+
+    const actions = element("span", "", "board-actions");
+    if (open) {
+      const openBtn = element("button", "Open", "ui-btn ui-btn-sm");
+      openBtn.type = "button";
+      openBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        open(node.id);
+      };
+      actions.append(openBtn);
+    }
+    if (split) {
+      const splitBtn = element("button", "◫", "ui-btn ui-btn-ghost ui-btn-sm");
+      splitBtn.type = "button";
+      splitBtn.title = "Split right";
+      splitBtn.setAttribute("aria-label", "Split right: " + node.label);
+      splitBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        split(node.id);
+      };
+      actions.append(splitBtn);
+    }
+
+    head.append(identity, metrics, gantt, actions);
+    row.append(head);
+    row.ontoggle = () => {
+      if (row.open && row.children.length === 1) {
+        const log = element("div", "", "board-events");
+        if (!node.events?.length) {
+          log.append(element("small", "No recorded events"));
+        } else {
+          for (const ev of node.events.slice(-24)) {
+            const ms = Date.parse(ev.at);
+            log.append(
+              element(
+                "small",
+                (Number.isFinite(ms) ? logClockFormat.format(ms) : "") +
+                  " · " +
+                  ev.label,
+              ),
+            );
+          }
+        }
+        row.append(log);
+      }
+    };
+    const searchText = [node.label, node.role, node.status, node.id]
+      .join(" ")
+      .toLowerCase();
+    return { node, row, searchText };
+  });
+
+  const treeFragment = document.createDocumentFragment();
+  for (const item of builtRows) treeFragment.append(item.row);
+  treeFragment.append(emptyNotice);
+  tree.append(treeFragment);
 
   function render() {
     activeBtn.setAttribute("aria-pressed", String(mode === "active"));
     allBtn.setAttribute("aria-pressed", String(mode === "all"));
     const q = query.trim().toLowerCase();
-    const visible = nodes.filter((n) => {
-      if (mode === "active" && !n.active && n.id !== "research-leader") return false;
-      if (q && ![n.label, n.role, n.status, n.id].join(" ").toLowerCase().includes(q))
-        return false;
-      return true;
-    });
-    tree.replaceChildren();
-    if (!visible.length) {
-      tree.append(element("p", "No matching agents", "board-empty"));
-      return;
+    let visibleCount = 0;
+    for (const { node, row, searchText } of builtRows) {
+      const show =
+        !(mode === "active" && !node.active && node.id !== "research-leader") &&
+        (!q || searchText.includes(q));
+      row.hidden = !show;
+      if (show) visibleCount++;
     }
-    for (const node of visible) {
-      const row = element("details", "", "board-row");
-      row.style.setProperty("--depth", String(Math.min(node.depth || 0, 5)));
-      const head = element("summary", "", "board-row-head");
-
-      const identity = element("span", "", "board-identity");
-      const dot = element("span", "", "board-state");
-      statusLabel(dot, node.status);
-      dot.textContent = "";
-      dot.title = node.status;
-      const name = element("strong", node.label);
-      identity.append(dot, name);
-      if (node.role) identity.append(element("small", node.role, "board-role"));
-
-      const metrics = element("span", "", "board-metrics");
-      const dur = formatDuration(node.durationMs);
-      if (dur) metrics.append(element("span", dur, "board-duration"));
-      const msgTotal = (node.msgIn || 0) + (node.msgOut || 0);
-      if (msgTotal) metrics.append(element("span", "⇄ " + msgTotal, "board-msgs"));
-
-      const gantt = element("span", "", "board-gantt");
-      if (node.events?.length) {
-        gantt.append(timelineBar(node.events, data.minAt, data.maxAt));
-      }
-
-      const actions = element("span", "", "board-actions");
-      if (open) {
-        const openBtn = element("button", "Open", "ui-btn ui-btn-sm");
-        openBtn.type = "button";
-        openBtn.onclick = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          open(node.id);
-        };
-        actions.append(openBtn);
-      }
-      if (split) {
-        const splitBtn = element("button", "◫", "ui-btn ui-btn-ghost ui-btn-sm");
-        splitBtn.type = "button";
-        splitBtn.title = "Split right";
-        splitBtn.setAttribute("aria-label", "Split right: " + node.label);
-        splitBtn.onclick = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          split(node.id);
-        };
-        actions.append(splitBtn);
-      }
-
-      head.append(identity, metrics, gantt, actions);
-      row.append(head);
-      row.ontoggle = () => {
-        if (row.open && row.children.length === 1) {
-          const log = element("div", "", "board-events");
-          if (!node.events?.length) {
-            log.append(element("small", "No recorded events"));
-          } else {
-            for (const ev of node.events.slice(-24)) {
-              log.append(
-                element(
-                  "small",
-                  new Date(ev.at).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    second: "2-digit",
-                    hour12: false,
-                  }) +
-                    " · " +
-                    ev.label,
-                ),
-              );
-            }
-          }
-          row.append(log);
-        }
-      };
-      tree.append(row);
-    }
+    emptyNotice.hidden = visibleCount > 0;
   }
 
   activeBtn.onclick = () => {

@@ -33,14 +33,40 @@ export function metricRows(source, lang) {
     ? rows.filter((r) => r && typeof r === "object" && !Array.isArray(r))
     : [];
 }
+function hasTwoNumericSamples(rows, key) {
+  let count = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (numeric(rows[i][key]) && ++count >= 2) return true;
+  }
+  return false;
+}
+
 export function metricChart(rows) {
   if (rows.length < 2) return null;
   const keys = [...new Set(rows.slice(0, 32).flatMap(Object.keys))].slice(0,100);
-  const x=keys.find(k=>/^(?:_?step|epoch|iteration|time|tick)$/i.test(k)&&rows.some(r=>numeric(r[k])));
-  const series = keys.filter(
-    (k) => k !== x && rows.filter((r) => numeric(r[k])).length >= 2,
+  const x = keys.find(
+    (k) =>
+      /^(?:_?step|epoch|iteration|time|tick)$/i.test(k) &&
+      rows.some((r) => numeric(r[k])),
   );
+  const series = keys.filter((k) => k !== x && hasTwoNumericSamples(rows, k));
   if (!series.length) return null;
+  const rowCount = rows.length;
+  const xValues = x ? new Float64Array(rowCount) : null;
+  if (xValues) {
+    for (let i = 0; i < rowCount; i++) {
+      xValues[i] = numeric(rows[i][x]) ? Number(rows[i][x]) : NaN;
+    }
+  }
+  const seriesValues = new Map();
+  for (const name of series) {
+    const ys = new Float64Array(rowCount);
+    for (let i = 0; i < rowCount; i++) {
+      ys[i] = numeric(rows[i][name]) ? Number(rows[i][name]) : NaN;
+    }
+    seriesValues.set(name, ys);
+  }
+  rows = null;
   const figure = element("figure", "", "metric-chart"),
     caption = element("figcaption"),
     sel = element("select");
@@ -56,24 +82,28 @@ export function metricChart(rows) {
   caption.append(sel, values);
   figure.append(caption, svg);
   function draw() {
-    const points = rows
-      .map((r, i) => [x ? r[x] : i, r[sel.value]])
-      .filter((p) => p.every(numeric))
-      .map((p) => p.map(Number));
-    if (!points.length) {
-      line.removeAttribute("points");
-      values.textContent = "No valid coordinates";
-      return;
-    }
+    const ys = seriesValues.get(sel.value);
+    const points = [];
     let minX = Infinity,
       maxX = -Infinity,
       minY = Infinity,
       maxY = -Infinity;
-    for (const [a, b] of points) {
-      minX = Math.min(minX, a);
-      maxX = Math.max(maxX, a);
-      minY = Math.min(minY, b);
-      maxY = Math.max(maxY, b);
+    if (ys) {
+      for (let i = 0; i < rowCount; i++) {
+        const a = xValues ? xValues[i] : i;
+        const b = ys[i];
+        if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+        points.push([a, b]);
+        if (a < minX) minX = a;
+        if (a > maxX) maxX = a;
+        if (b < minY) minY = b;
+        if (b > maxY) maxY = b;
+      }
+    }
+    if (!points.length) {
+      line.removeAttribute("points");
+      values.textContent = "No valid coordinates";
+      return;
     }
     const stride = Math.max(1, Math.ceil(points.length / 720));
     line.setAttribute(

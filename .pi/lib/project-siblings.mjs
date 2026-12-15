@@ -1,6 +1,28 @@
+import { open } from "node:fs/promises";
 import { basename } from "node:path";
 import { listResearchBranches, researchBranchContext } from "./research-branches.mjs";
 import { readRuntimeSnapshot } from "./research-runtime.mjs";
+
+const ARCHIVE_POINTER_PEEK_BYTES = 256;
+const ARCHIVE_POINTER_PATTERN = /"type"\s*:\s*"branch\.archive\.storage"/;
+
+async function isArchivedLedgerPointer(ledgerPath) {
+	let handle;
+	try {
+		handle = await open(ledgerPath, "r");
+		const buffer = Buffer.allocUnsafe(ARCHIVE_POINTER_PEEK_BYTES);
+		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+		if (bytesRead === 0) return false;
+		const head = buffer.subarray(0, bytesRead).toString("utf8");
+		const newline = head.indexOf("\n");
+		const firstLine = newline >= 0 ? head.slice(0, newline) : head;
+		return ARCHIVE_POINTER_PATTERN.test(firstLine);
+	} catch {
+		return false;
+	} finally {
+		await handle?.close().catch(() => undefined);
+	}
+}
 
 const MAX_QUESTION_CHARS = 240;
 const MAX_HANDOFF_CHARS = 280;
@@ -122,7 +144,8 @@ export async function readSiblingBranchSummaries(runtime, { maxBranches = 6 } = 
 				runtime.runtimeRoot,
 				branch,
 			);
-			const snapshot = await readRuntimeSnapshot(scope);
+			if (await isArchivedLedgerPointer(scope.ledgerPath)) continue;
+			const snapshot = await readRuntimeSnapshot(scope, { cache: false });
 			if ((snapshot.lifecycle ?? "active") === "archived") continue;
 			summaries.push(summarizeSibling(branch, snapshot));
 		} catch {

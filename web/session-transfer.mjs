@@ -1,47 +1,80 @@
-import { constants, createReadStream } from "node:fs";
-import { mkdtemp, rm, writeFile, realpath, open } from "node:fs/promises";
+import { constants, createReadStream, createWriteStream } from "node:fs";
+import { mkdtemp, rm, realpath, open } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { join, relative, resolve, isAbsolute, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { pipeline } from "node:stream/promises";
 import { CURRENT_SESSION_VERSION } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js";
 
+const MAX_IMPORT_BYTES = 64 * 1024 * 1024;
+
 // JSONL is a portable conversation. The imported copy belongs to the selected
 // worktree, even if the export came from another machine or a live session.
 async function stageImport(req, dir, cwd) {
-  const chunks = [];
+  const id = randomUUID();
+  const timestamp = new Date().toISOString();
+  const file = join(dir, timestamp.replace(/[:.]/g, "-") + "_" + id + ".jsonl");
+  const out = createWriteStream(file, { flags: "wx", mode: 0o600 });
+  let streamError = null;
+  out.on("error", (err) => {
+    streamError = err;
+  });
+
+  const writeLine = async (line) => {
+    if (streamError) throw streamError;
+    if (!out.write(line + "\n")) {
+      await new Promise((resolveWrite, rejectWrite) => {
+        const onDrain = () => {
+          out.off("error", onErr);
+          resolveWrite();
+        };
+        const onErr = (err) => {
+          out.off("drain", onDrain);
+          rejectWrite(err);
+        };
+        out.once("drain", onDrain);
+        out.once("error", onErr);
+      });
+    }
+  };
+
   let bytes = 0;
-  for await (const chunk of req) {
-    bytes += chunk.length;
-    if (bytes > 64 * 1024 * 1024) throw Error("Session exceeds 64 MiB");
-    chunks.push(chunk);
-  }
-  const lines = Buffer.concat(chunks)
-    .toString("utf8")
-    .split(/\r?\n/)
-    .filter((line) => line.trim());
-  let header;
-  try {
-    header = JSON.parse(lines[0] || "null");
-  } catch {
-    throw Error("Invalid Pi session header");
-  }
-  const version = header?.version ?? 1;
-  if (
-    header?.type !== "session" ||
-    typeof header.id !== "string" ||
-    !Number.isInteger(version) ||
-    version < 1 ||
-    version > CURRENT_SESSION_VERSION
-  )
-    throw Error("Unsupported Pi session header");
+  let lineIndex = 0;
+  let version = 1;
   const ids = new Set();
-  for (let i = 1; i < lines.length; i++) {
+
+  const processLine = async (rawLine) => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!line.trim()) return;
+    if (lineIndex === 0) {
+      let header;
+      try {
+        header = JSON.parse(line);
+      } catch {
+        throw Error("Invalid Pi session header");
+      }
+      version = header?.version ?? 1;
+      if (
+        header?.type !== "session" ||
+        typeof header.id !== "string" ||
+        !Number.isInteger(version) ||
+        version < 1 ||
+        version > CURRENT_SESSION_VERSION
+      )
+        throw Error("Unsupported Pi session header");
+      await writeLine(
+        JSON.stringify({ type: "session", version, id, cwd, timestamp }),
+      );
+      lineIndex++;
+      return;
+    }
+    const humanLine = lineIndex + 1;
     let e;
     try {
-      e = JSON.parse(lines[i]);
+      e = JSON.parse(line);
     } catch {
-      throw Error("Invalid JSON on line " + (i + 1));
+      throw Error("Invalid JSON on line " + humanLine);
     }
     if (
       !e ||
@@ -49,7 +82,7 @@ async function stageImport(req, dir, cwd) {
       e.type === "session" ||
       (e.type === "message" && !e.message?.role)
     )
-      throw Error("Invalid session entry on line " + (i + 1));
+      throw Error("Invalid session entry on line " + humanLine);
     if (version >= 2) {
       if (
         typeof e.id !== "string" ||
@@ -57,16 +90,64 @@ async function stageImport(req, dir, cwd) {
         ids.has(e.id) ||
         (e.parentId !== null && !ids.has(e.parentId))
       )
-        throw Error("Invalid session tree on line " + (i + 1));
+        throw Error("Invalid session tree on line " + humanLine);
       ids.add(e.id);
     }
+    await writeLine(line);
+    lineIndex++;
+  };
+
+  try {
+    let parts = [];
+    let len = 0;
+    for await (const raw of req) {
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      bytes += chunk.length;
+      if (bytes > MAX_IMPORT_BYTES) throw Error("Session exceeds 64 MiB");
+      let start = 0;
+      for (
+        let end = chunk.indexOf(10);
+        end >= 0;
+        end = chunk.indexOf(10, start)
+      ) {
+        const slice = chunk.subarray(start, end);
+        let line;
+        if (parts.length === 0) {
+          line = slice.toString("utf8");
+        } else {
+          parts.push(slice);
+          len += slice.length;
+          line = Buffer.concat(parts, len).toString("utf8");
+          parts = [];
+          len = 0;
+        }
+        await processLine(line);
+        start = end + 1;
+      }
+      if (start < chunk.length) {
+        const tail = chunk.subarray(start);
+        parts.push(tail);
+        len += tail.length;
+      }
+    }
+    if (len > 0) {
+      const lastLine =
+        parts.length === 1
+          ? parts[0].toString("utf8")
+          : Buffer.concat(parts, len).toString("utf8");
+      await processLine(lastLine);
+    }
+    if (lineIndex === 0) throw Error("Unsupported Pi session header");
+    if (streamError) throw streamError;
+    out.end();
+    await once(out, "finish");
+    if (streamError) throw streamError;
+    return file;
+  } catch (err) {
+    out.destroy();
+    await rm(file, { force: true }).catch(() => {});
+    throw err;
   }
-  const id = randomUUID(),
-    timestamp = new Date().toISOString();
-  lines[0] = JSON.stringify({ type: "session", version, id, cwd, timestamp });
-  const file = join(dir, timestamp.replace(/[:.]/g, "-") + "_" + id + ".jsonl");
-  await writeFile(file, lines.join("\n") + "\n", { mode: 0o600 });
-  return file;
 }
 
 export async function sessionTransfer({

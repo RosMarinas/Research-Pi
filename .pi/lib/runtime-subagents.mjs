@@ -7,8 +7,8 @@ import { getSubagentRuntimeAdapter } from "./research-runtime-adapters.mjs";
 import { DEFAULT_WORKSTREAM_ID, normalizeWorkstreamId } from "./research-workstreams.mjs";
 import { formatSubagentScopeConstraints } from "./subagent-message.mjs";
 import {
-	appendRuntimeEvent, runtimeActorRetired, RESEARCH_LEADER_ACTOR_ID, USER_ACTOR_ID, assertRuntimeActorAttachment, createRuntimeMessage, readRuntimeSnapshot, registerSubagentRuntimeJob,
-	resolveRuntimeActor, runtimeActorBackend, settleRuntimeMessage, subagentActorId,
+	appendRuntimeEvent, isRespondableRuntimeAsk, runtimeActorRetired, RESEARCH_LEADER_ACTOR_ID, USER_ACTOR_ID, assertRuntimeActorAttachment, createRuntimeMessage, readRuntimeSnapshot, reconcileSubagentRuntimeAsks, registerSubagentRuntimeJob,
+	resolveRuntimeActor, runtimeActorBackend, settleRuntimeMessage, settleRuntimeMessages, subagentActorId, upsertRuntimeAction,
 } from "./research-runtime.mjs";
 
 const LIVE = new Set(["starting", "running", "input_required", "cancelling"]);
@@ -65,18 +65,28 @@ export async function assertCrossBackendWriteScope({
 	excludeActorId = null,
 	excludeJobId = null,
 	listInput = {},
+	prefetchedLists = null,
 }) {
 	if (String(role ?? "executor").toLowerCase() === "advisor") return [];
 	const normalizedScope = await normalizeCodexWriteScope(cwd, writeScope ?? ["."]);
+	const actorsById = new Map((snapshot?.actors ?? []).map((actor) => [actor.id, actor]));
 	const liveJobs = new Map();
 	const seenAdapterIds = new Set();
 	for (const candidateBackend of ALL_BACKENDS) {
-		const candidateAdapter = getSubagentRuntimeAdapter(candidateBackend);
-		if (!candidateAdapter?.list) continue;
-		const items = await Promise.resolve(candidateAdapter.list({ ...listInput, runtime, cwd })).catch(() => []);
+		let items;
+		if (prefetchedLists instanceof Map && prefetchedLists.has(candidateBackend)) {
+			items = prefetchedLists.get(candidateBackend);
+		} else if (prefetchedLists && Object.hasOwn(prefetchedLists, candidateBackend)) {
+			items = prefetchedLists[candidateBackend];
+		} else {
+			const candidateAdapter = getSubagentRuntimeAdapter(candidateBackend);
+			if (!candidateAdapter?.list) continue;
+			items = await Promise.resolve(candidateAdapter.list({ ...listInput, runtime, cwd })).catch(() => []);
+		}
 		for (const item of items ?? []) {
 			if (!item?.id) continue;
 			seenAdapterIds.add(item.id);
+			if (item.residency === "retired" || (item.actorId && runtimeActorRetired(actorsById.get(item.actorId)))) continue;
 			if (!subagentBelongsToWorkspace(item, runtime)) continue;
 			if (!LIVE.has(item.status) && item.status !== "outcome_unknown") continue;
 			const itemRole = String(item.role ?? item.mode ?? "executor").toLowerCase();
@@ -91,7 +101,6 @@ export async function assertCrossBackendWriteScope({
 			});
 		}
 	}
-	const actorsById = new Map((snapshot?.actors ?? []).map((actor) => [actor.id, actor]));
 	for (const action of snapshot?.actions ?? []) {
 		if (action.kind !== "subagent" || !action.externalId) continue;
 		if (seenAdapterIds.has(action.externalId)) continue;
@@ -308,7 +317,7 @@ export async function deliverSubagentMessage(runtime, message, ctx) {
 			if (runtimeActorRetired(latest.actors.find((item) => item.id === actor.id))) return { status: "superseded", detail: "Actor retired" };
 			if (current.metadata?.afterTurn && hasActiveTurn(runtimeActorBackend(actor), latest.actions.findLast(a => a.actorId === actor.id)?.status))
 				return { status:"queued", detail:"Waiting for the current Actor turn" };
-			return await adapter.dispatch({ runtime, actor, message: current, ctx,
+			return await adapter.dispatch({ runtime, actor, message: current, ctx, snapshot: latest,
 				jobId: current.metadata?.jobId ?? undefined, preempt: current.metadata?.preempt === true });
 		});
 		if (receipt.status === "delivered" || receipt.status === "superseded") {
@@ -344,9 +353,11 @@ export async function dispatchRuntimeSubagent(input) {
 		if (input.leaderSessionId) await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: input.leaderSessionId });
 		const snapshot = await readRuntimeSnapshot(runtime);
 		const retired = new Set(snapshot.actors.filter(runtimeActorRetired).map((actor) => actor.id));
+		const backendJobs = input.jobId ? null : await adapter.list(input);
 		const previous = input.jobId
 			? await adapter.status({ ...input, jobId: input.jobId })
-			: selectRuntimeSubagent((await adapter.list(input)).filter((job) => !retired.has(job.actorId)), input);
+			: selectRuntimeSubagent((backendJobs ?? []).filter((job) => !retired.has(job.actorId)), input);
+		const prefetchedLists = backendJobs ? { [backend]: backendJobs } : null;
 		if (previous && retired.has(previous.actorId)) throw new Error("Actor is retired; start a new Actor");
 		if (previous && !subagentBelongsToWorkspace(previous, runtime)) throw new Error("The subagent belongs to another workspace");
 		if (previous && input.role && input.role !== (previous.role ?? previous.mode)) throw new Error("Choose a new subagent to change its role");
@@ -377,6 +388,7 @@ export async function dispatchRuntimeSubagent(input) {
 				excludeActorId: previous.actorId,
 				excludeJobId: previous.id,
 				listInput: input,
+				prefetchedLists,
 			});
 			const workstreamId = normalizeWs(previous.workstreamId ?? input.workstreamId);
 			const job = await adapter.resume({
@@ -398,6 +410,7 @@ export async function dispatchRuntimeSubagent(input) {
 			cwd: input.cwd,
 			writeScope: input.writeScope,
 			listInput: input,
+			prefetchedLists,
 		});
 		const actorId = subagentActorId({ backend, role, jobId: `actor-${randomUUID().replaceAll("-", "").slice(0, 16)}` });
 		const workstreamId = normalizeWs(input.workstreamId);
@@ -409,6 +422,40 @@ export async function dispatchRuntimeSubagent(input) {
 		await registerSubagentRuntimeJob(runtime, workstreamId && !job.workstreamId ? { ...job, workstreamId } : job);
 		return { job, reused: false, receipt: `Started ${backend} Actor ${actorId}` };
 	});
+}
+
+async function isRetireableInputRequiredAction({ action, backend, actorId, jobId, state, adapter, runtime, ctx }) {
+	if (action.status !== "input_required") return false;
+	if (backend === "antigravity") return true;
+	let liveJob = null;
+	let liveJobChecked = false;
+	if (adapter?.status) {
+		try {
+			liveJob = await adapter.status({ jobId: action.externalId ?? jobId, runtime, ctx });
+			liveJobChecked = true;
+		} catch {
+			liveJob = null;
+			liveJobChecked = true;
+		}
+	}
+	if (liveJobChecked) {
+		if (!liveJob || liveJob.status !== "input_required") return true;
+		if (backend === "pi") {
+			return liveJob.pendingRequest?.route !== "leader";
+		}
+		if (backend === "codex") {
+			return !liveJob.pendingRequest?.id || liveJob.pendingRequest?.respondable === false;
+		}
+		return liveJob.pendingRequest?.respondable === false || liveJob.pendingRequest?.deliveryMode === "notify";
+	}
+	if (backend !== "codex") return true;
+	const actionJobId = action.externalId ?? jobId;
+	const hasRespondableAsk = state.messages.some((item) =>
+		(item.status === "queued" || item.status === "delivered")
+		&& (item.from === actorId || (actionJobId && item.metadata?.jobId === actionJobId))
+		&& isRespondableRuntimeAsk(item),
+	);
+	return !hasRespondableAsk;
 }
 
 // Retirement ends participation, not the recorded outcome of the last turn.
@@ -425,15 +472,63 @@ export async function retireRuntimeSubagent({ runtime, jobId, leaderSessionId, c
 			const state = await readRuntimeSnapshot(runtime);
 			const current = state.actors.find((item) => item.id === actor.id);
 			if (runtimeActorRetired(current)) return current;
+			const backend = runtimeActorBackend(actor);
+			const adapter = getSubagentRuntimeAdapter(backend);
 			const actions = state.actions.filter((item) => item.actorId === actor.id);
-			if (!actions.length || actions.some((item) => !["completed", "failed", "cancelled"].includes(item.status))) throw new Error("Stop or reconcile outstanding Actor actions before retirement");
-			if (actions.some((item) => (item.metadata?.externalRuns ?? []).some((run) => !["completed", "failed", "cancelled"].includes(run.status)))) throw new Error("Settle external runs before Actor retirement");
-			const adapter = getSubagentRuntimeAdapter(runtimeActorBackend(actor));
-			if (adapter?.retire) await adapter.retire({ jobId, runtime, ctx });
-			await appendRuntimeEvent(runtime, "actor.retired", { actorId: actor.id }, { id: `retire:${actor.id}` });
-			for (const message of state.messages.filter((item) => item.to === actor.id && ["queued", "delivered"].includes(item.status))) {
-				await settleRuntimeMessage(runtime, message.id, "superseded", { reason: "actor_retired" });
+			if (!actions.length) throw new Error("Stop or reconcile outstanding Actor actions before retirement");
+			const staleInputActions = [];
+			for (const action of actions) {
+				if (["completed", "failed", "cancelled"].includes(action.status)) continue;
+				if (await isRetireableInputRequiredAction({ action, backend, actorId: actor.id, jobId, state, adapter, runtime, ctx })) {
+					staleInputActions.push(action);
+					continue;
+				}
+				throw new Error("Stop or reconcile outstanding Actor actions before retirement");
 			}
+			if (actions.some((item) => (item.metadata?.externalRuns ?? []).some((run) => !["completed", "failed", "cancelled"].includes(run.status)))) throw new Error("Settle external runs before Actor retirement");
+			if (adapter?.retire) await adapter.retire({ jobId, runtime, ctx });
+			for (const action of staleInputActions) {
+				await upsertRuntimeAction(runtime, {
+					...action,
+					status: "cancelled",
+					metadata: {
+						...action.metadata,
+						progress: action.metadata?.progress ?? "cancelled on actor retirement",
+					},
+				});
+			}
+			await appendRuntimeEvent(runtime, "actor.retired", { actorId: actor.id }, { id: `retire:${actor.id}` });
+			const latestState = await readRuntimeSnapshot(runtime);
+			const reconciledAsks = await reconcileSubagentRuntimeAsks(
+				runtime,
+				{ id: jobId, actorId: actor.id, status: "cancelled", pendingRequest: null },
+				{ snapshot: latestState, matchActorId: true, reason: "actor_retired_outbound" },
+			);
+			const alreadySettled = new Set(reconciledAsks ?? []);
+			const settlements = [];
+			for (const message of latestState.messages) {
+				if (alreadySettled.has(message.id)) continue;
+				if (message.status !== "queued" && message.status !== "delivered") continue;
+				if (message.to === actor.id) {
+					settlements.push({
+						messageId: message.id,
+						status: "superseded",
+						details: { actorId: actor.id, reason: "actor_retired" },
+					});
+				} else if (message.from === actor.id) {
+					settlements.push({
+						messageId: message.id,
+						status: "superseded",
+						details: {
+							actorId: actor.id,
+							jobId: message.metadata?.jobId ?? jobId,
+							requestId: message.metadata?.requestId ?? null,
+							reason: "actor_retired_outbound",
+						},
+					});
+				}
+			}
+			if (settlements.length) await settleRuntimeMessages(runtime, settlements);
 			return { ...current, retiredAt: new Date().toISOString() };
 		});
 	});

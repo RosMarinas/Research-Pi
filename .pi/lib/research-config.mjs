@@ -1,5 +1,6 @@
 import { validCompactionPolicy } from "./compaction-limits.mjs";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -235,11 +236,28 @@ export function resolveResearchPiConfig(input = {}) {
 	return resolved;
 }
 
+function writeFileAtomicIfChanged(path, content, mode = 0o600) {
+	try {
+		if (readFileSync(path, "utf8") === content) return false;
+	} catch (error) {
+		if (error?.code !== "ENOENT") throw error;
+	}
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tempPath, content, { encoding: "utf8", mode });
+		chmodSync(tempPath, mode);
+		renameSync(tempPath, path);
+	} catch (error) {
+		try { unlinkSync(tempPath); } catch {}
+		throw error;
+	}
+	return true;
+}
+
 export function writeResearchPiConfig(path, config) {
 	const resolved = resolveResearchPiConfig(config);
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-	writeFileSync(path, `${JSON.stringify(resolved, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-	chmodSync(path, 0o600);
+	writeFileAtomicIfChanged(path, `${JSON.stringify(resolved, null, 2)}\n`, 0o600);
 	return resolved;
 }
 
@@ -253,14 +271,14 @@ export function ensureResearchPiConfig(path, options = {}) {
 	}
 	const resolved = resolveResearchPiConfig(raw);
 	if (raw.version !== RESEARCH_PI_CONFIG_VERSION || Object.hasOwn(raw, "activeProfile") || Object.hasOwn(raw, "profiles") || Object.hasOwn(raw.research?.compaction ?? {}, "recentTailTokens")) {
-		mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-		writeFileSync(path, `${JSON.stringify(resolved, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-		chmodSync(path, 0o600);
+		writeFileAtomicIfChanged(path, `${JSON.stringify(resolved, null, 2)}\n`, 0o600);
 	}
 	const schemaDestination = join(dirname(path), "schemas", "research-pi-config.schema.json");
-	mkdirSync(dirname(schemaDestination), { recursive: true, mode: 0o700 });
 	const schemaSource = resolve(options.schemaPath ?? RESEARCH_PI_CONFIG_SCHEMA_PATH);
-	if (schemaSource !== resolve(schemaDestination)) copyFileSync(schemaSource, schemaDestination);
+	if (schemaSource !== resolve(schemaDestination)) {
+		const schemaContent = readFileSync(schemaSource, "utf8");
+		writeFileAtomicIfChanged(schemaDestination, schemaContent, 0o600);
+	}
 	return resolved;
 }
 
@@ -273,6 +291,15 @@ export function readResearchPiConfig(path) {
 		throw new Error(`Research Pi config is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	return resolveResearchPiConfig(parsed);
+}
+
+export function loadResearchPiConfigReadOnly(path) {
+	try {
+		return readResearchPiConfig(path);
+	} catch (error) {
+		if (!existsSync(path)) return defaultResearchPiConfig();
+		throw error;
+	}
 }
 
 export function researchPiCredentialEnvironmentNames(config) {
@@ -306,19 +333,33 @@ export function researchPiCoreSettings(config, coreVersion, existing = {}) {
 }
 
 export function writeResearchPiAgentConfig(agentDir, config, options = {}) {
-	mkdirSync(agentDir, { recursive: true, mode: 0o700 });
 	const settingsPath = join(agentDir, "settings.json");
+	let existingRaw;
 	let existingSettings = {};
-	if (existsSync(settingsPath)) {
+	try {
+		existingRaw = readFileSync(settingsPath, "utf8");
 		try {
-			existingSettings = JSON.parse(readFileSync(settingsPath, "utf8"));
+			existingSettings = JSON.parse(existingRaw);
 		} catch {
 			throw new Error(`Pi native settings are not valid JSON: ${settingsPath}`);
 		}
+	} catch (error) {
+		if (error?.code !== "ENOENT") throw error;
 	}
 	const settings = researchPiCoreSettings(config, options.coreVersion, existingSettings);
-	writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-	chmodSync(settingsPath, 0o600);
+	const serialized = `${JSON.stringify(settings, null, 2)}\n`;
+	if (existingRaw === serialized) return false;
+	mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+	const tempPath = `${settingsPath}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
+		chmodSync(tempPath, 0o600);
+		renameSync(tempPath, settingsPath);
+	} catch (error) {
+		try { unlinkSync(tempPath); } catch {}
+		throw error;
+	}
+	return true;
 }
 
 export function researchPiEnvironment(config) {

@@ -14,7 +14,6 @@ import {
 	createCapabilityGrant,
 	executeGrantedCapability,
 	formatCapabilityResultForModel,
-	findCapabilityGrant,
 	inspectCapabilityAuthorization,
 	isForbiddenCredentialRead,
 	listCapabilityGrants,
@@ -24,12 +23,14 @@ import {
 } from "../lib/host-capabilities.mjs";
 import { getHostCapabilityRequestAdapter, registerHostCapabilityUiAdapter } from "../lib/research-runtime-adapters.mjs";
 import {
+	appendFullAccessPrompt,
 	boundaryWarning,
 	analysisSshCommandPolicy,
 	buildSandboxRuntimeConfig,
 	directToolPath,
 	assertWslSandboxDependencies,
 	ensureProjectLocalStateExcluded,
+	FULL_ACCESS_PROMPT_SUFFIX,
 	isProtectedProjectMutation,
 	likelySandboxDenial,
 	LINUX_SANDBOX_INSTALL_HINT,
@@ -52,14 +53,31 @@ type BoundaryRuntime = Awaited<ReturnType<typeof prepareBoundaryRuntime>>;
 type CapabilityContext = Awaited<ReturnType<typeof resolveCapabilityContext>>;
 type SystemRuntimePolicy = Awaited<ReturnType<typeof resolveSystemRuntimePolicy>>;
 const INITIAL_SESSION_POLICY = process.env.RESEARCH_PI_INITIAL_SESSION_MODE === "analysis" ? "analysis" : "project";
-const FULL_ACCESS_PROMPT_SUFFIX = "\n\n<research_pi_full_access>\nThe user explicitly launched Research Pi with full access. The project remains the task scope, but it is not an OS filesystem or command sandbox for this Leader Session. You may use host files, commands, network, Unix sockets, credentials, and external paths when they are genuinely required by the user's task, without requesting a Research Pi boundary grant. Tool access does not authorize additional tasks or cancellation of active runs. Do not broaden the task, expose secrets, or skip exact-target checks for destructive operations. Analysis Sessions and Codex advisor Actors remain read-only.\n</research_pi_full_access>";
 
-function appendFullAccessPrompt(prompt: string): string {
-	return prompt.includes(FULL_ACCESS_PROMPT_SUFFIX) ? prompt : prompt + FULL_ACCESS_PROMPT_SUFFIX;
+let cachedPolicySessionManager: any;
+let cachedPolicyLeafId: string | null | undefined;
+let cachedPolicyValue: string | undefined;
+
+function resetSessionPolicyCache() {
+	cachedPolicySessionManager = undefined;
+	cachedPolicyLeafId = undefined;
+	cachedPolicyValue = undefined;
 }
 
 function currentSessionPolicy(ctx: any) {
-	return runtimeSessionInheritancePolicy(ctx.sessionManager.getBranch(), null, null, INITIAL_SESSION_POLICY);
+	const sm = ctx?.sessionManager;
+	if (sm && typeof sm.getLeafId === "function") {
+		const leafId = sm.getLeafId();
+		if (sm === cachedPolicySessionManager && leafId === cachedPolicyLeafId && cachedPolicyValue !== undefined) {
+			return cachedPolicyValue;
+		}
+		const policy = runtimeSessionInheritancePolicy(sm.getBranch(), null, null, INITIAL_SESSION_POLICY);
+		cachedPolicySessionManager = sm;
+		cachedPolicyLeafId = leafId;
+		cachedPolicyValue = policy;
+		return policy;
+	}
+	return runtimeSessionInheritancePolicy(sm.getBranch(), null, null, INITIAL_SESSION_POLICY);
 }
 
 function sameCapabilityProject(left: CapabilityContext, right: CapabilityContext): boolean {
@@ -225,12 +243,14 @@ function createProjectBashOperations(
 ): BashOperations {
 	return {
 		async exec(command, cwd, { onData, signal, timeout, env }) {
+			if (signal?.aborted) throw new Error("aborted");
 			if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
-			const workingPath = await resolveBoundaryPath(runtime.root, cwd);
+			const workingPath = await resolveBoundaryPath(runtime.root, cwd, { rootIsCanonical: true });
 			if (!workingPath.inside) {
 				onData(Buffer.from(`${boundaryWarning(workingPath, "bash working directory")}\n`));
 				return { exitCode: 126 };
 			}
+			if (signal?.aborted) throw new Error("aborted");
 
 			const commandId = `research-pi-${randomUUID()}`;
 			const shell = process.platform === "darwin" ? "/bin/zsh" : getShellConfig().shell;
@@ -238,6 +258,10 @@ function createProjectBashOperations(
 				commandId,
 				commandText: command,
 			});
+			if (signal?.aborted) {
+				SandboxManager.cleanupAfterCommand();
+				throw new Error("aborted");
+			}
 			const wrapped = projectSandboxSpawn(generated, runtime, {
 				networkSockets: [SandboxManager.getLinuxHttpSocketPath(), SandboxManager.getLinuxSocksSocketPath()],
 			});
@@ -261,6 +285,10 @@ function createProjectBashOperations(
 			}
 
 			return await new Promise((resolveExec, reject) => {
+				if (signal?.aborted) {
+					SandboxManager.cleanupAfterCommand();
+					return reject(new Error("aborted"));
+				}
 				const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), {
 					cwd,
 					detached: true,
@@ -270,7 +298,13 @@ function createProjectBashOperations(
 				});
 				let outputTail = "";
 				let timedOut = false;
+				let cleanedUp = false;
 				let timeoutHandle: NodeJS.Timeout | undefined;
+				const cleanupSandbox = () => {
+					if (cleanedUp) return;
+					cleanedUp = true;
+					SandboxManager.cleanupAfterCommand();
+				};
 
 				const capture = (chunk: Buffer) => {
 					onData(chunk);
@@ -291,26 +325,36 @@ function createProjectBashOperations(
 				child.on("error", (error) => {
 					if (timeoutHandle) clearTimeout(timeoutHandle);
 					signal?.removeEventListener("abort", abort);
-					SandboxManager.cleanupAfterCommand();
+					cleanupSandbox();
 					reject(error);
 				});
 				child.on("close", (code) => {
 					if (timeoutHandle) clearTimeout(timeoutHandle);
 					signal?.removeEventListener("abort", abort);
-					if (signal?.aborted) return reject(new Error("aborted"));
-					if (timedOut) return reject(new Error(`timeout:${timeout}`));
-					const violations = SandboxManager.getSandboxViolationStore().getViolationsForCommand(commandId);
-					const violationText = violations.map((violation) => violation.line).join("\n");
-					const crossedBoundary = likelySandboxDenial(`${outputTail}\n${violationText}`);
-					if (crossedBoundary) {
-						onData(
-							Buffer.from(
-								"\n[Research Pi boundary] This command needs host authority. Do not hand the command back to the user by default: retry it through host_capability with an exact argv, or use an already trusted SSH target.\n",
-							),
-						);
+					try {
+						if (signal?.aborted) {
+							cleanupSandbox();
+							return reject(new Error("aborted"));
+						}
+						if (timedOut) {
+							cleanupSandbox();
+							return reject(new Error(`timeout:${timeout}`));
+						}
+						const violations = SandboxManager.getSandboxViolationStore().getViolationsForCommand(commandId);
+						const violationText = violations.map((violation) => violation.line).join("\n");
+						const crossedBoundary = likelySandboxDenial(`${outputTail}\n${violationText}`);
+						if (crossedBoundary) {
+							onData(
+								Buffer.from(
+									"\n[Research Pi boundary] This command needs host authority. Do not hand the command back to the user by default: retry it through host_capability with an exact argv, or use an already trusted SSH target.\n",
+								),
+							);
+						}
+						cleanupSandbox();
+						resolveExec({ exitCode: crossedBoundary && (code ?? 0) === 0 ? 126 : code });
+					} finally {
+						cleanupSandbox();
 					}
-					SandboxManager.cleanupAfterCommand();
-					resolveExec({ exitCode: crossedBoundary && (code ?? 0) === 0 ? 126 : code });
 				});
 			});
 		},
@@ -394,7 +438,7 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 				? "🔓 full access"
 				: `🔒 project${count ? ` · ${count} grant${count === 1 ? "" : "s"}` : ""}`
 			: "🔒 boundary failed closed";
-		pi.events.emit("research:boundary", label);
+		pi.events?.emit("research:boundary", label);
 		ctx.ui.setStatus("boundary", ctx.ui.theme.fg(runtime ? "accent" : "error", label));
 	};
 
@@ -462,6 +506,19 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 	registerHostCapabilityUiAdapter({
 		review: async ({ pendingRequest, ctx, signal }: { pendingRequest: any; ctx: any; signal?: AbortSignal }) => {
 			signal?.throwIfAborted();
+			if (pendingRequest?.kind === "boundary_confirm") {
+				if (leaderHasFullAccess(ctx)) return { status: "approved" as const, confirmed: true };
+				if (!ctx.hasUI) return { status: "unavailable" as const, confirmed: false };
+				const confirmed = await ctx.ui.confirm(
+					pendingRequest.title ?? "⚠️ Research Pi 正在突破项目限制区",
+					pendingRequest.message ?? "",
+					signal ? { signal } : undefined,
+				);
+				signal?.throwIfAborted();
+				return confirmed
+					? { status: "approved" as const, confirmed: true }
+					: { status: "denied" as const, confirmed: false };
+			}
 			const capability = pendingRequest?.capability;
 			if (pendingRequest?.kind !== "host_capability" || !capability?.input || !capability?.context) {
 				return { status: "unsupported" as const };
@@ -532,24 +589,56 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 				const input = capabilityInput(params, { commandScopedSsh });
 				const inspected = await inspectCapabilityAuthorization(context, input);
 				const request = inspected.request;
-				if (!inspected.grant) {
-					const grant = await requestInteractiveGrant(request, ctx, input, context, true, !commandScopedSsh, signal);
-					if (!grant) throw new Error("Host capability was not approved by the user");
+				let activeGrant = inspected.grant;
+				let promptedForGrant = false;
+				if (!activeGrant) {
+					activeGrant = await requestInteractiveGrant(request, ctx, input, context, true, !commandScopedSsh, signal);
+					if (!activeGrant) throw new Error("Host capability was not approved by the user");
+					promptedForGrant = true;
 				}
 				let outputBytes = 0;
-				const result = await executeGrantedCapability(context, input, {
-					signal,
-					env: process.env,
-					onData: (chunk: Buffer) => {
-						outputBytes += chunk.length;
-						onUpdate?.({ content: [{ type: "text", text: `Host capability is running. Received ${outputBytes.toLocaleString()} output bytes.` }] });
-					},
-				});
+				let lastUpdateAt = 0;
+				let pendingUpdateTimer: ReturnType<typeof setTimeout> | undefined;
+				const emitProgress = () => {
+					lastUpdateAt = Date.now();
+					onUpdate?.({ content: [{ type: "text", text: `Host capability is running. Received ${outputBytes.toLocaleString()} output bytes.` }] });
+				};
+				let result;
+				try {
+					result = await executeGrantedCapability(context, input, {
+						signal,
+						env: process.env,
+						inspected: { ...inspected, grant: activeGrant },
+						verifyScriptHash: promptedForGrant,
+						onData: (chunk: Buffer) => {
+							outputBytes += chunk.length;
+							if (!onUpdate) return;
+							const now = Date.now();
+							if (now - lastUpdateAt >= 250) {
+								if (pendingUpdateTimer) {
+									clearTimeout(pendingUpdateTimer);
+									pendingUpdateTimer = undefined;
+								}
+								emitProgress();
+							} else if (!pendingUpdateTimer) {
+								pendingUpdateTimer = setTimeout(() => {
+									pendingUpdateTimer = undefined;
+									emitProgress();
+								}, 250 - (now - lastUpdateAt));
+							}
+						},
+					});
+				} finally {
+					if (pendingUpdateTimer) {
+						clearTimeout(pendingUpdateTimer);
+						pendingUpdateTimer = undefined;
+					}
+				}
 				const needsDetail = capabilityResultNeedsDetail(result);
 				const text = formatCapabilityResultForModel(result, {
 					reference: needsDetail ? "the complete captured output is stored in this tool call's details" : undefined,
 				});
-				await refreshBoundaryStatus(ctx);
+				if (result.grantScope === "once") await refreshBoundaryStatus(ctx);
 				return { content: [{ type: "text", text }], details: result, isError: result.exitCode !== 0 };
 			} catch (error) {
 				return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true };
@@ -607,13 +696,20 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 		if (leaderHasFullAccess(ctx)) return undefined;
 		const requestedPath = directToolPath(event.toolName, event.input);
 		if (requestedPath === undefined) return undefined;
-		const info = await resolveBoundaryPath(runtime?.root ?? ctx.cwd, requestedPath);
+		if (!runtime) {
+			return {
+				block: true,
+				terminate: false,
+				reason: `Research Pi project boundary is unavailable and failed closed: ${initializationError ?? "not initialized"}`,
+			};
+		}
+		const info = await resolveBoundaryPath(runtime.root, requestedPath, { baseCwd: ctx.cwd, rootIsCanonical: true });
 		const protectedMutation =
 			(event.toolName === "write" || event.toolName === "edit") &&
 			isProtectedProjectMutation(info.root, info.resolvedPath);
 		if (currentSessionPolicy(ctx) === "analysis" && (event.toolName === "write" || event.toolName === "edit")) {
-			const scratch = runtime && await resolveBoundaryPath(runtime.runtimeTmp, info.resolvedPath);
-			if (!scratch?.inside || info.sensitive || protectedMutation) return {
+			const scratch = await resolveBoundaryPath(runtime.runtimeTmp, info.resolvedPath, { rootIsCanonical: true });
+			if (!scratch.inside || info.sensitive || protectedMutation) return {
 				block: true, terminate: false,
 				reason: "Analysis and advisor sessions may write disposable scratch only under $TMPDIR; project source remains read-only.",
 			};
@@ -629,17 +725,21 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 				};
 			}
 			try {
-				const request = await prepareCapabilityRequest(requireCapabilityContext(), { kind: "external-read", path: requestedPath });
-				if (event.toolName === "grep" && request.directory) {
+				const context = requireCapabilityContext();
+				const externalInput = { kind: "external-read", path: requestedPath, baseCwd: ctx.cwd };
+				const inspected = await inspectCapabilityAuthorization(context, externalInput);
+				if (event.toolName === "grep" && inspected.request.directory) {
 					return { block: true, reason: "Recursive grep cannot use an external directory grant; approve and read exact files instead.", terminate: false };
 				}
-				let grant = await findCapabilityGrant(requireCapabilityContext(), request);
-				if (!grant) grant = await requestInteractiveGrant(request, ctx, undefined, requireCapabilityContext(), true, true, ctx.signal);
+				let grant = inspected.grant;
+				if (!grant) grant = await requestInteractiveGrant(inspected.request, ctx, undefined, context, true, true, ctx.signal);
 				if (!grant) return { block: true, reason: "External read was not approved by the user.", terminate: false };
-				const authorized = await authorizeCapabilityRequest(requireCapabilityContext(), { kind: "external-read", path: requestedPath });
+				const authorized = await authorizeCapabilityRequest(context, externalInput, {
+					inspected: { ...inspected, grant },
+				});
 				if (!authorized.grant) return { block: true, reason: "External-read grant disappeared before use.", terminate: false };
 				ctx.ui.notify(`Using ${authorized.grant.id} for ${info.resolvedPath}`, "warning");
-				await refreshBoundaryStatus(ctx);
+				if (authorized.grant.scope === "once") await refreshBoundaryStatus(ctx);
 				return undefined;
 			} catch (error) {
 				return { block: true, reason: error instanceof Error ? error.message : String(error), terminate: false };
@@ -651,10 +751,26 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 			`${event.toolName} tool`,
 			protectedMutation ? "受保护的 Git hooks 持久执行路径" : undefined,
 		);
-		if (!ctx.hasUI) return { block: true, reason: `${warning}\n非交互模式不能批准越界操作。`, terminate: false };
-		const approved = await ctx.ui.confirm("⚠️ Research Pi 正在突破项目限制区", `${warning}\n\n只批准这一次工具调用吗？`);
+		const confirmTitle = "⚠️ Research Pi 正在突破项目限制区";
+		const confirmMessage = `${warning}\n\n只批准这一次工具调用吗？`;
+		const owner = getHostCapabilityRequestAdapter();
+		let approved = false;
+		if (owner && !(ctx.hasUI && owner.preferLocalUi?.())) {
+			try {
+				const decision = await owner.request(
+					{ kind: "boundary_confirm", title: confirmTitle, message: confirmMessage },
+					{ signal: ctx.signal },
+				);
+				approved = Boolean(decision?.confirmed === true || decision?.status === "approved" || decision === true);
+			} catch {
+				approved = false;
+			}
+		} else {
+			if (!ctx.hasUI) return { block: true, reason: `${warning}\n非交互模式不能批准越界操作。`, terminate: false };
+			approved = await ctx.ui.confirm(confirmTitle, confirmMessage);
+		}
 		if (!approved) return { block: true, reason: `${warning}\n用户未批准。`, terminate: false };
-		ctx.ui.notify(`已由人工批准一次性 ${event.toolName}: ${info.resolvedPath}`, "warning");
+		if (ctx.hasUI) ctx.ui.notify(`已由人工批准一次性 ${event.toolName}: ${info.resolvedPath}`, "warning");
 		return undefined;
 	});
 
@@ -667,21 +783,31 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		resetSessionPolicyCache();
 		try {
 			runtime = await prepareBoundaryRuntime(ctx.cwd);
-			const localExclude = await ensureProjectLocalStateExcluded(runtime.root).catch((error) => ({
-				status: "failed",
-				changed: false,
-				path: null,
-				error: error instanceof Error ? error.message : String(error),
-			}));
 			// sandbox-runtime bakes TMPDIR into its wrapped command from this
 			// harness variable, so set it before initialization and wrapping.
 			process.env.CLAUDE_CODE_TMPDIR = runtime.runtimeTmp;
 			Object.assign(process.env, projectTemporaryEnvironment(runtime.runtimeTmp));
-			systemRuntime = await resolveSystemRuntimePolicy();
-			capabilityContext = await resolveCapabilityContext(runtime.root, process.env.RESEARCH_PI_CAPABILITY_SESSION_ID ?? ctx.sessionManager.getSessionId());
-			gitIdentity = await readGitIdentity(runtime.root);
+			const [localExclude, resolvedSystemRuntime, resolvedCapabilityContext, resolvedGitIdentity] = await Promise.all([
+				ensureProjectLocalStateExcluded(runtime.root).catch((error) => ({
+					status: "failed",
+					changed: false,
+					path: null,
+					error: error instanceof Error ? error.message : String(error),
+				})),
+				resolveSystemRuntimePolicy(),
+				resolveCapabilityContext(
+					runtime.root,
+					process.env.RESEARCH_PI_CAPABILITY_SESSION_ID ?? ctx.sessionManager.getSessionId(),
+					{ projectRoot: runtime.root },
+				),
+				readGitIdentity(runtime.root),
+			]);
+			systemRuntime = resolvedSystemRuntime;
+			capabilityContext = resolvedCapabilityContext;
+			gitIdentity = resolvedGitIdentity;
 			await ensureProjectSandbox(ctx);
 			wslIsolation = await verifyWslHostInteropBlocked(runtime, gitIdentity, systemRuntime);
 			initializationError = undefined;
@@ -696,7 +822,7 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 			wslIsolation = undefined;
 			capabilityContext = undefined;
 			initializationError = error instanceof Error ? error.message : String(error);
-			pi.events.emit("research:boundary", "🔒 boundary failed closed");
+			pi.events?.emit("research:boundary", "🔒 boundary failed closed");
 			ctx.ui.setStatus("boundary", ctx.ui.theme.fg("error", "🔒 boundary failed closed"));
 			ctx.ui.notify(`Research Pi project boundary failed to initialize: ${initializationError}`, "error");
 		}
@@ -717,6 +843,7 @@ export default function projectBoundaryExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		resetSessionPolicyCache();
 		await sandboxUpdate.catch(() => undefined);
 		await SandboxManager.reset().catch(() => undefined);
 		sandboxAccess = undefined;

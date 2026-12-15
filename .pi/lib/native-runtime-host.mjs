@@ -86,21 +86,50 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
     if (options?.fromSignal) return close();
     mode.shutdownRequested = false; mode.isShuttingDown = false; desktop?.detach();
   };
+  const trackedSockets = new WeakSet();
+  const activeInputSockets = new Set();
+  const recordInputSocket = socket => {
+    if (!socket || socket.destroyed || socket.observer) return;
+    activeInputSockets.delete(socket);
+    activeInputSockets.add(socket);
+    inputSocket = socket;
+    if (!trackedSockets.has(socket)) {
+      trackedSockets.add(socket);
+      socket.once('close', () => {
+        activeInputSockets.delete(socket);
+        if (inputSocket === socket) {
+          const remaining = [...activeInputSockets].filter(s => !s.destroyed && !s.observer);
+          inputSocket = remaining.at(-1);
+        }
+      });
+    }
+  };
+  const currentActionSocket = () => {
+    if (inputSocket && !inputSocket.destroyed && !inputSocket.observer) return inputSocket;
+    const remaining = [...activeInputSockets].filter(s => !s.destroyed && !s.observer);
+    inputSocket = remaining.at(-1);
+    return inputSocket ?? desktop?.activeClient?.();
+  };
   desktop = await createDesktopTerminal({path:terminalSocket,instance,
-    terminal:{write:(data,socket)=>{inputSocket=socket;terminal.input(data)},resize:(c,r)=>terminal.resize(c,r),capabilities:({kitty})=>{terminal.kittyProtocolActive=kitty},snapshot:()=>terminal.snapshot()},onObserversChanged:setObserved,state,stop:()=>void close()});
-  terminal.requestAction = (action, params) => desktop.requestAction(inputSocket, action, params);
+    terminal:{
+      write:(data,socket)=>{recordInputSocket(socket);terminal.input(data)},
+      resize:(c,r,socket)=>{if(socket)recordInputSocket(socket);terminal.resize(c,r)},
+      capabilities:({kitty},socket)=>{if(socket)recordInputSocket(socket);terminal.kittyProtocolActive=kitty},
+      snapshot:(socket)=>{if(socket)recordInputSocket(socket);return terminal.snapshot()},
+    },onObserversChanged:setObserved,state,stop:()=>void close()});
+  terminal.requestAction = (action, params) => desktop.requestAction(currentActionSocket(), action, params);
   terminal.captureActionClient = () => {
-    const socket = inputSocket;
+    const socket = currentActionSocket();
     return (action, params) => desktop.requestAction(socket, action, params);
   };
   const externalEdit = async (editor, command) => {
     const epoch = runtime.session.sessionId, revision = editor.getText();
-    try { const result = await desktop.requestAction(inputSocket, 'external-editor', { command, content: editor.getExpandedText?.() ?? revision });
+    try { const result = await desktop.requestAction(currentActionSocket(), 'external-editor', { command, content: editor.getExpandedText?.() ?? revision });
       if (result?.status === 'complete' && epoch === runtime.session.sessionId && editor.getText() === revision) editor.setText(result.content);
     } catch(error) { mode.showError(error.message); } finally { mode.ui.requestRender(true); }
   };
   mode.handleOpenExternalEditor = () => externalEdit(mode.editor, mode.settingsManager.getExternalEditorCommand());
-  mode.handleCtrlZ = () => { void desktop.requestAction(inputSocket,'suspend').catch(e=>mode.showError(e.message)); };
+  mode.handleCtrlZ = () => { void desktop.requestAction(currentActionSocket(),'suspend').catch(e=>mode.showError(e.message)); };
   const showEditor = mode.showExtensionEditor.bind(mode);
   mode.showExtensionEditor = (...args) => { const pending = showEditor(...args), view = mode.extensionEditor; if (view) view.handleOpenExternalEditor = () => externalEdit(view.editor, view.externalEditorCommand); return pending; };
   await chmod(terminalSocket,0o600);
@@ -113,10 +142,20 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
   if (runtime.startupResume) void mode.defaultEditor.onSubmit("/resume");
   async function close() {
     if (closing) return; closing = true;
-    releaseWebTree();
-    mode.shutdown = nativeShutdown; mode.stop();
-    await runtime.dispose(); await disposeAllSubagentRegistries(); await disposeAllRunSupervisors(); await desktop.close(); terminal.dispose();
-    await unlink(terminalSocket).catch(e=>{if(e.code!=='ENOENT')throw e});await onShutdown();
+    const errors = [];
+    const runStep = async fn => { try { await fn(); } catch (error) { errors.push(error); } };
+    await runStep(() => releaseWebTree());
+    await runStep(() => { mode.shutdown = nativeShutdown; mode.stop(); });
+    await runStep(() => runtime.dispose());
+    await runStep(() => disposeAllSubagentRegistries());
+    await runStep(() => disposeAllRunSupervisors());
+    await runStep(() => desktop?.close());
+    await runStep(() => terminal.dispose());
+    await runStep(() => unlink(terminalSocket).catch(e => { if (e?.code !== 'ENOENT') throw e; }));
+    await runStep(() => onShutdown());
+    if (errors.length) {
+      console.error('Native Runtime close error: ' + errors.map(e => e?.message ?? String(e)).join('; '));
+    }
   }
   return {runtime,mode,terminal,state,close,run,get observed(){return observed},get observers(){return observerCount},
     canHibernate: () => !closing && observerCount === 0 && runtime.session.isIdle && !runtime.session.isCompacting

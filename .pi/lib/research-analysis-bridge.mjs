@@ -33,7 +33,7 @@ async function readAnalysisProjectView(cwd, options = {}) {
 	const [snapshot, git, experiments] = await Promise.all([
 		readRuntimeSnapshot(runtime),
 		getGitSnapshot(cwd),
-		readRecentExperiments(join(cwd, ".pi", "research", "experiments.jsonl")),
+		readRecentExperiments(join(runtime.workspaceRoot, ".pi", "research", "experiments.jsonl")),
 	]);
 	return buildProjectView({ runtime, snapshot, git, experiments });
 }

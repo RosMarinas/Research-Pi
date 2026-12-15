@@ -82,8 +82,11 @@ export function mountFeedNav(scroll, feed, signal, onResize) {
   mailButton.onclick = () => openIndex(true);
   let frame = 0,
     timer = 0,
-    signature = "";
+    timerDelay = 0,
+    lastNavTop = null,
+    lastNavHeight = null;
   const itemTypes = new WeakMap();
+  const markerNodes = new Map();
   const labels = {
     user: "User message",
     error: "Error",
@@ -91,6 +94,7 @@ export function mountFeedNav(scroll, feed, signal, onResize) {
   };
 
   function classify(item) {
+    if (item.id === "stream") return "";
     if (itemTypes.has(item)) return itemTypes.get(item);
     const type = item.classList.contains("mine")
       ? "user"
@@ -104,88 +108,176 @@ export function mountFeedNav(scroll, feed, signal, onResize) {
     return type;
   }
 
+  function isInsideStream(node) {
+    const target = node?.nodeType === 1 ? node : node?.parentElement;
+    return Boolean(target?.closest?.("#stream"));
+  }
+
+  function isStreaming() {
+    const streamEl = feed.getRootNode?.()?.getElementById?.("stream");
+    return Boolean(streamEl && feed.contains(streamEl));
+  }
+
   function paint() {
     frame = 0;
+    // Phase 1: perform all geometry reads before any style or DOM writes.
     const height = scroll.scrollHeight,
       clientHeight = scroll.clientHeight,
+      scrollTop = scroll.scrollTop,
       feedTop = feed.offsetTop,
-      feedParent = feed.offsetParent;
-    let rectTop = 0,
-      hostTop = 0;
-    if (scroll.offsetParent === scroll.parentElement) {
-      nav.style.top = scroll.offsetTop + "px";
+      feedParent = feed.offsetParent,
+      sameOffsetParent = scroll.offsetParent === scroll.parentElement;
+    let navTopPx,
+      rectTop = 0,
+      hasRectTop = false;
+    if (sameOffsetParent) {
+      navTopPx = scroll.offsetTop;
     } else {
       const rect = scroll.getBoundingClientRect(),
         host = scroll.parentElement.getBoundingClientRect();
-      nav.style.top = rect.top - host.top + "px";
+      navTopPx = rect.top - host.top;
       rectTop = rect.top;
-      hostTop = host.top;
+      hasRectTop = true;
     }
-    nav.style.height = clientHeight + "px";
-    const mailCount = feed.querySelectorAll(":scope > [data-communication]").length;
-    mailButton.hidden = !mailCount;
-    const mailLabel = mailCount + (mailCount === 1 ? " message" : " messages");
-    if (mailButton.textContent !== mailLabel) iconLabel(mailButton, "message", mailLabel);
-    const count = feed.querySelectorAll(":scope > article.mine").length;
-    turnsButton.hidden = count < 2;
-    const label = count + " turns";
-    if (turnsButton.textContent !== label) iconLabel(turnsButton, "turns", label);
-    if (height <= clientHeight + 32) {
-      nav.hidden = true;
-      return;
-    }
+    const showNav = height > clientHeight + 32;
+    let mailCount = 0;
+    let turnsCount = 0;
     const marks = [];
     for (const item of feed.children) {
+      if (item.hasAttribute("data-communication")) mailCount++;
+      if (item.tagName === "ARTICLE" && item.classList.contains("mine")) turnsCount++;
+      if (!showNav) continue;
       const type = classify(item);
       if (!type) continue;
       let offsetY;
       if (item.offsetParent === feedParent) {
         offsetY = item.offsetTop - feedTop;
       } else {
-        if (!rectTop && !hostTop) rectTop = scroll.getBoundingClientRect().top;
-        offsetY = item.getBoundingClientRect().top - rectTop + scroll.scrollTop;
+        if (!hasRectTop) {
+          rectTop = scroll.getBoundingClientRect().top;
+          hasRectTop = true;
+        }
+        offsetY = item.getBoundingClientRect().top - rectTop + scrollTop;
       }
-      const position = Math.min(99, Math.max(0, (100 * offsetY) / height));
-      marks.push([item.id, position.toFixed(2), type]);
+      const raw = Math.min(99, Math.max(0, (100 * offsetY) / height));
+      const quantized = Math.round(raw * 2) / 2; // 0.5% steps
+      marks.push([item.id, quantized, type]);
     }
-    nav.hidden = !marks.length;
-    const key = JSON.stringify(marks);
-    if (key === signature) return;
-    signature = key;
-    nav.replaceChildren(
-      ...marks.map(([id, y, type]) => {
+
+    // Phase 2: apply all style and DOM writes.
+    if (lastNavTop !== navTopPx) {
+      lastNavTop = navTopPx;
+      nav.style.top = navTopPx + "px";
+    }
+    if (lastNavHeight !== clientHeight) {
+      lastNavHeight = clientHeight;
+      nav.style.height = clientHeight + "px";
+    }
+    mailButton.hidden = !mailCount;
+    const mailLabel = mailCount + (mailCount === 1 ? " message" : " messages");
+    if (mailButton.textContent !== mailLabel) iconLabel(mailButton, "message", mailLabel);
+    turnsButton.hidden = turnsCount < 2;
+    const label = turnsCount + " turns";
+    if (turnsButton.textContent !== label) iconLabel(turnsButton, "turns", label);
+    if (!showNav || !marks.length) {
+      nav.hidden = true;
+      return;
+    }
+    nav.hidden = false;
+    const seen = new Set();
+    const ordered = [];
+    for (let i = 0; i < marks.length; i++) {
+      const [id, y, type] = marks[i];
+      let key = id || "__anon:" + i;
+      while (seen.has(key)) key += "~";
+      seen.add(key);
+      let entry = markerNodes.get(key);
+      if (!entry) {
         const b = document.createElement("button");
         b.title = b.ariaLabel = labels[type] || type;
         b.dataset.type = type;
+        b.dataset.target = id;
         b.style.top = y + "%";
         b.onclick = () =>
           feed
             .getRootNode()
-            .getElementById(id)
+            .getElementById(b.dataset.target)
             ?.scrollIntoView({ block: "center" });
-        return b;
-      }),
-    );
+        entry = { button: b, top: y, type };
+        markerNodes.set(key, entry);
+      } else {
+        if (entry.type !== type) {
+          entry.type = type;
+          entry.button.dataset.type = type;
+          entry.button.title = entry.button.ariaLabel = labels[type] || type;
+        }
+        if (entry.top !== y) {
+          entry.top = y;
+          entry.button.style.top = y + "%";
+        }
+        if (entry.button.dataset.target !== id) entry.button.dataset.target = id;
+      }
+      ordered.push(entry);
+    }
+    for (const [key, entry] of markerNodes) {
+      if (!seen.has(key)) {
+        entry.button.remove();
+        markerNodes.delete(key);
+      }
+    }
+    let cursor = nav.firstChild;
+    for (const entry of ordered) {
+      if (entry.button === cursor) {
+        cursor = cursor.nextSibling;
+      } else {
+        nav.insertBefore(entry.button, cursor);
+      }
+    }
   }
-  const schedule = () => {
-    if (timer || frame) return;
+  const schedule = (delay = 180) => {
+    if (frame) return;
+    if (timer) {
+      if (delay >= timerDelay) return;
+      clearTimeout(timer);
+    }
+    timerDelay = delay;
     timer = setTimeout(() => {
       timer = 0;
+      timerDelay = 0;
       frame = requestAnimationFrame(paint);
-    }, 180);
+    }, delay);
   };
   const files = new MutationObserver((mutations) => {
+    let relevant = false;
     for (const m of mutations) {
+      if (isInsideStream(m.target)) continue;
       if (m.type === "childList") {
-        for (const n of m.addedNodes) {
-          if (n.nodeType === 1) itemTypes.delete(n);
+        if (m.target === feed) {
+          for (const n of m.addedNodes) {
+            if (n.nodeType === 1 && n.id !== "stream") {
+              itemTypes.delete(n);
+              relevant = true;
+            }
+          }
+          for (const n of m.removedNodes) {
+            if (n.nodeType === 1 && n.id !== "stream") relevant = true;
+          }
+        } else {
+          const item = m.target.closest?.("#feed > *");
+          if (item && item.id !== "stream") {
+            itemTypes.delete(item);
+            relevant = true;
+          }
         }
       } else if (m.target?.nodeType === 1) {
         const item = m.target.closest?.("#feed > *");
-        if (item) itemTypes.delete(item);
+        if (item && item.id !== "stream") {
+          itemTypes.delete(item);
+          relevant = true;
+        }
       }
     }
-    schedule();
+    if (relevant) schedule(180);
   });
   files.observe(feed, {
     childList: true,
@@ -193,9 +285,10 @@ export function mountFeedNav(scroll, feed, signal, onResize) {
     attributes: true,
     attributeFilter: ["data-project-file", "data-file-chip", "data-phase"],
   });
-  const observer = new ResizeObserver(entries => {
-    if (entries.some(entry => entry.target === scroll)) onResize();
-    schedule();
+  const observer = new ResizeObserver((entries) => {
+    const scrollResized = entries.some((entry) => entry.target === scroll);
+    if (scrollResized) onResize();
+    schedule(!scrollResized && isStreaming() ? 1000 : 180);
   });
   observer.observe(scroll);
   observer.observe(feed);
@@ -206,11 +299,12 @@ export function mountFeedNav(scroll, feed, signal, onResize) {
       observer.disconnect();
       clearTimeout(timer);
       cancelAnimationFrame(frame);
+      markerNodes.clear();
       nav.remove();
       indexes.remove();
       dialog.remove();
     },
     { once: true },
   );
-  return schedule;
+  return () => schedule(180);
 }

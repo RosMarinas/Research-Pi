@@ -1,8 +1,10 @@
 import { runtimeMessageContextText } from "./research-context.mjs";
+import { isRespondableRuntimeAsk } from "./research-runtime.mjs";
 import { messageWorkstreamId, normalizeWorkstreamId } from "./research-workstreams.mjs";
 import { formatLeaderMailboxDigest } from "./subagent-message.mjs";
 
 const WAKING_TYPES = new Set(["ask", "result", "steer"]);
+const TERMINAL_ACTION_STATES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
 
 /**
  * Classify a Leader mailbox message as "waking" or "passive".
@@ -63,6 +65,33 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 		uniqueMessages.push(message);
 	}
 
+	const actorById = new Map(
+		(Array.isArray(options.actors) ? options.actors : [])
+			.filter((actor) => actor?.id)
+			.map((actor) => [actor.id, actor]),
+	);
+	const actionById = new Map();
+	const latestActionByJobId = new Map();
+	for (const action of Array.isArray(options.actions) ? options.actions : []) {
+		if (!action?.id) continue;
+		actionById.set(action.id, action);
+		const externalId = String(action.externalId ?? "").trim();
+		if (externalId) latestActionByJobId.set(externalId, action);
+	}
+	const isRetiredAsk = (message) => (
+		message?.type === "ask" && Boolean(actorById.get(message.from)?.retiredAt)
+	);
+	const isTerminalActionAsk = (message) => {
+		if (message?.type !== "ask" || !actionById.size) return false;
+		const actionId = String(message.metadata?.actionId ?? "").trim();
+		const relatesTo = String(message.relatesTo ?? "").trim();
+		const jobId = String(message.metadata?.jobId ?? "").trim();
+		const matched = (actionId ? actionById.get(actionId) : undefined)
+			?? (relatesTo ? actionById.get(relatesTo) : undefined)
+			?? (jobId ? (latestActionByJobId.get(jobId) ?? actionById.get(`action:${jobId}`)) : undefined);
+		return Boolean(matched && TERMINAL_ACTION_STATES.has(matched.status));
+	};
+
 	const activeWorkstreamId = options.activeWorkstreamId
 		? normalizeWorkstreamId(options.activeWorkstreamId, null)
 		: null;
@@ -71,7 +100,7 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 	const deferredOtherWorkstreamMessages = [];
 	for (const message of uniqueMessages) {
 		const msgWorkstreamId = messageWorkstreamId(message);
-		const isBlockingAsk = message.type === "ask" && Boolean(String(message.metadata?.requestId ?? "").trim());
+		const isBlockingAsk = isRespondableRuntimeAsk(message) && !isRetiredAsk(message) && !isTerminalActionAsk(message);
 		if (
 			activeWorkstreamId
 			&& !includeOtherWorkstreams
@@ -87,12 +116,18 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 
 	const latestTerminalIndexByJob = new Map();
 	const latestTerminalIndexByActor = new Map();
+	const latestTerminalIndexByActorJob = new Map();
 
 	for (const [index, message] of messages.entries()) {
 		if (message?.type !== "result") continue;
+		const status = message.metadata?.status;
+		if (status && !TERMINAL_ACTION_STATES.has(status)) continue;
 		if (message.from) latestTerminalIndexByActor.set(message.from, index);
 		const jobId = String(message?.metadata?.jobId ?? "").trim();
-		if (jobId) latestTerminalIndexByJob.set(jobId, index);
+		if (jobId) {
+			latestTerminalIndexByJob.set(jobId, index);
+			if (message.from) latestTerminalIndexByActorJob.set(`${message.from}\0${jobId}`, index);
+		}
 	}
 
 	const superseded = [];
@@ -101,6 +136,16 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 	for (const [index, message] of messages.entries()) {
 		if (!message?.id) continue;
 		const jobId = String(message?.metadata?.jobId ?? "").trim();
+		if (isRetiredAsk(message)) {
+			superseded.push({ message, reason: "actor_retired" });
+			supersededIds.add(message.id);
+			continue;
+		}
+		if (isTerminalActionAsk(message)) {
+			superseded.push({ message, reason: "action_terminal" });
+			supersededIds.add(message.id);
+			continue;
+		}
 		if (isSuppressibleNotify(message)) {
 			const latestResultIdx = message.from ? latestTerminalIndexByActor.get(message.from) : undefined;
 			const latestJobResultIdx = jobId ? latestTerminalIndexByJob.get(jobId) : undefined;
@@ -108,6 +153,50 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 			const hasLaterJobResult = latestJobResultIdx !== undefined && index < latestJobResultIdx;
 			if (hasLaterActorResult || hasLaterJobResult) {
 				superseded.push({ message, reason: "superseded_by_terminal_result" });
+				supersededIds.add(message.id);
+			}
+			continue;
+		}
+		if (message.type === "ask") {
+			let hasLaterTerminal = false;
+			if (jobId) {
+				const latestActorJobIdx = message.from ? latestTerminalIndexByActorJob.get(`${message.from}\0${jobId}`) : undefined;
+				const latestJobIdx = latestTerminalIndexByJob.get(jobId);
+				hasLaterTerminal = (latestActorJobIdx !== undefined && index < latestActorJobIdx)
+					|| (latestJobIdx !== undefined && index < latestJobIdx);
+			} else if (message.from && String(message.metadata?.requestId ?? "").trim()) {
+				const latestActorIdx = latestTerminalIndexByActor.get(message.from);
+				hasLaterTerminal = latestActorIdx !== undefined && index < latestActorIdx;
+			}
+			if (hasLaterTerminal) {
+				superseded.push({ message, reason: "superseded_by_terminal_result" });
+				supersededIds.add(message.id);
+			}
+		}
+	}
+
+	// Deduplicate multiple surviving open ask messages per (from, jobId) (or per from when jobId absent and requestId present), keeping only the latest.
+	const askDedupeKey = (message) => {
+		if (message?.type !== "ask" || !message.from) return null;
+		const jobId = String(message.metadata?.jobId ?? "").trim();
+		if (jobId) return `job:${message.from}\0${jobId}`;
+		const requestId = String(message.metadata?.requestId ?? "").trim();
+		if (requestId) return `req:${message.from}`;
+		return null;
+	};
+	const latestAskIndexByKey = new Map();
+	for (const [index, message] of messages.entries()) {
+		if (!message?.id || supersededIds.has(message.id)) continue;
+		const key = askDedupeKey(message);
+		if (key) latestAskIndexByKey.set(key, index);
+	}
+	for (const [index, message] of messages.entries()) {
+		if (!message?.id || supersededIds.has(message.id)) continue;
+		const key = askDedupeKey(message);
+		if (key) {
+			const latestIdx = latestAskIndexByKey.get(key);
+			if (latestIdx !== undefined && index < latestIdx) {
+				superseded.push({ message, reason: "request_replaced" });
 				supersededIds.add(message.id);
 			}
 		}
@@ -147,13 +236,19 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 	const deliverableMessages = wakeOnly && !shouldWake ? [] : remaining;
 	const deferredPassiveMessages = wakeOnly && !shouldWake ? passiveMessages : [];
 	const triggerTurn = deliverableMessages.length > 0 && shouldWake && options.triggerTurn !== false;
+	const framingMode = options.framingMode === "background" ? "background" : "wake";
+	const background = framingMode === "background";
 
 	let delivery = null;
 	if (deliverableMessages.length === 1) {
 		const single = deliverableMessages[0];
+		const baseContent = runtimeMessageContextText(single);
+		const content = background
+			? `${baseContent}\n\nBackground mailbox update attached for awareness; prioritize the user's current request unless a live blocking request requires action.`
+			: baseContent;
 		delivery = {
 			mode: "single",
-			content: runtimeMessageContextText(single),
+			content,
 			messageIds: [single.id],
 			details: {
 				messageId: single.id,
@@ -163,9 +258,11 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 				requestId: single.metadata?.requestId ?? null,
 				jobId: single.metadata?.jobId ?? null,
 				backend: single.metadata?.backend ?? null,
+				respondable: typeof single.metadata?.respondable === "boolean" ? single.metadata.respondable : null,
 				status: single.metadata?.status ?? single.status ?? null,
 				requestKind: single.metadata?.requestKind ?? null,
 				secret: single.metadata?.secret === true,
+				framingMode,
 				transient: true,
 			},
 		};
@@ -177,6 +274,7 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 			content: formatLeaderMailboxDigest(deliverableMessages, {
 				actors: options.actors,
 				currentSessionId: options.currentSessionId ?? options.sessionId,
+				background,
 			}),
 			messageIds: ids,
 			details: {
@@ -187,7 +285,8 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 				count: deliverableMessages.length,
 				wakingCount: wakingMessages.length,
 				passiveCount: passiveMessages.length,
-				hasBlockingAsk: deliverableMessages.some((message) => message.type === "ask" && Boolean(message.metadata?.requestId)),
+				hasBlockingAsk: deliverableMessages.some((message) => isRespondableRuntimeAsk(message)),
+				framingMode,
 				transient: true,
 			},
 		};

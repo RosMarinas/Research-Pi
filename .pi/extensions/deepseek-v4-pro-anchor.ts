@@ -181,7 +181,8 @@ export function rewriteDeepSeekV4ProPayload(payload: unknown, phase: "bootstrap"
 
 function restoreState(ctx: ExtensionContext): AnchorState | undefined {
 	let latest: AnchorState | undefined;
-	for (const entry of ctx.sessionManager.getEntries()) {
+	const entries = ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries();
+	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== ENTRY_KIND) continue;
 		const data = entry.data as Partial<AnchorState> | undefined;
 		if (data?.version === 1 && ["off", "bootstrap", "promoted"].includes(String(data.phase))) latest = data as AnchorState;
@@ -190,7 +191,8 @@ function restoreState(ctx: ExtensionContext): AnchorState | undefined {
 }
 
 function isFreshSession(ctx: ExtensionContext): boolean {
-	return !ctx.sessionManager.getEntries().some((entry) => entry.type === "message" && entry.message.role === "assistant");
+	const entries = ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries();
+	return !entries.some((entry) => entry.type === "message" && entry.message.role === "assistant");
 }
 
 function isTarget(ctx: ExtensionContext): boolean {
@@ -322,16 +324,22 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("message_end", (event, ctx) => {
-		if (event.message.role !== "assistant" || phase !== "bootstrap") return;
-		const { usage, stopReason } = event.message;
-		const reasoning = event.message.content
-			.filter((block) => block.type === "thinking")
-			.map((block) => block.thinking)
+		if (event.message?.role !== "assistant" || phase !== "bootstrap") return;
+		const stopReason = event.message.stopReason;
+		if (stopReason === "error" || stopReason === "aborted") return;
+		const usage = event.message.usage ?? { input: 0, output: 0, cacheRead: 0 };
+		const content = Array.isArray(event.message.content) ? event.message.content : [];
+		const reasoning = content
+			.filter((block: any) => block?.type === "thinking" && typeof block.thinking === "string")
+			.map((block: any) => block.thinking)
 			.join("\n");
 		const trajectory = classifyTrajectory(reasoning);
 		if (latestAudit) latestAudit.trajectory = trajectory;
-		const cacheRatio = usage.input > 0 ? Math.round((usage.cacheRead / usage.input) * 100) : 0;
-		if (ctx.hasUI) ctx.ui.notify(`V4 Pro anchor result: trajectory=${trajectory} · stop=${stopReason} · input=${usage.input} · output=${usage.output} · cache=${cacheRatio}% (fingerprint, not ability evidence).`, "info");
+		const inputTokens = Number(usage.input ?? 0);
+		const cacheReadTokens = Number(usage.cacheRead ?? 0);
+		const totalPromptTokens = inputTokens + cacheReadTokens;
+		const cacheRatio = totalPromptTokens > 0 ? Math.round((cacheReadTokens / totalPromptTokens) * 100) : 0;
+		if (ctx.hasUI) ctx.ui.notify(`V4 Pro anchor result: trajectory=${trajectory} · stop=${stopReason} · input=${inputTokens} · output=${Number(usage.output ?? 0)} · cache=${cacheRatio}% (fingerprint, not ability evidence).`, "info");
 		promote(ctx, "first-assistant-message");
 	});
 

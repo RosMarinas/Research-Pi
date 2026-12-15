@@ -1,3 +1,23 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { open } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { createGunzip } from "node:zlib";
+
+// The supervisor file is shared by all projects and also contains private probe
+// settings. Only send the current worktree's active schedules and display fields.
+export function activeWatches(watches, scope, cwd) {
+  const due = w => w.at || w.deadlineAt ? Date.parse(w.at || w.deadlineAt) : Infinity;
+  return watches.filter(w =>
+    w.status === "watching" &&
+    (!w.projectKey || w.projectKey === scope.projectKey) &&
+    (w.branchId ?? null) === (scope.branchId ?? null) &&
+    (w.workspaceKey ? w.workspaceKey === scope.workspaceKey : w.cwd === cwd)
+  ).map(({ kind, label, ownerActorId, createdAt, at, everyMs, deadlineAt }) => ({
+    kind, label, ownerActorId, createdAt, at, everyMs, deadlineAt,
+  })).sort((a, b) => due(a) - due(b) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
+}
+
 // Project ledgers can contain several worktrees. Use the same Actor ownership
 // and latest-action rules as the Host watch client.
 export function runtimeRows(
@@ -113,6 +133,279 @@ export function experimentHistory(snapshot, scope, localRecords, cwd) {
   );
 }
 
+const ACTION_HISTORY_LIMIT = 80;
+const ACTION_HISTORY_MAX_CURSORS = 16;
+const ACTION_HISTORY_MAX_ORPHANS = 160;
+const actionHistoryCursors = new Map();
+const actionHistoryInFlight = new Map();
+
+function createActionCursor(ino, mtimeMs = 0) {
+  return {
+    ino,
+    mtimeMs,
+    byteOffset: 0,
+    archived: false,
+    lastStatusByAction: new Map(),
+    ownerByAction: new Map(),
+    transitionsByActor: new Map(),
+    orphanTransitions: [],
+  };
+}
+
+function recordActionTransition(cursor, event) {
+  if (event?.type !== "action.upsert") return;
+  const { id, actorId, status } = event.data || {};
+  if (!id) return;
+  if (actorId) cursor.ownerByAction.set(id, actorId);
+  if (!status || cursor.lastStatusByAction.get(id) === status) return;
+  cursor.lastStatusByAction.set(id, status);
+  const owner = actorId || cursor.ownerByAction.get(id) || null;
+  const record = { id, actorId: owner, status, at: event.at };
+  if (owner) {
+    let list = cursor.transitionsByActor.get(owner);
+    if (!list) {
+      list = [];
+      cursor.transitionsByActor.set(owner, list);
+    }
+    list.push(record);
+    if (list.length > ACTION_HISTORY_LIMIT * 2) {
+      cursor.transitionsByActor.set(owner, list.slice(-ACTION_HISTORY_LIMIT));
+    }
+  } else {
+    cursor.orphanTransitions.push(record);
+    if (cursor.orphanTransitions.length > ACTION_HISTORY_MAX_ORPHANS * 2) {
+      cursor.orphanTransitions = cursor.orphanTransitions.slice(-ACTION_HISTORY_MAX_ORPHANS);
+    }
+  }
+}
+
+async function scanActionLines(stream, onLine) {
+  let parts = [];
+  let len = 0;
+  let bytesThroughNewline = 0;
+  for await (const raw of stream) {
+    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    let start = 0;
+    for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
+      const slice = chunk.subarray(start, end);
+      let line;
+      if (parts.length === 0) {
+        line = slice.toString("utf8");
+        bytesThroughNewline += slice.length + 1;
+      } else {
+        parts.push(slice);
+        len += slice.length;
+        line = Buffer.concat(parts, len).toString("utf8");
+        bytesThroughNewline += len + 1;
+        parts = [];
+        len = 0;
+      }
+      await onLine(line);
+      start = end + 1;
+    }
+    if (start < chunk.length) {
+      const tail = chunk.subarray(start);
+      parts.push(tail);
+      len += tail.length;
+    }
+  }
+  const trailing = len > 0 ? Buffer.concat(parts, len).toString("utf8") : "";
+  return { bytesThroughNewline, trailing };
+}
+
+async function scanArchivedLedger(scope, descriptor, cursor) {
+  const data = descriptor.data;
+  if (
+    descriptor.projectKey !== scope.projectKey ||
+    descriptor.branchId !== scope.branchId ||
+    !/^events-[a-f0-9-]+\.jsonl\.gz$/.test(data?.file ?? "")
+  ) {
+    throw new Error("Invalid archived research ledger reference");
+  }
+  const archivePath = join(dirname(scope.ledgerPath), data.file);
+  const hash = createHash("sha256");
+  let uncompressedBytes = 0;
+  const gunzip = createGunzip();
+  const source = createReadStream(archivePath);
+  source.on("data", (chunk) => hash.update(chunk));
+  source.on("error", (err) => gunzip.destroy(err));
+  source.pipe(gunzip);
+  async function* meteredGunzip() {
+    for await (const chunk of gunzip) {
+      uncompressedBytes += chunk.length;
+      yield chunk;
+    }
+  }
+  const { trailing } = await scanActionLines(meteredGunzip(), (line) => {
+    if (!line || !line.includes('"action.upsert"')) return;
+    try {
+      recordActionTransition(cursor, JSON.parse(line));
+    } catch {}
+  });
+  if (trailing && trailing.includes('"action.upsert"')) {
+    try {
+      recordActionTransition(cursor, JSON.parse(trailing));
+    } catch {}
+  }
+  if (hash.digest("hex") !== data.sha256) {
+    throw new Error("Archived research ledger checksum mismatch");
+  }
+  if (uncompressedBytes !== data.uncompressedBytes) {
+    throw new Error("Archived research ledger size mismatch");
+  }
+}
+
+function buildActionHistoryView(cursor, extraEvents = []) {
+  const transitions = [];
+  for (const list of cursor.transitionsByActor.values()) {
+    const start = list.length > ACTION_HISTORY_LIMIT ? list.length - ACTION_HISTORY_LIMIT : 0;
+    for (let i = start; i < list.length; i++) transitions.push(list[i]);
+  }
+  if (cursor.orphanTransitions.length) {
+    const start =
+      cursor.orphanTransitions.length > ACTION_HISTORY_MAX_ORPHANS
+        ? cursor.orphanTransitions.length - ACTION_HISTORY_MAX_ORPHANS
+        : 0;
+    for (let i = start; i < cursor.orphanTransitions.length; i++) {
+      transitions.push(cursor.orphanTransitions[i]);
+    }
+  }
+  if (!extraEvents.length) {
+    return {
+      actionHistory: true,
+      seenActionIds: cursor.lastStatusByAction,
+      transitions,
+    };
+  }
+  const seenActionIds = new Set(cursor.lastStatusByAction.keys());
+  const tempLast = new Map(cursor.lastStatusByAction);
+  for (const event of extraEvents) {
+    if (event?.type !== "action.upsert") continue;
+    const { id, actorId, status } = event.data || {};
+    if (!id || !status || tempLast.get(id) === status) continue;
+    tempLast.set(id, status);
+    seenActionIds.add(id);
+    transitions.push({
+      id,
+      actorId: actorId || cursor.ownerByAction.get(id) || null,
+      status,
+      at: event.at,
+    });
+  }
+  return { actionHistory: true, seenActionIds, transitions };
+}
+
+export async function readRuntimeActionHistory(scope) {
+  const ledgerPath = scope?.ledgerPath;
+  if (!ledgerPath) {
+    return { actionHistory: true, seenActionIds: new Set(), transitions: [] };
+  }
+  const existingTask = actionHistoryInFlight.get(ledgerPath);
+  if (existingTask) return await existingTask;
+
+  const task = (async () => {
+    let handle;
+    try {
+      handle = await open(ledgerPath, "r");
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        actionHistoryCursors.delete(ledgerPath);
+        return { actionHistory: true, seenActionIds: new Set(), transitions: [] };
+      }
+      throw error;
+    }
+    try {
+      const info = await handle.stat();
+      let cursor = actionHistoryCursors.get(ledgerPath);
+      const canAdvance =
+        cursor &&
+        cursor.ino === info.ino &&
+        (info.size > cursor.byteOffset ||
+          (info.size === cursor.byteOffset && info.mtimeMs === cursor.mtimeMs));
+      if (!canAdvance) {
+        cursor = createActionCursor(info.ino, info.mtimeMs);
+      } else {
+        cursor.mtimeMs = info.mtimeMs;
+        // Refresh LRU position
+        actionHistoryCursors.delete(ledgerPath);
+        actionHistoryCursors.set(ledgerPath, cursor);
+      }
+
+      const extraEvents = [];
+      if (info.size > cursor.byteOffset) {
+        const fromStart = cursor.byteOffset === 0;
+        let lineIndex = 0;
+        const stream = handle.createReadStream({
+          start: cursor.byteOffset,
+          autoClose: false,
+        });
+        const { bytesThroughNewline, trailing } = await scanActionLines(
+          stream,
+          async (line) => {
+            const idx = lineIndex++;
+            if (!line) return;
+            if (fromStart && idx === 0 && line.includes('"branch.archive.storage"')) {
+              try {
+                const first = JSON.parse(line);
+                if (first?.type === "branch.archive.storage") {
+                  cursor.archived = true;
+                  await scanArchivedLedger(scope, first, cursor);
+                  return;
+                }
+              } catch (error) {
+                if (/Archived research ledger|Invalid archived/.test(error?.message || "")) {
+                  throw error;
+                }
+              }
+            }
+            if (!line.includes('"action.upsert"')) return;
+            try {
+              recordActionTransition(cursor, JSON.parse(line));
+            } catch {}
+          },
+        );
+        cursor.byteOffset += bytesThroughNewline;
+        if (trailing) {
+          if (fromStart && lineIndex === 0 && trailing.includes('"branch.archive.storage"')) {
+            try {
+              const first = JSON.parse(trailing);
+              if (first?.type === "branch.archive.storage") {
+                cursor.archived = true;
+                await scanArchivedLedger(scope, first, cursor);
+              }
+            } catch (error) {
+              if (/Archived research ledger|Invalid archived/.test(error?.message || "")) {
+                throw error;
+              }
+            }
+          } else if (trailing.includes('"action.upsert"')) {
+            try {
+              extraEvents.push(JSON.parse(trailing));
+            } catch {}
+          }
+        }
+      }
+
+      if (!canAdvance) {
+        actionHistoryCursors.set(ledgerPath, cursor);
+        while (actionHistoryCursors.size > ACTION_HISTORY_MAX_CURSORS) {
+          actionHistoryCursors.delete(actionHistoryCursors.keys().next().value);
+        }
+      }
+      return buildActionHistoryView(cursor, extraEvents);
+    } finally {
+      await handle.close();
+    }
+  })().finally(() => {
+    if (actionHistoryInFlight.get(ledgerPath) === task) {
+      actionHistoryInFlight.delete(ledgerPath);
+    }
+  });
+
+  actionHistoryInFlight.set(ledgerPath, task);
+  return await task;
+}
+
 export function actorTimeline(snapshot, workspaceKey, api, ledger = []) {
   const lanes = new Map(
     snapshot.actors
@@ -128,17 +421,26 @@ export function actorTimeline(snapshot, workspaceKey, api, ledger = []) {
     if (Number.isFinite(Date.parse(at)))
       lanes.get(id)?.events.push({ at, label });
   }
-  const seenActions = new Map(),
-    owners = new Map(snapshot.actions.map((a) => [a.id, a.actorId]));
-  for (const event of ledger) {
-    if (event.type !== "action.upsert") continue;
-    const { id, actorId, status } = event.data || {};
-    if (!status || seenActions.get(id) === status) continue;
-    seenActions.set(id, status);
-    add(actorId || owners.get(id), event.at, status);
+  const owners = new Map(snapshot.actions.map((a) => [a.id, a.actorId]));
+  let seenActionIds;
+  if (ledger && !Array.isArray(ledger) && ledger.actionHistory) {
+    seenActionIds = ledger.seenActionIds;
+    for (const item of ledger.transitions) {
+      add(item.actorId || owners.get(item.id), item.at, item.status);
+    }
+  } else {
+    const seenActions = new Map();
+    for (const event of ledger || []) {
+      if (event.type !== "action.upsert") continue;
+      const { id, actorId, status } = event.data || {};
+      if (!status || seenActions.get(id) === status) continue;
+      seenActions.set(id, status);
+      add(actorId || owners.get(id), event.at, status);
+    }
+    seenActionIds = seenActions;
   }
   for (const a of snapshot.actions) {
-    if (seenActions.has(a.id)) continue;
+    if (seenActionIds.has(a.id)) continue;
     add(a.actorId, a.createdAt, "Started");
     add(a.actorId, a.updatedAt, a.status);
   }
@@ -216,16 +518,25 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
     const ms = Date.parse(at);
     if (Number.isFinite(ms)) eventsMap.get(id)?.push({ at, ms, label });
   };
-  const seenActions = new Map();
-  for (const event of ledger || []) {
-    if (event.type !== "action.upsert") continue;
-    const { id, actorId, status } = event.data || {};
-    if (!status || seenActions.get(id) === status) continue;
-    seenActions.set(id, status);
-    addEvent(actorId || owners.get(id), event.at, status);
+  let seenActionIds;
+  if (ledger && !Array.isArray(ledger) && ledger.actionHistory) {
+    seenActionIds = ledger.seenActionIds;
+    for (const item of ledger.transitions) {
+      addEvent(item.actorId || owners.get(item.id), item.at, item.status);
+    }
+  } else {
+    const seenActions = new Map();
+    for (const event of ledger || []) {
+      if (event.type !== "action.upsert") continue;
+      const { id, actorId, status } = event.data || {};
+      if (!status || seenActions.get(id) === status) continue;
+      seenActions.set(id, status);
+      addEvent(actorId || owners.get(id), event.at, status);
+    }
+    seenActionIds = seenActions;
   }
   for (const a of snapshot.actions || []) {
-    if (seenActions.has(a.id)) continue;
+    if (seenActionIds.has(a.id)) continue;
     addEvent(a.actorId, a.createdAt, "Started");
     addEvent(a.actorId, a.updatedAt, a.status);
   }
@@ -355,4 +666,110 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
     maxAt: Number.isFinite(maxAt) ? maxAt : 0,
     nodes: ordered,
   };
+}
+
+const MAILBOX_SETTLED_STATE_LIMIT = 300;
+const MAILBOX_PENDING_LIMIT = 50;
+
+function extractCardField(text, key) {
+  return text.match(new RegExp("(?:^|\\n)" + key + ":\\s*([^\\n]+)"))?.[1]?.trim();
+}
+
+function mailboxSummaryText(message) {
+  if (message?.metadata?.secret) return "Protected request";
+  const body = String(message?.body ?? "").trim();
+  if (!body) return "";
+  const extracted =
+    extractCardField(body, "Result") ||
+    extractCardField(body, "Question") ||
+    extractCardField(body, "Content") ||
+    extractCardField(body, "Summary") ||
+    extractCardField(body, "Reason") ||
+    extractCardField(body, "Error") ||
+    extractCardField(body, "Request") ||
+    body.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ||
+    "";
+  const concise = extracted.replace(/\s+/g, " ").trim();
+  return concise.length <= 240 ? concise : concise.slice(0, 237) + "...";
+}
+
+export function runtimeMailboxState(snapshot, api = {}) {
+  const actors = Array.isArray(snapshot?.actors) ? snapshot.actors : [];
+  const messages = Array.isArray(snapshot?.messages) ? snapshot.messages : [];
+  const actorById = new Map();
+  const retiredSet = new Set();
+  for (const actor of actors) {
+    if (!actor?.id) continue;
+    actorById.set(actor.id, actor);
+    if (actor.retiredAt || api?.runtimeActorRetired?.(actor)) {
+      retiredSet.add(actor.id);
+    }
+  }
+  const retiredActorIds = [...retiredSet];
+
+  // Include all settled ask messages plus the latest 300 settled messages so
+  // historical feed cards reconcile without bloating the runtime payload.
+  const settled = [];
+  const askSettled = [];
+  const openLeader = [];
+  for (const m of messages) {
+    if (!m?.id) continue;
+    if (m.status === "superseded" || m.status === "consumed") {
+      settled.push(m);
+      if (m.type === "ask") askSettled.push(m);
+    } else if (
+      (m.status === "queued" || m.status === "delivered") &&
+      m.to === "research-leader"
+    ) {
+      if (m.type === "ask" && retiredSet.has(m.from)) continue;
+      openLeader.push(m);
+    }
+  }
+
+  const mailboxStates = {};
+  for (const m of askSettled) {
+    mailboxStates[m.id] = {
+      status: m.status,
+      reason: m.reason ?? m.metadata?.reason ?? null,
+    };
+  }
+  const recentSettledStart =
+    settled.length > MAILBOX_SETTLED_STATE_LIMIT
+      ? settled.length - MAILBOX_SETTLED_STATE_LIMIT
+      : 0;
+  for (let i = recentSettledStart; i < settled.length; i++) {
+    const m = settled[i];
+    mailboxStates[m.id] = {
+      status: m.status,
+      reason: m.reason ?? m.metadata?.reason ?? null,
+    };
+  }
+
+  const pendingStart =
+    openLeader.length > MAILBOX_PENDING_LIMIT
+      ? openLeader.length - MAILBOX_PENDING_LIMIT
+      : 0;
+  const pendingMailbox = [];
+  for (let i = pendingStart; i < openLeader.length; i++) {
+    const m = openLeader[i];
+    const fromActor = actorById.get(m.from);
+    const label =
+      m.from === "user"
+        ? "You"
+        : m.from === "research-leader"
+          ? "Leader"
+          : (fromActor?.label || m.from || "").replace(/^(pi|codex|antigravity) · /i, "");
+    pendingMailbox.push({
+      id: m.id,
+      type: m.type || "notify",
+      from: m.from || "",
+      label,
+      summary: mailboxSummaryText(m),
+      createdAt: m.queuedAt || m.createdAt || null,
+      workstreamId: m.workstreamId ?? m.metadata?.workstreamId ?? null,
+      requestId: m.metadata?.requestId ?? null,
+    });
+  }
+
+  return { mailboxStates, retiredActorIds, pendingMailbox };
 }

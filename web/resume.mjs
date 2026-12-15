@@ -1,21 +1,87 @@
 import {changeHostSession} from "./session-transfer.mjs";
 import { open, readdir, realpath, lstat } from "node:fs/promises";
-import { constants } from "node:fs";
+import { constants, watch as watchFs } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
+
 const idPattern = /^[a-zA-Z0-9-]{8,80}$/;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const SCAN_CONCURRENCY = 16;
+const HEAD_BYTES = 32768;
+const TAIL_BYTES = 32768;
+const REALPATH_TTL_MS = 30_000;
+const REALPATH_MAX_ENTRIES = 128;
+
 // All worktrees share the install's session directory. Only the explicit chooser
 // reads this index. Concurrent callers share the scan and unchanged files need
 // only a stat on the next visit.
 const indexes = new Map();
+const realpathCache = new Map();
+
+async function cachedRealpath(target) {
+  const now = Date.now();
+  const cached = realpathCache.get(target);
+  if (cached && now - cached.at < REALPATH_TTL_MS) {
+    realpathCache.delete(target);
+    realpathCache.set(target, cached);
+    return cached.value;
+  }
+  const value = await realpath(target).catch(() => null);
+  realpathCache.set(target, { at: now, value });
+  if (realpathCache.size > REALPATH_MAX_ENTRIES) {
+    realpathCache.delete(realpathCache.keys().next().value);
+  }
+  return value;
+}
+
+async function runConcurrent(items, limit, fn) {
+  if (!items.length) return;
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+}
+
+function decodeCompleteLines(buf, { dropFirst = false, dropLast = false } = {}) {
+  let slice = buf;
+  if (dropFirst) {
+    const firstNl = slice.indexOf(10);
+    if (firstNl < 0) return [];
+    slice = slice.subarray(firstNl + 1);
+  }
+  if (dropLast) {
+    const lastNl = slice.lastIndexOf(10);
+    if (lastNl < 0) return [];
+    slice = slice.subarray(0, lastNl);
+  }
+  if (!slice.length) return [];
+  const decoder = new StringDecoder("utf8");
+  const text = decoder.write(slice) + decoder.end();
+  return text.split(/\r?\n/);
+}
+
 async function readSummary(path, file, stat) {
-  const f = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  if (!stat.size) return null;
+  const f = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const buf = Buffer.alloc(Math.min(stat.size, 16384));
-    await f.read(buf, 0, buf.length, 0);
-    const lines = buf.toString().split("\n");
-    const header = JSON.parse(lines.shift());
+    const headLen = Math.min(stat.size, HEAD_BYTES);
+    const buf = Buffer.alloc(headLen);
+    let headGot = 0;
+    while (headGot < headLen) {
+      const r = await f.read(buf, headGot, headLen - headGot, headGot);
+      if (!r.bytesRead) break;
+      headGot += r.bytesRead;
+    }
+    const headSlice = buf.subarray(0, headGot);
+    const headTruncated = stat.size > headGot;
+    const headLines = decodeCompleteLines(headSlice, { dropLast: headTruncated });
+    if (!headLines.length) return null;
+    const header = JSON.parse(headLines.shift());
     if (
       header.type !== "session" ||
       !idPattern.test(header.id) ||
@@ -25,12 +91,23 @@ async function readSummary(path, file, stat) {
       return null;
     let name = "",
       first = "";
-    const end = Buffer.alloc(Math.min(stat.size, 8192));
-    if (stat.size > buf.length) {
-      await f.read(end, 0, end.length, stat.size - end.length);
-      lines.push(...end.toString().split("\n").slice(1));
+    const lines = headLines;
+    if (headTruncated) {
+      const tailLen = Math.min(stat.size - headGot, TAIL_BYTES);
+      const end = Buffer.alloc(tailLen);
+      let tailGot = 0;
+      const tailOffset = stat.size - tailLen;
+      while (tailGot < tailLen) {
+        const r = await f.read(end, tailGot, tailLen - tailGot, tailOffset + tailGot);
+        if (!r.bytesRead) break;
+        tailGot += r.bytesRead;
+      }
+      lines.push(
+        ...decodeCompleteLines(end.subarray(0, tailGot), { dropFirst: true }),
+      );
     }
     for (const line of lines) {
+      if (!line) continue;
       let e;
       try {
         e = JSON.parse(line);
@@ -54,24 +131,46 @@ async function readSummary(path, file, stat) {
     await f.close();
   }
 }
+
+function attachWatcher(directory, cache) {
+  if (cache.watcher) return;
+  try {
+    const watcher = watchFs(directory, { persistent: false }, () => {
+      cache.dirty = true;
+    });
+    watcher.on("error", () => {
+      try {
+        watcher.close();
+      } catch {}
+      if (cache.watcher === watcher) cache.watcher = null;
+    });
+    watcher.unref?.();
+    cache.watcher = watcher;
+  } catch {
+    cache.watcher = null;
+  }
+}
+
 async function scan(directory, cache) {
   const names = await readdir(directory).catch((e) => {
     if (e.code === "ENOENT") return [];
     throw e;
   });
+  attachWatcher(directory, cache);
   const present = new Set(names.filter((n) => n.endsWith(".jsonl")));
   for (const file of cache.files.keys())
     if (!present.has(file)) cache.files.delete(file);
-  for (const file of present) {
+  const filesToCheck = [...present];
+  await runConcurrent(filesToCheck, SCAN_CONCURRENCY, async (file) => {
     const path = join(directory, file);
     try {
       const stat = await lstat(path);
       if (!stat.isFile()) {
         cache.files.delete(file);
-        continue;
+        return;
       }
       const tag = [stat.ino, stat.size, stat.mtimeMs].join(":");
-      if (cache.files.get(file)?.tag === tag) continue;
+      if (cache.files.get(file)?.tag === tag) return;
       cache.files.delete(file);
       const data = await readSummary(path, file, stat);
       cache.files.set(file, { tag, data });
@@ -80,31 +179,41 @@ async function scan(directory, cache) {
       if (!["ENOENT", "ELOOP"].includes(e.code) && !(e instanceof SyntaxError))
         throw e;
     }
-  }
+  });
   cache.at = Date.now();
+  cache.dirty = false;
 }
+
 export async function listSessions(directory, cwd, withFilename = false) {
   const cache = indexes.get(directory) || {
     files: new Map(),
     at: 0,
     pending: null,
+    dirty: true,
+    watcher: null,
   };
   indexes.set(directory, cache);
-  if (Date.now() - cache.at > 5000) {
+  const ttl = cache.watcher ? 15_000 : 5000;
+  if (cache.dirty || Date.now() - cache.at > ttl) {
     cache.pending ??= scan(directory, cache).finally(() => {
       cache.pending = null;
     });
     await cache.pending;
   }
-  const base = await realpath(cwd),
-    paths = new Map(),
-    rows = [];
-  for (const [file, {data}] of cache.files) {
+  const base = await realpath(cwd);
+  const owners = new Set();
+  for (const { data } of cache.files.values()) {
+    if (data?.cwd) owners.add(data.cwd);
+  }
+  const paths = new Map();
+  await runConcurrent([...owners], SCAN_CONCURRENCY, async (owner) => {
+    paths.set(owner, await cachedRealpath(owner));
+  });
+  const rows = [];
+  for (const [file, { data }] of cache.files) {
     if (!data) continue;
     const { cwd: owner, ...item } = data;
-    if (!paths.has(owner))
-      paths.set(owner, await realpath(owner).catch(() => null));
-    if (paths.get(owner) === base) rows.push(withFilename ? {...item,file} : item);
+    if (paths.get(owner) === base) rows.push(withFilename ? { ...item, file } : item);
   }
   return rows.sort((a, b) => b.modified.localeCompare(a.modified));
 }
@@ -176,6 +285,7 @@ export async function resumeSession({
     termSession.onClose(() => (disconnected = true));
     termSession.onEvent((e) => {
       if (e.type === "terminal_snapshot") {
+        term?.dispose();
         term = new Terminal({
           cols: e.cols,
           rows: e.rows,

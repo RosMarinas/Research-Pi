@@ -6,18 +6,41 @@ import { tmpdir, userInfo } from 'node:os';
 import { SYSTEM_TMPDIR } from './project-boundary.mjs';
 
 const defaultRegistry = () => join(SYSTEM_TMPDIR, `pi-ide-bridges-${process.getuid?.() ?? userInfo().username}`);
+const MAX_BRIDGE_RESPONSE_BYTES = 256 * 1024;
+
+async function readProcessTable(exec) {
+ try {
+  const { stdout } = await exec('ps', ['-eo', 'pid=,ppid=,comm='], { maxBuffer: 4 * 1024 * 1024 });
+  const table = new Map();
+  for (const line of String(stdout ?? '').split(/\r?\n/)) {
+   const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+   if (!match) continue;
+   table.set(Number(match[1]), { ppid: Number(match[2]), comm: match[3].trim() });
+  }
+  return table;
+ } catch {
+  return new Map();
+ }
+}
+
+function ancestorsFromTable(table) {
+ const result = [process.pid, process.ppid];
+ let pid = process.ppid;
+ for (let depth = 0; depth < 16 && pid > 1; depth++) {
+  const entry = table.get(pid);
+  const next = entry?.ppid;
+  if (!Number.isInteger(next) || next <= 0 || result.includes(next)) break;
+  result.push(next);
+  pid = next;
+ }
+ return result;
+}
 
 export async function terminalAncestors(exec, platform = process.platform) {
  const result = [process.pid, process.ppid];
  if (platform === 'win32') return result;
- let pid = process.ppid;
- for (let depth = 0; depth < 16 && pid > 1; depth++) {
-  const { stdout } = await exec('ps', ['-o', 'ppid=', '-p', String(pid)]);
-  const next = Number(stdout.trim());
-  if (!Number.isInteger(next) || next <= 0 || result.includes(next)) break;
-  result.push(next); pid = next;
- }
- return result;
+ const table = await readProcessTable(exec);
+ return table.size > 0 ? ancestorsFromTable(table) : result;
 }
 
 // The shell PID identifies the window, even when its terminal predates bridge
@@ -35,26 +58,32 @@ async function discoverBridge(ancestors, registryRoot) {
 async function requestTerminal(bridge, options, ancestors) {
  return await new Promise((resolve, reject) => {
   const socket = createConnection(bridge.address); let buffer = '', received = false;
+  socket.setEncoding('utf8');
   socket.setTimeout(5000, () => socket.destroy(new Error('The IDE terminal bridge did not respond')));
   socket.on('error', reject);
   socket.on('connect', () => socket.write(JSON.stringify({ type: 'watch', token: bridge.token, node: process.execPath, ...options, ancestors }) + '\n'));
   socket.on('data', chunk => {
    buffer += chunk;
-   if (!buffer.includes('\n')) return;
-   try { const result = JSON.parse(buffer.slice(0, buffer.indexOf('\n'))); received = true; resolve(result); socket.end(); }
+   if (buffer.length > MAX_BRIDGE_RESPONSE_BYTES) {
+    socket.destroy(new Error('The IDE terminal bridge response exceeded the safety limit'));
+    return;
+   }
+   const newline = buffer.indexOf('\n');
+   if (newline < 0) return;
+   try { const result = JSON.parse(buffer.slice(0, newline)); received = true; resolve(result); socket.end(); }
    catch (error) { socket.destroy(error); }
   });
   socket.on('close', () => { if (!received) reject(new Error('The IDE terminal bridge disconnected')); });
  });
 }
 
-async function originatingIde(environment, ancestors, exec, platform) {
+async function originatingIde(environment, ancestors, exec, platform, processTable) {
  const roots = [];
  const askpass = environment.VSCODE_GIT_ASKPASS_MAIN;
  if (platform !== 'win32') {
+  const table = processTable ?? await readProcessTable(exec);
   for (const pid of ancestors) {
-   const { stdout } = await exec('ps', ['-o', 'comm=', '-p', String(pid)]);
-   const executable = stdout.trim();
+   const executable = table.get(pid)?.comm ?? '';
    const app = executable.match(/^(.*?\.app)\/Contents\//)?.[1];
    if (app) roots.push(join(app, 'Contents/Resources/app'));
    else if (executable.startsWith('/')) roots.push(join(dirname(executable), 'resources/app'));
@@ -93,7 +122,8 @@ async function waitForBridge(ancestors, registryRoot) {
 }
 
 export async function openVsCodeTerminal(options, { environment, exec, platform, registryRoot = defaultRegistry() }) {
- const ancestors = await terminalAncestors(exec, platform);
+ const processTable = platform === 'win32' ? new Map() : await readProcessTable(exec);
+ const ancestors = processTable.size > 0 ? ancestorsFromTable(processTable) : [process.pid, process.ppid];
  let previousError;
  const bridge = await discoverBridge(ancestors, registryRoot);
  if (bridge) {
@@ -104,7 +134,7 @@ export async function openVsCodeTerminal(options, { environment, exec, platform,
   try { return await requestTerminal(JSON.parse(environment.RESEARCH_PI_VSCODE_TERMINAL), options, ancestors); }
   catch (error) { previousError = error; }
  }
- const ide = await originatingIde(environment, ancestors, exec, platform);
+ const ide = await originatingIde(environment, ancestors, exec, platform, processTable);
  if (!ide) throw new Error(`Install Research Pi Terminal in the IDE running this terminal (Antigravity, VS Code or a compatible editor). Its CLI could not be identified.${previousError ? ` ${previousError.message}` : ''}`);
  const directory = await mkdtemp(join(tmpdir(), 'pi-terminal-install-'));
  try {

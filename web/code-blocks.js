@@ -66,7 +66,39 @@ const extensionLanguages = new Map([
 ]);
 
 const visibleBlocks = new WeakMap();
+const observedWrappers = new Set();
 let visibleObserver;
+let pruneTimer = 0;
+
+function cleanupObserver() {
+  if (!observedWrappers.size && visibleObserver) {
+    visibleObserver.disconnect();
+    visibleObserver = undefined;
+  }
+}
+
+function pruneDisconnected() {
+  if (!observedWrappers.size) {
+    cleanupObserver();
+    return;
+  }
+  for (const wrapper of observedWrappers) {
+    if (!wrapper.isConnected) {
+      visibleBlocks.delete(wrapper);
+      visibleObserver?.unobserve(wrapper);
+      observedWrappers.delete(wrapper);
+    }
+  }
+  cleanupObserver();
+}
+
+function schedulePrune() {
+  if (pruneTimer || !observedWrappers.size) return;
+  pruneTimer = setTimeout(() => {
+    pruneTimer = 0;
+    pruneDisconnected();
+  }, 2000);
+}
 
 function normalizeLanguage(value) {
   const language = String(value ?? "")
@@ -180,18 +212,27 @@ function scheduleHighlight(wrapper, code, language) {
       visibleObserver = new IntersectionObserver(
         (entries, observer) => {
           for (const entry of entries) {
+            if (!entry.target.isConnected) {
+              visibleBlocks.delete(entry.target);
+              observer.unobserve(entry.target);
+              observedWrappers.delete(entry.target);
+              continue;
+            }
             if (!entry.isIntersecting) continue;
             const queued = visibleBlocks.get(entry.target);
-            if (!queued) continue;
             visibleBlocks.delete(entry.target);
             observer.unobserve(entry.target);
-            highlight(queued.code, queued.language);
+            observedWrappers.delete(entry.target);
+            if (queued) highlight(queued.code, queued.language);
           }
+          cleanupObserver();
         },
         { rootMargin: "160px 0px" },
       );
     }
+    observedWrappers.add(wrapper);
     visibleObserver.observe(wrapper);
+    schedulePrune();
   });
 }
 
@@ -361,12 +402,15 @@ export function decorateCodeBlocks(fragment) {
 }
 
 export function disposeCodeBlocks(container) {
+  if (!container) return;
   const wrappers = [];
   if (container.matches?.(".pi-code-block")) wrappers.push(container);
   wrappers.push(...(container.querySelectorAll?.(".pi-code-block") || []));
   for (const wrapper of wrappers) {
-    if (!visibleBlocks.has(wrapper)) continue;
+    if (!visibleBlocks.has(wrapper) && !observedWrappers.has(wrapper)) continue;
     visibleBlocks.delete(wrapper);
+    observedWrappers.delete(wrapper);
     visibleObserver?.unobserve(wrapper);
   }
+  pruneDisconnected();
 }

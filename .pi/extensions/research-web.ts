@@ -6,8 +6,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { webTree } from "../lib/web-tree.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createConnection } from "node:net";
+import { watch as watchFs } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { attachWebDialogs } from "../lib/web-dialogs.mjs";
 import { createSubagentWatchClient, subagentWatchTranscript } from "../lib/subagent-watch.mjs";
 import { subagentBelongsToWorkspace } from "../lib/runtime-subagents.mjs";
@@ -24,31 +25,121 @@ export function publicWebEntries(entries: any[]) {
 	).slice(-160);
 }
 
+const MAX_STREAM_BACKPRESSURE_BYTES = 512 * 1024;
+const RECONNECT_MIN_MS = 1000;
+const RECONNECT_MAX_MS = 10_000;
+const TOOL_UPDATE_THROTTLE_MS = 250;
+const ACTIVE_TURN_STATE_DEBOUNCE_MS = 400;
+const MAX_SEEN_EVENT_ACTORS = 64;
+
+function slimWebAgentEvent(type: string, event: any): any | null {
+	if (!event) return null;
+	if (type === "message_update") {
+		const update = event.assistantMessageEvent;
+		if (!update || (update.type !== "text_delta" && update.type !== "text_end")) return null;
+		return {
+			type: "message_update",
+			message: event.message
+				? {
+						role: event.message.role,
+						provider: event.message.provider,
+						timestamp: event.message.timestamp,
+						stopReason: event.message.stopReason,
+					}
+				: undefined,
+			assistantMessageEvent: {
+				type: update.type,
+				contentIndex: update.contentIndex,
+				...(update.type === "text_delta" ? { delta: update.delta } : {}),
+			},
+		};
+	}
+	if (type === "message_end") {
+		return {
+			type: "message_end",
+			message: event.message
+				? {
+						role: event.message.role,
+						provider: event.message.provider,
+						timestamp: event.message.timestamp,
+						stopReason: event.message.stopReason,
+						...(event.message.errorMessage !== undefined ? { errorMessage: event.message.errorMessage } : {}),
+					}
+				: undefined,
+		};
+	}
+	if (type === "tool_execution_start") {
+		return {
+			type: event.type,
+			toolCallId: event.toolCallId,
+			toolName: event.toolName,
+			args: event.args,
+		};
+	}
+	if (type === "tool_execution_end") {
+		return {
+			type: event.type,
+			toolCallId: event.toolCallId,
+			toolName: event.toolName,
+			isError: event.isError,
+		};
+	}
+	if (type === "tool_execution_update") {
+		return {
+			type: event.type,
+			toolCallId: event.toolCallId,
+			toolName: event.toolName,
+		};
+	}
+	return event;
+}
+
+function actorEventKey(event: any): string {
+	if (event?.id !== undefined && event?.id !== null) return String(event.id);
+	const parts = [event?.at ?? event?.timestamp ?? "", event?.type ?? "", event?.kind ?? "", event?.status ?? ""];
+	const summary = typeof event?.summary === "string"
+		? event.summary
+		: typeof event?.text === "string"
+			? event.text
+			: undefined;
+	if (summary !== undefined) return `${parts.join("|")}|${summary}`;
+	return JSON.stringify(event);
+}
+
 export default function researchWebExtension(pi: ExtensionAPI) {
 	let socket: ReturnType<typeof createConnection> | undefined;
+	let connected = false;
+	let reconnectDelayMs = RECONNECT_MIN_MS;
+	let socketWatcher: ReturnType<typeof watchFs> | undefined;
 	let context: ExtensionContext | undefined;
 	let dialogs: ReturnType<typeof attachWebDialogs> | undefined;
 	let watch: Awaited<ReturnType<typeof createSubagentWatchClient>> | undefined;
 	let nativePrompt: any;
 	let unsubscribeTurn: (() => void) | undefined;
 	let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+	let snapshotDueAt = 0;
 	let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 	// A reconnect can lose the acknowledgement after Core has already accepted a turn.
 	const sends = new Map<string, { hash: string; reply: Promise<any>; settled: boolean }>();
 	const statuses = new Map<string, string>();
-	const seenEvents = new Map<string, any[]>();
+	const seenEvents = new Map<string, Map<string, any>>();
+	const lastToolUpdateAt = new Map<string, number>();
 	let originalNotify: any;
 	let originalStatus: any;
 	let patchedUi: any;
 	let generation = 0;
 	let webCatalogId = "";
-	const publish = (event: any) => { if (socket && !socket.destroyed) socket.write(JSON.stringify(event) + "\n"); };
+	const publish = (event: any, options?: { droppable?: boolean }) => {
+		if (!connected || !socket || socket.destroyed) return;
+		if (options?.droppable && socket.writableLength > MAX_STREAM_BACKPRESSURE_BYTES) return;
+		socket.write(JSON.stringify(event) + "\n");
+	};
 	pi.events.on("research:boundary", value => statuses.set("boundary", text(value)));
 	pi.events.on("research:performance", value => {
 		const speed = text(value);
 		if (statuses.get("tokenSpeed") === speed) return;
 		statuses.set("tokenSpeed", speed);
-		publish({ type: "status", key: "tokenSpeed", value: speed });
+		publish({ type: "status", key: "tokenSpeed", value: speed }, { droppable: true });
 	});
 	let statsLeaf: string | null | undefined;
 	let tokens: unknown;
@@ -68,10 +159,18 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			dialogs: dialogs?.list() ?? [], nativePrompt, statuses: Object.fromEntries(statuses),
 		};
 	};
-	const sendState = () => {
+	const sendState = (delayMs = 60) => {
+		if (!connected) return;
+		const dueAt = Date.now() + delayMs;
+		if (snapshotTimer && snapshotDueAt <= dueAt) return;
 		clearTimeout(snapshotTimer);
+		snapshotDueAt = dueAt;
 		const current = generation;
-		snapshotTimer = setTimeout(() => { if (generation === current && context) publish({ type: "state", state: state() }); }, 60);
+		snapshotTimer = setTimeout(() => {
+			snapshotTimer = undefined;
+			snapshotDueAt = 0;
+			if (generation === current && context && connected) publish({ type: "state", state: state() });
+		}, delayMs);
 	};
 	const handle = async (request: any) => {
 		const ctx = context;
@@ -223,11 +322,29 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			case "actor.read": {
 				if (!watch) throw new Error("Runtime is not ready");
 				const view = await watch.read(params.actorId);
-				const previous = seenEvents.get(view.actor.id) ?? [];
-				const byId = new Map(previous.map((event: any) => [event.id ?? JSON.stringify(event), event]));
-				for (const event of view.events) byId.set(event.id ?? JSON.stringify(event), event);
-				view.events = [...byId.values()].slice(-400);
-				seenEvents.set(view.actor.id, view.events);
+				let byId = seenEvents.get(view.actor.id);
+				if (!byId) {
+					byId = new Map();
+					if (seenEvents.size >= MAX_SEEN_EVENT_ACTORS) {
+						const oldestKey = seenEvents.keys().next().value;
+						if (oldestKey !== undefined) seenEvents.delete(oldestKey);
+					}
+					seenEvents.set(view.actor.id, byId);
+				} else {
+					seenEvents.delete(view.actor.id);
+					seenEvents.set(view.actor.id, byId);
+				}
+				for (const event of view.events) {
+					const key = actorEventKey(event);
+					byId.delete(key);
+					byId.set(key, event);
+				}
+				while (byId.size > 400) {
+					const oldest = byId.keys().next().value;
+					if (oldest === undefined) break;
+					byId.delete(oldest);
+				}
+				view.events = [...byId.values()];
 				const backend = runtimeActorBackend(view.actor);
 				return {
 					actor: view.actor, job: view.job, rows: subagentWatchTranscript(view), messages: view.messages,
@@ -289,25 +406,45 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		},
 	});
 	pi.on("session_start", async (_event, ctx) => {
-		if (!process.env.RESEARCH_PI_WEB_SOCKET) return;
+		const socketPath = process.env.RESEARCH_PI_WEB_SOCKET;
+		if (!socketPath) return;
 		generation++;
 		webCatalogId = randomUUID();
 		context = ctx;
+		connected = false;
+		reconnectDelayMs = RECONNECT_MIN_MS;
 		unsubscribeTurn?.();
-		unsubscribeTurn = webTree()?.observeTurn(sendState);
+		unsubscribeTurn = webTree()?.observeTurn(() => sendState());
 		const connect = () => {
-			if (!context) return;
-			const connection = createConnection(process.env.RESEARCH_PI_WEB_SOCKET!);
+			if (!context || socket) return;
+			clearTimeout(reconnectTimer);
+			reconnectTimer = undefined;
+			const connection = createConnection(socketPath);
 			socket = connection;
-			connection.on("connect", () => sendState());
+			connection.setEncoding("utf8");
+			connection.on("connect", () => {
+				if (socket !== connection) return;
+				connected = true;
+				reconnectDelayMs = RECONNECT_MIN_MS;
+				sendState();
+			});
 			connection.on("close", () => {
-				if (socket !== connection || !context) return;
-				reconnectTimer = setTimeout(connect, 1000); reconnectTimer.unref();
+				if (socket !== connection) return;
+				connected = false;
+				socket = undefined;
+				clearTimeout(snapshotTimer);
+				snapshotTimer = undefined;
+				snapshotDueAt = 0;
+				if (!context) return;
+				const delay = reconnectDelayMs;
+				reconnectDelayMs = Math.min(reconnectDelayMs * 2, RECONNECT_MAX_MS);
+				reconnectTimer = setTimeout(connect, delay);
+				reconnectTimer.unref();
 			});
 			connection.on("error", () => {});
 			let buffer = "";
 			connection.on("data", (chunk) => {
-				buffer += chunk.toString();
+				buffer += chunk;
 				let index;
 				while ((index = buffer.indexOf("\n")) >= 0) {
 					const line = buffer.slice(0, index); buffer = buffer.slice(index + 1);
@@ -322,36 +459,97 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				}
 			});
 		};
+		socketWatcher?.close();
+		socketWatcher = undefined;
+		try {
+			const socketName = basename(socketPath);
+			socketWatcher = watchFs(dirname(socketPath), { persistent: false }, (_eventType, filename) => {
+				if (!context || connected || socket) return;
+				if (filename && String(filename) !== socketName) return;
+				reconnectDelayMs = RECONNECT_MIN_MS;
+				clearTimeout(reconnectTimer);
+				reconnectTimer = undefined;
+				connect();
+			});
+			socketWatcher.on("error", () => {});
+		} catch {
+			// Parent directory may not exist yet; exponential backoff handles retries.
+		}
 		connect();
 		patchedUi = ctx.ui;
 		dialogs = attachWebDialogs(patchedUi, publish, webTree()?.captureEditorCancel);
 		originalNotify = patchedUi.notify;
 		originalStatus = patchedUi.setStatus;
-		patchedUi.notify = (message: string, kind: string) => { publish({ type: "notice", message: text(message), kind }); originalNotify(message, kind); };
-		patchedUi.setStatus = (key: string, value: string) => { value === undefined ? statuses.delete(key) : statuses.set(key, text(value)); originalStatus(key, value); publish({ type: "status", key, value: value === undefined ? null : text(value) }); };
+		patchedUi.notify = (message: string, kind: string) => {
+			if (connected) publish({ type: "notice", message: text(message), kind });
+			originalNotify(message, kind);
+		};
+		patchedUi.setStatus = (key: string, value: string) => {
+			const normalized = value === undefined ? undefined : text(value);
+			const prev = statuses.get(key);
+			if (normalized === undefined) statuses.delete(key);
+			else statuses.set(key, normalized);
+			originalStatus(key, value);
+			if (connected && prev !== normalized) {
+				publish({ type: "status", key, value: normalized ?? null }, { droppable: key === "tokenSpeed" || key === "toolActivity" });
+			}
+		};
 		watch = await createSubagentWatchClient({ cwd: ctx.cwd, stateRoot: process.env.RESEARCH_PI_STATE_DIR ?? join(ctx.cwd, ".pi") });
-		sendState();
+		if (connected) sendState();
 	});
 	for (const type of ["agent_start", "agent_settled", "message_end", "model_select", "thinking_level_select", "session_info_changed", "session_compact", "session_tree"] as const) {
-		pi.on(type, async (event, ctx) => { if (socket) { context = ctx; if (type === "message_end") publish({ type: "agent_event", event }); sendState(); } });
+		pi.on(type, async (event, ctx) => {
+			context = ctx;
+			if (!connected) return;
+			if (type === "message_end") {
+				const slim = slimWebAgentEvent(type, event);
+				if (slim) publish({ type: "agent_event", event: slim });
+				sendState(ctx.isIdle() ? 60 : ACTIVE_TURN_STATE_DEBOUNCE_MS);
+				return;
+			}
+			sendState(60);
+		});
 	}
 	for (const type of ["message_update", "tool_execution_start", "tool_execution_update", "tool_execution_end"] as const) {
-		pi.on(type, async (event, ctx) => { if (socket) { context = ctx; publish({ type: "agent_event", event }); } });
+		pi.on(type, async (event, ctx) => {
+			context = ctx;
+			if (!connected) return;
+			if (type === "tool_execution_update") {
+				const key = String((event as any)?.toolCallId ?? "");
+				const now = Date.now();
+				const last = lastToolUpdateAt.get(key) ?? 0;
+				if (now - last < TOOL_UPDATE_THROTTLE_MS) return;
+				lastToolUpdateAt.set(key, now);
+			} else if (type === "tool_execution_end") {
+				lastToolUpdateAt.delete(String((event as any)?.toolCallId ?? ""));
+			}
+			const slim = slimWebAgentEvent(type, event);
+			if (!slim) return;
+			publish({ type: "agent_event", event: slim }, { droppable: type === "message_update" || type === "tool_execution_update" });
+		});
 	}
-	pi.on("ui_prompt_start", async (event) => { if (socket) { nativePrompt = { kind: event.kind, title: event.title }; sendState(); } });
-	pi.on("ui_prompt_end", async () => { nativePrompt = undefined; if (socket) sendState(); });
+	pi.on("ui_prompt_start", async (event) => {
+		nativePrompt = { kind: event.kind, title: event.title };
+		if (connected) sendState();
+	});
+	pi.on("ui_prompt_end", async () => {
+		nativePrompt = undefined;
+		if (connected) sendState();
+	});
 	pi.on("session_shutdown", async (event) => {
 		if (event.reason !== "reload") webTree()?.workflow.dispose();
 		generation++;
 		unsubscribeTurn?.(); unsubscribeTurn = undefined;
+		socketWatcher?.close(); socketWatcher = undefined;
 		context = undefined;
-		clearTimeout(reconnectTimer);
-		clearTimeout(snapshotTimer);
+		clearTimeout(reconnectTimer); reconnectTimer = undefined;
+		clearTimeout(snapshotTimer); snapshotTimer = undefined; snapshotDueAt = 0;
 		dialogs?.dispose(); dialogs = undefined;
 		if (patchedUi) { patchedUi.notify = originalNotify; patchedUi.setStatus = originalStatus; }
 		patchedUi = undefined;
-		publish({ type: "state", state: { ready: false } });
+		if (connected) publish({ type: "state", state: { ready: false } });
+		connected = false;
 		socket?.end(); socket = undefined;
-		context = undefined; watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); tokens = undefined; seenEvents.clear();
+		watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); tokens = undefined; seenEvents.clear(); lastToolUpdateAt.clear();
 	});
 }

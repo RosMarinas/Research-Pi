@@ -59,12 +59,70 @@ function resolveShikiEntry(install) {
   }
 }
 
+function hasOverlongLine(code, maxLineLen = 8192) {
+  let start = 0;
+  for (let nl = code.indexOf("\n"); nl >= 0; nl = code.indexOf("\n", start)) {
+    if (nl - start > maxLineLen) return true;
+    start = nl + 1;
+  }
+  return code.length - start > maxLineLen;
+}
+
+function estimateTokenBytes(result) {
+  if (!result?.lines) return 128;
+  let bytes = 128;
+  for (const line of result.lines) {
+    bytes += 64;
+    for (const token of line) {
+      bytes += 96 + (token.content?.length || 0) * 2;
+    }
+  }
+  return bytes;
+}
+
 export function createShikiService(install) {
   const entry = resolveShikiEntry(install);
   let engine;
   const languages = new Map();
   const cache = new Map();
-  const maxCache = 256;
+  const inFlight = new Map();
+  const maxCacheEntries = 256;
+  const maxCacheBytes = 24 * 1024 * 1024;
+  let totalCacheBytes = 0;
+  let queueTail = Promise.resolve();
+
+  function setCache(cacheKey, result) {
+    const bytes = estimateTokenBytes(result);
+    const prev = cache.get(cacheKey);
+    if (prev) {
+      totalCacheBytes -= prev.bytes;
+      cache.delete(cacheKey);
+    }
+    cache.set(cacheKey, { result, bytes });
+    totalCacheBytes += bytes;
+    while (
+      cache.size > maxCacheEntries ||
+      (totalCacheBytes > maxCacheBytes && cache.size > 1)
+    ) {
+      const oldestKey = cache.keys().next().value;
+      const oldest = cache.get(oldestKey);
+      cache.delete(oldestKey);
+      totalCacheBytes -= oldest?.bytes || 0;
+    }
+  }
+
+  function enqueueTokenize(fn) {
+    const runTask = queueTail.then(async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+      return fn();
+    });
+    queueTail = runTask.then(
+      () => {},
+      () => {},
+    );
+    return runTask;
+  }
+
   return async ({ code, language }) => {
     if (
       typeof code !== "string" ||
@@ -73,8 +131,7 @@ export function createShikiService(install) {
       language.length > 50
     )
       throw Error("Invalid code block");
-    if (code.split("\n").some((line) => line.length > 8192))
-      return { plain: true };
+    if (hasOverlongLine(code, 8192)) return { plain: true };
     const lang = language.toLowerCase();
     const cacheKey =
       lang + "\0" + createHash("sha256").update(code).digest("base64url");
@@ -82,46 +139,63 @@ export function createShikiService(install) {
       const cached = cache.get(cacheKey);
       cache.delete(cacheKey);
       cache.set(cacheKey, cached);
-      return cached;
+      return cached.result;
     }
-    engine ??= import(entry)
-      .then(async (mod) => ({
-        registry: { ...mod.bundledLanguages, ...mod.bundledLanguagesAlias },
-        highlighter: await mod.createHighlighter({
-          langs: [],
-          themes: [theme],
-        }),
-      }))
-      .catch((e) => {
-        engine = null;
-        throw e;
-      });
-    const { registry, highlighter } = await engine;
-    if (!Object.hasOwn(registry, lang)) return { plain: true };
-    if (!languages.has(lang))
-      languages.set(
-        lang,
-        highlighter.loadLanguage(lang).catch((e) => {
-          languages.delete(lang);
+    if (inFlight.has(cacheKey)) {
+      return await inFlight.get(cacheKey);
+    }
+    const task = (async () => {
+      engine ??= import(entry)
+        .then(async (mod) => ({
+          registry: { ...mod.bundledLanguages, ...mod.bundledLanguagesAlias },
+          highlighter: await mod.createHighlighter({
+            langs: [],
+            themes: [theme],
+          }),
+        }))
+        .catch((e) => {
+          engine = null;
           throw e;
-        }),
-      );
-    await languages.get(lang);
-    const { tokens } = highlighter.codeToTokens(code, {
-      lang,
-      theme: theme.name,
+        });
+      const { registry, highlighter } = await engine;
+      if (!Object.hasOwn(registry, lang)) return { plain: true };
+      if (!languages.has(lang))
+        languages.set(
+          lang,
+          highlighter.loadLanguage(lang).catch((e) => {
+            languages.delete(lang);
+            throw e;
+          }),
+        );
+      await languages.get(lang);
+      const result = await enqueueTokenize(() => {
+        if (cache.has(cacheKey)) {
+          const cached = cache.get(cacheKey);
+          cache.delete(cacheKey);
+          cache.set(cacheKey, cached);
+          return cached.result;
+        }
+        const { tokens } = highlighter.codeToTokens(code, {
+          lang,
+          theme: theme.name,
+        });
+        const built = {
+          lines: tokens.map((line) =>
+            line.map(({ content, color, fontStyle }) => ({
+              content,
+              role: roles.get(color?.toLowerCase()) || "plain",
+              fontStyle,
+            })),
+          ),
+        };
+        setCache(cacheKey, built);
+        return built;
+      });
+      return result;
+    })().finally(() => {
+      if (inFlight.get(cacheKey) === task) inFlight.delete(cacheKey);
     });
-    const result = {
-      lines: tokens.map((line) =>
-        line.map(({ content, color, fontStyle }) => ({
-          content,
-          role: roles.get(color?.toLowerCase()) || "plain",
-          fontStyle,
-        })),
-      ),
-    };
-    cache.set(cacheKey, result);
-    if (cache.size > maxCache) cache.delete(cache.keys().next().value);
-    return result;
+    inFlight.set(cacheKey, task);
+    return await task;
   };
 }

@@ -1,5 +1,6 @@
-export function parseDelimited(source, delimiter) {
+export function parseDelimited(source, delimiter, maxRows = Infinity) {
   const rows = [];
+  if (maxRows <= 0) return rows;
   let row = [];
   let field = "";
   let quoted = false;
@@ -22,11 +23,12 @@ export function parseDelimited(source, delimiter) {
       if (char === "\r" && input[i + 1] === "\n") i++;
       row.push(field);
       rows.push(row);
+      if (rows.length >= maxRows) return rows;
       row = [];
       field = "";
     } else field += char;
   }
-  if (field || row.length) {
+  if ((field || row.length) && rows.length < maxRows) {
     row.push(field);
     rows.push(row);
   }

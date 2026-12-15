@@ -32,6 +32,11 @@ export function toolArgs(args, tool = "") {
       if (typeof args[key] === "string") out[key] = args[key];
     if (Array.isArray(args.artifacts)) out.artifacts = args.artifacts.filter(x => typeof x === "string");
   }
+  if (tool === "watch_run") {
+    if (typeof args.at === "string") out.at = args.at;
+    for (const k of ["afterMs", "everyMs", "timeoutMs"])
+      if (Number.isFinite(args[k])) out[k] = args[k];
+  }
   if (["subagent","pi_subagent","analysis_send_to_leader","research_analysis_send","message_leader","research_discussion","consult_research_pi"].includes(tool))
     for (const key of ["mission","message","body","response","resultSection","audience"])
       if (typeof args[key] === "string") out[key] = args[key];
@@ -67,6 +72,22 @@ export function actorToolOutput(result) {
   if (!Array.isArray(result?.content)) return undefined;
   return result.content.filter(block => block?.type === "text" && typeof block.text === "string")
     .map(block => block.text).join("\n") || undefined;
+}
+const clock = new Intl.DateTimeFormat(undefined, {hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"});
+export function watchClock(iso) {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return "";
+  const day = date.toDateString() === new Date().toDateString() ? "" : date.toLocaleDateString() + " ";
+  return day + clock.format(date);
+}
+export function watchInterval(ms) {
+  const parts = [];
+  for (const [unit, size] of [["d", 86400000], ["h", 3600000], ["m", 60000], ["s", 1000]]) {
+    if (ms >= size) parts.push(Math.floor(ms / size) + unit);
+    ms %= size;
+  }
+  if (ms) parts.push(ms + "ms");
+  return parts.join(" ") || "0s";
 }
 export function activityInfo(row) {
   const tool = row.tool || row.label || "",
@@ -108,9 +129,9 @@ export function activityInfo(row) {
     unit = "time";
     object = args.to;
   } else if (tool === "watch_run") {
-    verb = "Checked run";
-    unit = "time";
-    object = args.label || args.jobId || args.action;
+    verb = {start: args.kind === "timer" ? "Scheduled" : "Started", cancel: "Cancelled", list: "Listed"}[args.action] || "Checked";
+    unit = args.kind === "timer" ? "timer" : "watch";
+    object = row.watch?.label || args.label || args.jobId || args.kind || (args.action === "list" ? "watches" : "watch");
   } else if (tool === "codemode") {
     verb = "Ran tool batch";
     unit = "time";
@@ -135,6 +156,14 @@ export function activityInfo(row) {
     unit = "time";
   }
   const extra = [];
+  if (tool === "watch_run" && args.action === "start" && !row.isError) {
+    const { at, deadlineAt, everyMs } = row.watch ?? args;
+    if (at) extra.push((everyMs ? "First " : "At ") + watchClock(at));
+    else if (args.afterMs) extra.push("After " + watchInterval(args.afterMs));
+    if (everyMs) extra.push("Every " + watchInterval(everyMs));
+    if (deadlineAt) extra.push("Timeout " + watchClock(deadlineAt));
+    else if (args.timeoutMs) extra.push("Timeout " + watchInterval(args.timeoutMs));
+  }
   if (row.diff) {
     const lines = row.diff.split("\n");
     const n = lines.filter((l) => /^\+(?!\+\+)/.test(l)).length,
@@ -143,7 +172,7 @@ export function activityInfo(row) {
   }
   if (row.hits) extra.push(row.hits.length + (row.hits.length === 1 ? " hit" : " hits"));
   if (row.exitCode != null) extra.push("exit " + row.exitCode);
-  if (Number.isFinite(row.durationMs))
+  if (Number.isFinite(row.durationMs) && !(tool === "watch_run" && extra.length))
     extra.push(
       (row.durationMs / 1000).toLocaleString("en", {
         maximumFractionDigits: 1,
@@ -179,7 +208,10 @@ export function activitySummary(rows) {
     groups.set(verb, g);
   }
   const label = [...groups]
-    .map(([verb, { count, unit }]) => unit === "time" && ["Start agent", "Status check", "Result lookup"].includes(verb) ? verb + " × " + count : verb + " " + count + " " + unit + (count === 1 ? "" : "s"))
+    .map(([verb, { count, unit }]) => {
+      if (unit === "time" && ["Start agent", "Status check", "Result lookup"].includes(verb)) return verb + " × " + count;
+      return verb + " " + count + " " + unit + (count === 1 ? "" : unit === "watch" ? "es" : "s");
+    })
     .join(", ");
   if (running) return { label, phase: "running", running };
   if (tools && failed === tools)
@@ -191,6 +223,10 @@ export function activitySummary(rows) {
 
 // Keep only the fields the card uses; a result can contain a full job snapshot.
 export function researchReceipt(tool, details) {
+  if (tool === "watch_run" && details?.watch) {
+    const { label, at, deadlineAt, everyMs } = details.watch;
+    return { watch: { label, at, deadlineAt, everyMs } };
+  }
   const messageId = details?.messageId || details?.message?.id;
   if (!["subagent", "pi_subagent"].includes(tool) || !details)
     return { messageId };

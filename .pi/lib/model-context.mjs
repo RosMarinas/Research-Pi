@@ -1,5 +1,8 @@
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+
+const FORBIDDEN_MODEL_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export function parseContextWindow(value) {
 	if (value === "inherit") return null;
@@ -19,7 +22,9 @@ export async function readModelConfig(agentDir) {
 }
 
 export async function setModelContextWindow(agentDir, provider, modelId, tokens) {
-	if (!provider || !modelId || provider === "__proto__" || modelId === "__proto__") throw new Error("A provider/model ID is required");
+	if (!provider || !modelId || FORBIDDEN_MODEL_KEYS.has(provider) || FORBIDDEN_MODEL_KEYS.has(modelId)) {
+		throw new Error("A provider/model ID is required");
+	}
 	const path = join(agentDir, "models.json");
 	const config = await readModelConfig(agentDir);
 	config.providers ??= {};
@@ -38,6 +43,13 @@ export async function setModelContextWindow(agentDir, provider, modelId, tokens)
 		}
 	}
 	await mkdir(agentDir, { recursive: true, mode: 0o700 });
-	await writeFile(path, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+	const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		await writeFile(tempPath, JSON.stringify(config, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+		await rename(tempPath, path);
+	} catch (error) {
+		await unlink(tempPath).catch(() => {});
+		throw error;
+	}
 	return path;
 }

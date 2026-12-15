@@ -23,9 +23,16 @@ export function bindWebTree(runtime, mode) {
         session.prompt(text, {...options, source:"extension", preflightResult: status => {
           acknowledged = true;
           resolve({accepted:true, status});
-        }}).catch(error => {
-          if (!acknowledged) reject(error);
-          else if (runtime.session === session) onError(error);
+        }}).then(() => {
+          if (!acknowledged) {
+            acknowledged = true;
+            resolve({accepted:false});
+          }
+        }, error => {
+          if (!acknowledged) {
+            acknowledged = true;
+            reject(error);
+          } else if (runtime.session === session) onError(error);
         });
       });
     },
@@ -36,6 +43,20 @@ export function bindWebTree(runtime, mode) {
         streaming: session.isStreaming, compacting: session.isCompacting, retrying: session.isRetrying,
         queue: { count: session.pendingMessageCount, steering: preview(session.getSteeringMessages()),
           followUp: preview(session.getFollowUpMessages()) },
+      };
+    },
+    clearQueue() {
+      const session = runtime.session;
+      if (typeof session?.clearQueue !== "function") {
+        return { steering: [], followUp: [], cleared: 0 };
+      }
+      const cleared = session.clearQueue() || {};
+      const steering = Array.isArray(cleared.steering) ? cleared.steering : [];
+      const followUp = Array.isArray(cleared.followUp) ? cleared.followUp : [];
+      return {
+        steering,
+        followUp,
+        cleared: steering.length + followUp.length,
       };
     },
     observeTurn(changed) {
@@ -89,7 +110,8 @@ export function bindWebTree(runtime, mode) {
         throw Error("Session fork receipt is no longer available");
       return op;
     },
-    controls: (name, change) => webControls(runtime,mode,name,change),
+    controls: (name, change) =>
+      name === "queue.clear" ? tree.clearQueue() : webControls(runtime, mode, name, change),
     compactionSettings: model => runtime.session.settingsManager.getCompactionSettings(model),
     preferences: () => ({doubleEscape:runtime.session.settingsManager.getDoubleEscapeAction(), historyFilter:runtime.session.settingsManager.getTreeFilterMode()}),
     stats: () => runtime.session.getSessionStats(),

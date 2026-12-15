@@ -1,12 +1,82 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
-import { chmod, copyFile, mkdir, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, link, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { mapProviderSystemPrompt } from "../lib/provider-system-prompt.mjs";
-import { resolveBoundaryPath, resolveProjectRoot } from "../lib/project-boundary.mjs";
+import { isWithinRoot, resolveBoundaryPath, resolveProjectRoot } from "../lib/project-boundary.mjs";
 
 const MAX_CODEMODE_CONTEXT_CHARS = 8_000;
 const PARTIAL_CORE_TOOLS = new Set(["bash", "powershell", "read", "grep", "find", "ls"]);
+const CONTEXT_ARTIFACT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CONTEXT_ARTIFACT_MAX_BYTES = 256 * 1024 * 1024;
+const projectRootCache = new Map<string, string>();
+
+async function cachedProjectRoot(cwd: string): Promise<string> {
+	const cached = projectRootCache.get(cwd);
+	if (cached) return cached;
+	const root = await resolveProjectRoot(cwd);
+	if (projectRootCache.size >= 64) {
+		const oldest = projectRootCache.keys().next().value;
+		if (oldest !== undefined) projectRootCache.delete(oldest);
+	}
+	projectRootCache.set(cwd, root);
+	return root;
+}
+
+function sessionArtifactKey(sessionId: string): string {
+	return /^[a-zA-Z0-9_-]+$/.test(sessionId) ? sessionId : createHash("sha256").update(sessionId).digest("hex");
+}
+
+async function pruneContextArtifacts(cwd: string, activeSessionId?: string) {
+	const root = await cachedProjectRoot(cwd);
+	const artifactsRoot = join(root, "tmp", "pi", "context-artifacts");
+	const boundary = await resolveBoundaryPath(root, artifactsRoot, { rootIsCanonical: true });
+	if (!boundary.inside || boundary.sensitive) return;
+	let entries;
+	try {
+		entries = await readdir(boundary.resolvedPath, { withFileTypes: true });
+	} catch (error: any) {
+		if (error?.code === "ENOENT") return;
+		throw error;
+	}
+	const activeKey = activeSessionId ? sessionArtifactKey(activeSessionId) : undefined;
+	const now = Date.now();
+	const candidates: Array<{ path: string; mtimeMs: number; bytes: number }> = [];
+	for (const entry of entries) {
+		if (entry.isSymbolicLink() || entry.name === activeKey) continue;
+		const entryPath = join(boundary.resolvedPath, entry.name);
+		try {
+			const entryStat = await stat(entryPath);
+			let latestMtime = entryStat.mtimeMs;
+			let totalBytes = entryStat.isFile() ? entryStat.size : 0;
+			if (entry.isDirectory()) {
+				const files = await readdir(entryPath, { withFileTypes: true }).catch(() => []);
+				for (const file of files) {
+					if (file.isSymbolicLink()) continue;
+					const fileStat = await stat(join(entryPath, file.name)).catch(() => null);
+					if (!fileStat) continue;
+					totalBytes += fileStat.size;
+					if (fileStat.mtimeMs > latestMtime) latestMtime = fileStat.mtimeMs;
+				}
+			}
+			if (now - latestMtime > CONTEXT_ARTIFACT_TTL_MS) {
+				await rm(entryPath, { recursive: true, force: true }).catch(() => {});
+			} else {
+				candidates.push({ path: entryPath, mtimeMs: latestMtime, bytes: totalBytes });
+			}
+		} catch {
+			// Ignore races with concurrent cleanup.
+		}
+	}
+	let remainingBytes = candidates.reduce((sum, item) => sum + item.bytes, 0);
+	if (remainingBytes <= CONTEXT_ARTIFACT_MAX_BYTES) return;
+	candidates.sort((left, right) => left.mtimeMs - right.mtimeMs);
+	for (const item of candidates) {
+		if (remainingBytes <= CONTEXT_ARTIFACT_MAX_BYTES) break;
+		await rm(item.path, { recursive: true, force: true }).catch(() => {});
+		remainingBytes -= item.bytes;
+	}
+}
 
 const NATIVE_IDENTITY =
 	"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
@@ -89,15 +159,25 @@ export function partialToolResultReceipt(event: any, artifactPath?: string): str
 async function persistContextArtifact(event: any, ctx: any, prefix: string, sourcePath: string | null, text: string) {
 	const sessionId = String(ctx.sessionManager.getSessionId());
 	const callKey = createHash("sha256").update(String(event.toolCallId)).digest("hex").slice(0, 20);
-	const sessionKey = /^[a-zA-Z0-9_-]+$/.test(sessionId) ? sessionId : createHash("sha256").update(sessionId).digest("hex");
-	const root = await resolveProjectRoot(ctx.cwd);
-	const artifactDir = join(root, "tmp", "pi", "context-artifacts", sessionKey);
+	const sessionKey = sessionArtifactKey(sessionId);
+	const root = await cachedProjectRoot(ctx.cwd);
+	const runtimeTmp = join(root, "tmp", "pi");
+	const artifactDir = join(runtimeTmp, "context-artifacts", sessionKey);
 	const artifactPath = join(artifactDir, `${prefix}-${callKey}.txt`);
-	const boundary = await resolveBoundaryPath(root, artifactPath);
+	const boundary = await resolveBoundaryPath(root, artifactPath, { rootIsCanonical: true });
 	if (!boundary.inside || boundary.sensitive) throw new Error("Context artifact path crosses the project boundary");
 	await mkdir(artifactDir, { recursive: true, mode: 0o700 });
 	if (sourcePath) {
-		await copyFile(sourcePath, artifactPath);
+		let linked = false;
+		if (isWithinRoot(runtimeTmp, sourcePath)) {
+			try {
+				await link(sourcePath, artifactPath);
+				linked = true;
+			} catch {
+				// Fall back to copyFile across filesystems, existing targets, or restricted link environments.
+			}
+		}
+		if (!linked) await copyFile(sourcePath, artifactPath);
 		await chmod(artifactPath, 0o600);
 	} else {
 		await writeFile(artifactPath, text, { encoding: "utf8", mode: 0o600 });
@@ -111,6 +191,9 @@ export function applyResearchIdentity(systemPrompt: string): string {
 }
 
 export default function (pi: ExtensionAPI) {
+	pi.on("session_start", (_event, ctx) => {
+		if (ctx?.cwd) void pruneContextArtifacts(ctx.cwd, ctx.sessionManager?.getSessionId?.()).catch(() => {});
+	});
 	// An earlier extension (e.g. full-access boundary messaging) may force a
 	// complete prompt, which Core applies after context hooks. Normalize it too.
 	pi.on("before_agent_start", (event) => {

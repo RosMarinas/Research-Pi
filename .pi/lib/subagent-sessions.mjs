@@ -3,8 +3,10 @@ import { runtimePerformance } from "./runtime-performance.mjs";
 import { buildSubagentSystemPrompt } from "./research-prompts.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { sanitizeBoundaryEnvironment, sanitizeWslInteropEnvironment, assertWslFullAccess } from "./project-boundary.mjs";
 import { assertWslHostCommand } from "./host-capabilities.mjs";
@@ -17,7 +19,66 @@ import { normalizeWorkstreamId } from "./research-workstreams.mjs";
 
 const FINAL_STATUSES = new Set(["completed", "failed", "cancelled", "input_required"]);
 const BACKENDS = new Set(["pi", "antigravity"]);
+const DELTA_EVENT_TYPES = new Set(["assistant_delta", "thinking_delta"]);
 const MAX_EVENTS = 240;
+const REHYDRATE_CONCURRENCY = 16;
+
+function isSafeJobId(id) {
+	return typeof id === "string" && id.length > 0 && !id.includes("/") && !id.includes("\\") && id !== "." && id !== ".." && !id.includes("..");
+}
+
+async function mapBounded(items, concurrency, mapper) {
+	if (!items.length) return [];
+	const results = new Array(items.length);
+	let cursor = 0;
+	const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+		while (cursor < items.length) {
+			const index = cursor++;
+			results[index] = await mapper(items[index], index);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
+function deltaJobView(job) {
+	return {
+		id: job.id,
+		actionId: job.actionId,
+		actorId: job.actorId,
+		backend: job.backend,
+		role: job.role,
+		mode: job.role,
+		status: job.status,
+		stalled: Boolean(job.stalled),
+		turn: job.turn,
+		residency: job.residency ?? (job.closed ? "closed" : "warm"),
+		cwd: job.cwd,
+		workspaceKey: job.workspaceKey,
+		projectKey: job.projectKey,
+		branchId: job.branchId ?? null,
+		workstreamId: job.workstreamId ?? null,
+		researchTrackRef: job.researchTrackRef,
+	};
+}
+
+function scheduleKillEscalation(child, { firstSignal = "SIGTERM", delayMs = 3_000 } = {}) {
+	if (!child || child.exitCode != null || child.signalCode != null) return;
+	try { child.kill(firstSignal); } catch { return; }
+	let exited = false;
+	const timer = setTimeout(() => {
+		if (exited || child.exitCode != null || child.signalCode != null) return;
+		try { child.kill("SIGKILL"); } catch { /* already exited */ }
+	}, delayMs);
+	timer.unref?.();
+	const clear = () => {
+		if (exited) return;
+		exited = true;
+		clearTimeout(timer);
+	};
+	child.once?.("close", clear);
+	child.once?.("exit", clear);
+}
 const DEFAULT_STARTUP_STALL_MS = (() => {
 	const raw = process.env.RESEARCH_PI_SUBAGENT_STARTUP_STALL_MS;
 	if (raw === undefined || raw === "") return 90_000;
@@ -94,6 +155,7 @@ function publicJob(job) {
 		reportToLeader: job.reportToLeader,
 		result: job.result,
 		error: job.error,
+		...(job.cancelledByShutdown ? { cancelledByShutdown: true } : {}),
 		backendSessionId: job.backendSessionId,
 		conversationId: job.conversationId,
 		sessionId: job.sessionId,
@@ -229,6 +291,8 @@ export function createSubagentSessionManager(options = {}) {
 	const boundaryExtension = options.boundaryExtension
 		?? (process.env.RESEARCH_PI_HARNESS_ROOT ? join(process.env.RESEARCH_PI_HARNESS_ROOT, ".pi", "extensions", "project-boundary.ts") : null);
 	const onUpdate = options.onUpdate ?? (async () => {});
+	const onDelta = typeof options.onDelta === "function" ? options.onDelta : null;
+	const cancelGraceMs = Number.isFinite(Number(options.cancelGraceMs)) ? Math.max(50, Number(options.cancelGraceMs)) : 5_000;
 	const policy = { ...runtimeMemoryPolicy(), ...options.memoryPolicy };
 	const clock = options.clock ?? Date.now;
 	const startupStallMs = Number.isFinite(Number(options.startupStallMs))
@@ -270,6 +334,22 @@ export function createSubagentSessionManager(options = {}) {
 		job.hibernateRequest = null;
 		request?.resolve(accepted);
 	};
+	const armHibernateTimer = (job, request, timeoutMs = 10_000) => {
+		clearTimeout(job.hibernateTimer);
+		job.hibernateTimer = setTimeout(() => {
+			if (job.hibernateRequest !== request) return;
+			if (request.committing || request.accepted) {
+				scheduleKillEscalation(job.child, { firstSignal: "SIGTERM", delayMs: 2_000 });
+				job.hibernateTimer = setTimeout(() => {
+					if (job.hibernateRequest === request) finishHibernate(job, false);
+				}, 3_000);
+				job.hibernateTimer.unref();
+				return;
+			}
+			finishHibernate(job, false);
+		}, timeoutMs);
+		job.hibernateTimer.unref();
+	};
 	const sweepIdle = async () => {
 		if (disposed || sweeping) return [];
 		sweeping = true;
@@ -282,9 +362,15 @@ export function createSubagentSessionManager(options = {}) {
 				const id = randomUUID();
 				let resolveSleep;
 				const promise = new Promise(resolve => { resolveSleep = resolve; });
-				job.hibernateRequest = { id, turn: job.turn, promise, resolve: resolveSleep };
-				job.hibernateTimer = setTimeout(() => finishHibernate(job), 10_000); job.hibernateTimer.unref();
-				writeRecord(job.child, { type: "hibernate", id, sessionId: job.sessionId });
+				const request = { id, turn: job.turn, promise, resolve: resolveSleep, committing: false, accepted: false };
+				job.hibernateRequest = request;
+				armHibernateTimer(job, request, 10_000);
+				try {
+					writeRecord(job.child, { type: "hibernate", id, sessionId: job.sessionId });
+				} catch {
+					finishHibernate(job, false);
+					continue;
+				}
 				requested.push(job.id);
 			}
 			return requested;
@@ -304,19 +390,36 @@ export function createSubagentSessionManager(options = {}) {
 	const unsubscribePerformance = runtimePerformance.onToggle(configurePerformance);
 	configurePerformance();
 
-	const emit = async (job, event) => {
+	const emit = async (job, event, { wasStalled = false } = {}) => {
 		if (event) {
 			retainEvent(job.events, { at: now(), ...event }, policy.eventBytes, MAX_EVENTS);
 		}
-		await onUpdate(publicJob(job), event ?? null);
+		const isDelta = Boolean(
+			event
+			&& !wasStalled
+			&& (DELTA_EVENT_TYPES.has(event.type) || event.raw?.step_type === "agent_response"),
+		);
+		try {
+			if (isDelta && onDelta) {
+				await onDelta(job, event);
+			} else if (isDelta) {
+				await onUpdate(deltaJobView(job), event);
+			} else {
+				await onUpdate(publicJob(job), event ?? null);
+			}
+		} catch {
+			// Isolate non-fatal observer/UI errors from child lifecycle management.
+		}
 	};
 
 	const clearTurnTimers = (job) => {
 		if (job.startupTimer) { clearTimeout(job.startupTimer); job.startupTimer = undefined; }
 		if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = undefined; }
+		if (job.cancelTimer) { clearTimeout(job.cancelTimer); job.cancelTimer = undefined; }
 	};
 
 	const markTurnActivity = (job) => {
+		const wasStalled = Boolean(job.stalled);
 		job.hasTurnActivity = true;
 		job.lastActivityAt = now();
 		if (job.startupTimer) { clearTimeout(job.startupTimer); job.startupTimer = undefined; }
@@ -324,6 +427,7 @@ export function createSubagentSessionManager(options = {}) {
 			job.stalled = false;
 			job.stallReason = null;
 		}
+		return wasStalled;
 	};
 
 	const armTurnTimers = (job, turn) => {
@@ -354,7 +458,7 @@ export function createSubagentSessionManager(options = {}) {
 					if (job.backend === "pi" && job.child?.stdin?.writable) {
 						writeRecord(job.child, { id: `abort-timeout-${turn}`, type: "abort" });
 					}
-					job.child?.kill("SIGTERM");
+					scheduleKillEscalation(job.child, { firstSignal: "SIGTERM", delayMs: 3_000 });
 				} catch {
 					// Process may already have exited.
 				}
@@ -385,12 +489,25 @@ export function createSubagentSessionManager(options = {}) {
 
 	// Preserve provider event order even when an update writes the Runtime ledger.
 	const enqueue = (job, operation) => {
-		job.records = job.records.then(operation).catch((error) => settle(job, "failed", null, error.message));
+		job.records = job.records.then(operation).catch(async (error) => {
+			try {
+				if (!FINAL_STATUSES.has(job.status)) {
+					await settle(job, "failed", null, error?.message ?? String(error));
+				}
+			} catch {
+				// Never leave job.records permanently rejected.
+			}
+		});
 		return job.records;
 	};
 
 	const beginTurn = async (job, body, source = "research-leader", messageId = null, reportToLeader = source !== "user", images) => {
 		clearTurnTimers(job);
+		for (const request of job.approvals.values()) request.abort();
+		job.approvals.clear();
+		job.pendingRequest = null;
+		job.nativeBlocked = false;
+		job.cancelledByShutdown = false;
 		job.idleSince = null;
 		job.reportToLeader = reportToLeader;
 		job.turn += 1;
@@ -436,9 +553,10 @@ export function createSubagentSessionManager(options = {}) {
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		job.child = child;
+		const stdoutDecoder = new StringDecoder("utf8");
 		let buffer = "";
 		child.stdout.on("data", (chunk) => {
-			buffer += chunk.toString();
+			buffer += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
 			const lines = buffer.split("\n");
 			buffer = lines.pop() ?? "";
 			for (const line of lines) void enqueue(job, () => handlePiRecord(job, line));
@@ -450,8 +568,12 @@ export function createSubagentSessionManager(options = {}) {
 		child.on("close", (code, signal) => {
 			if (job.child !== child) return;
 			job.closed = true;
+			if (disposed) return;
 			void enqueue(job, async () => {
+				if (disposed) return;
+				buffer += stdoutDecoder.end();
 				if (buffer.trim()) await handlePiRecord(job, buffer);
+				if (disposed) return;
 				if (job.hibernateRequest?.accepted && !job.retired) {
 					trimClosed(job);
 					await persistJob(job, { residency: "cold" });
@@ -461,10 +583,11 @@ export function createSubagentSessionManager(options = {}) {
 					return;
 				}
 				finishHibernate(job);
-				if (!FINAL_STATUSES.has(job.status)) {
+				if (!FINAL_STATUSES.has(job.status) || job.status === "input_required") {
 					const detail = job.stderr ? `: ${redactSensitiveText(job.stderr)}` : "";
 					await settle(job, job.cancelling ? "cancelled" : "failed", null, `Pi runner exited (${code ?? "?"}${signal ? `, ${signal}` : ""})${detail}`);
 				}
+				if (disposed) return;
 				await saveResult(job); trimClosed(job);
 				await persistJob(job, { residency: "closed" });
 				job.residency = "closed";
@@ -496,7 +619,11 @@ export function createSubagentSessionManager(options = {}) {
 				await saveResult(job);
 				job.resumeSessionFile = path;
 				if (options.canHibernate && !await options.canHibernate(publicJob(job))) { finishHibernate(job); job.idleSince = clock(); return; }
-				if (job.hibernateRequest === request && request.turn === job.turn) writeRecord(job.child, { type: "hibernate_commit", id: request.id, sessionId: job.sessionId });
+				if (job.hibernateRequest === request && request.turn === job.turn) {
+					request.committing = true;
+					armHibernateTimer(job, request, 10_000);
+					writeRecord(job.child, { type: "hibernate_commit", id: request.id, sessionId: job.sessionId });
+				}
 			} catch (error) {
 				finishHibernate(job); job.idleSince = clock();
 				await emit(job, { type: "memory_warning", summary: `Hibernation skipped: ${compact(redactSensitiveText(error.message), 300)}` });
@@ -508,20 +635,33 @@ export function createSubagentSessionManager(options = {}) {
 			if (!request || request.id !== record.id) return;
 			if (!record.accepted || request.turn !== job.turn) { finishHibernate(job); job.idleSince = clock(); return; }
 			request.accepted = true;
+			job.residency = "hibernating";
+			armHibernateTimer(job, request, 10_000);
 			return;
 		}
 		if (record.type === "performance_sample") { job.performance = record.sample; return; }
 		if (record.type === "native_status") {
-			if (record.state === "blocked" && job.status === "running") {
+			if (record.state === "blocked" && job.status === "running" && job.pendingRequest?.route !== "leader") {
 				markTurnActivity(job);
+				const question = String(record.message || record.title || "Waiting for local terminal input").trim() || "Waiting for local terminal input";
+				const summary = String(record.message ?? "").trim();
 				job.nativeBlocked = true; job.status = "input_required";
-				job.pendingRequest = { id: randomUUID(), kind: record.kind, summary: record.message };
-				job.progress = `${record.message ?? "Input required"} — open /watch to respond`;
+				job.pendingRequest = {
+					id: randomUUID(),
+					kind: record.kind ?? "native_blocked",
+					question,
+					summary,
+					respondable: false,
+					deliveryMode: "notify",
+				};
+				job.progress = `${record.message || record.title || "Input required"} — open /watch to respond`;
 				await emit(job, { type: "input_required", summary: job.progress });
-			} else if (record.state !== "blocked" && job.nativeBlocked && job.pendingRequest?.route !== "leader") {
+			} else if (record.state !== "blocked" && (job.nativeBlocked || (job.status === "input_required" && job.pendingRequest)) && job.pendingRequest?.route !== "leader") {
 				markTurnActivity(job);
-				job.nativeBlocked = false; job.pendingRequest = null; job.status = "running";
-				await emit(job, { type: "progress", summary: "Native input resolved" });
+				job.nativeBlocked = false; job.pendingRequest = null;
+				if (job.status === "input_required") job.status = "running";
+				job.progress = "Native input resolved";
+				await emit(job, { type: "progress", summary: job.progress });
 			}
 		} else if (record.type === "subagent_ready") {
 			job.nativeTerminal = record.nativeTerminal;
@@ -530,6 +670,9 @@ export function createSubagentSessionManager(options = {}) {
 			markTurnActivity(job);
 			if (FINAL_STATUSES.has(job.status)) {
 				finishHibernate(job);
+				for (const request of job.approvals.values()) request.abort();
+				job.approvals.clear();
+				job.pendingRequest = null; job.nativeBlocked = false; job.cancelledByShutdown = false;
 				job.reportToLeader = false;
 				job.turn += 1; job.actionId = `action:${job.id}:turn-${job.turn}`;
 				job.status = "running"; job.result = null; job.finishedAt = null; job.error = null; job.lastResponse = ""; job.lastStopReason = null; job.cancelling = false;
@@ -538,8 +681,12 @@ export function createSubagentSessionManager(options = {}) {
 		} else if (record.type === "message_update") {
 			const update = record.assistantMessageEvent;
 			if (["text_delta", "thinking_delta"].includes(update?.type)) {
-				markTurnActivity(job);
-				await emit(job, { type: update.type === "text_delta" ? "assistant_delta" : "thinking_delta", text: update.delta });
+				const wasStalled = markTurnActivity(job);
+				await emit(
+					job,
+					{ type: update.type === "text_delta" ? "assistant_delta" : "thinking_delta", text: update.delta },
+					{ wasStalled },
+				);
 			}
 		} else if (record.type === "response" && record.command === "get_state" && record.success) {
 			if (!job.resumeSessionFile && record.data?.sessionFile) {
@@ -586,12 +733,34 @@ export function createSubagentSessionManager(options = {}) {
 		} else if (record.type === "extension_ui_request") {
 			if (["select", "confirm", "input", "editor"].includes(record.method) && record.id) {
 				markTurnActivity(job);
+				const controller = new AbortController();
+				job.approvals.set(record.id, controller);
+				job.pendingRequest = {
+					id: record.id,
+					kind: record.pendingRequest?.kind ?? record.method,
+					title: record.title ?? null,
+					question: record.message || record.title || null,
+					summary: record.message ?? "",
+					route: "leader",
+				};
+				job.nativeBlocked = true;
 				job.progress = `${record.method} request awaiting the Leader UI`;
 				await emit(job, { type: "progress", summary: job.progress });
-				const response = await options.onUiRequest?.(publicJob(job), record);
-				writeRecord(job.child, { ...response, type: "extension_ui_response", id: record.id, ...(!response ? { cancelled: true } : {}) });
-				job.progress = response && !response.cancelled ? "Leader UI responded; continuing" : "Leader UI unavailable or request cancelled";
-				await emit(job, { type: "progress", summary: job.progress });
+				const respond = (response) => enqueue(job, async () => {
+					if (job.approvals.get(record.id) !== controller || job.closed) return;
+					job.approvals.delete(record.id);
+					writeRecord(job.child, { ...response, type: "extension_ui_response", id: record.id, ...(!response ? { cancelled: true } : {}) });
+					if (job.pendingRequest?.id === record.id) {
+						job.pendingRequest = null;
+						job.nativeBlocked = false;
+						if (job.status === "input_required") job.status = "running";
+					}
+					job.progress = response && !response.cancelled ? "Leader UI responded; continuing" : "Leader UI unavailable or request cancelled";
+					await emit(job, { type: "progress", summary: job.progress });
+				});
+				// Do not block job.records while waiting for the Leader UI dialog.
+				void Promise.resolve().then(() => options.onUiRequest?.(publicJob(job), record, { signal: controller.signal }))
+					.then((response) => respond(response), () => respond({ cancelled: true }));
 			}
 		} else if (record.type === "tool_execution_start") {
 			markTurnActivity(job);
@@ -636,9 +805,10 @@ export function createSubagentSessionManager(options = {}) {
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		job.child = child;
+		const stdoutDecoder = new StringDecoder("utf8");
 		let buffer = "";
 		child.stdout.on("data", (chunk) => {
-			buffer += chunk.toString();
+			buffer += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
 			const lines = buffer.split("\n");
 			buffer = lines.pop() ?? "";
 			for (const line of lines) void enqueue(job, () => handleAntigravityRecord(job, line));
@@ -650,9 +820,14 @@ export function createSubagentSessionManager(options = {}) {
 		child.on("close", (code, signal) => {
 			if (job.child !== child) return;
 			job.closed = true;
+			if (disposed) return;
 			void enqueue(job, async () => {
+				if (disposed) return;
+				buffer += stdoutDecoder.end();
 				if (buffer.trim()) await handleAntigravityRecord(job, buffer);
+				if (disposed) return;
 				if (!FINAL_STATUSES.has(job.status)) await settle(job, job.cancelling ? "cancelled" : "failed", null, `Antigravity runner exited (${code ?? "?"}${signal ? `, ${signal}` : ""})`);
+				if (disposed) return;
 				await saveResult(job); trimClosed(job);
 				await persistJob(job, { residency: "closed" });
 				job.residency = "closed";
@@ -679,7 +854,7 @@ Task: ${task}`);
 			return;
 		}
 		if (record.event === "step_update") {
-			markTurnActivity(job);
+			const wasStalled = markTurnActivity(job);
 			const step = record.step_update ?? {};
 			const info = step.tool_info ?? {};
 			const summary = step.step_type === "tool"
@@ -687,7 +862,7 @@ Task: ${task}`);
 				: step.step_type === "agent_response" ? compact(step.text_delta, 300) : `${step.step_type ?? "step"} ${String(step.state ?? "").toLowerCase()}`;
 			if (summary) {
 				job.progress = summary;
-				await emit(job, { type: step.step_type === "tool" ? "tool" : step.subagent_info ? "child" : "progress", summary, raw: step });
+				await emit(job, { type: step.step_type === "tool" ? "tool" : step.subagent_info ? "child" : "progress", summary, raw: step }, { wasStalled });
 			}
 			return;
 		}
@@ -772,6 +947,9 @@ Task: ${task}`);
 			waiters: [],
 			stderr: "",
 			cancelling: false,
+			cancelledByShutdown: false,
+			pendingRequest: null,
+			nativeBlocked: false,
 			child: null,
 			backendSessionId: null,
 			conversationId: null,
@@ -780,16 +958,53 @@ Task: ${task}`);
 		};
 		jobs.set(id, job);
 		actorJobs.set(job.actorId, id);
-		await emit(job, { type: "progress", summary: "starting runner" });
-		if (backend === "pi") await startPi(job, input.task);
-		else await startAntigravity(job, input.task);
-		return publicJob(job);
+		try {
+			await emit(job, { type: "progress", summary: "starting runner" });
+			if (backend === "pi") await startPi(job, input.task);
+			else await startAntigravity(job, input.task);
+			return publicJob(job);
+		} catch (error) {
+			clearTurnTimers(job);
+			finishHibernate(job, false);
+			for (const request of job.approvals.values()) request.abort();
+			job.approvals.clear();
+			if (job.child) {
+				const failedChild = job.child;
+				job.child = null;
+				job.closed = true;
+				scheduleKillEscalation(failedChild, { firstSignal: "SIGTERM", delayMs: 2_000 });
+			}
+			if (jobs.get(id) === job) jobs.delete(id);
+			if (actorJobs.get(job.actorId) === id) actorJobs.delete(job.actorId);
+			throw error;
+		}
+	};
+
+	const readRetiredJobFromDisk = (id) => {
+		if (!isSafeJobId(id)) return null;
+		try {
+			const data = JSON.parse(readFileSync(join(stateRoot, "subagents", id, "job.json"), "utf8"));
+			if (!data || typeof data !== "object" || data.id !== id || !data.retired) return null;
+			return publicJob({
+				...data,
+				task: null,
+				events: [],
+				closed: true,
+				retired: true,
+				residency: "retired",
+				nativeTerminal: null,
+			});
+		} catch {
+			return null;
+		}
 	};
 
 	const get = (id) => {
 		const job = jobs.get(id);
-		if (!job) throw new Error(`Unknown subagent job: ${id}`);
-		return publicJob(job);
+		if (job) return publicJob(job);
+		const retired = readRetiredJobFromDisk(id);
+		if (retired) return retired;
+		throw new Error(`Unknown subagent job: ${id}`);
 	};
 
 	const getByActor = (actorId) => {
@@ -804,8 +1019,10 @@ Task: ${task}`);
 		if (job.actorId !== actorId) throw new Error("The job does not belong to this Actor");
 		const body = String(message?.body ?? message ?? "").trim();
 		if (!body) throw new Error("Subagent message body is required");
-		if (job.hibernateRequest) await job.hibernateRequest.promise;
-		if (job.waking) await job.waking;
+		while (job.hibernateRequest || job.waking) {
+			if (job.hibernateRequest) await job.hibernateRequest.promise;
+			if (job.waking) await job.waking;
+		}
 		if (job.closed && message.metadata?.watchId) await job.records;
 		// Bind the caller only after the old process's final callback released
 		// its context. This hook is synchronous and precedes any restored prompt.
@@ -826,7 +1043,10 @@ Task: ${task}`);
 			return { status: "delivered", detail: `restored saved Pi Session ${job.sessionId}` };
 		}
 		if (restoreForWatch && job.backend === "antigravity" && job.conversationId) {
-			await startAntigravity(job, body, message);
+			job.waking = (async () => {
+				await startAntigravity(job, body, message);
+			})();
+			try { await job.waking; } finally { job.waking = null; }
 			return { status: "delivered", detail: `resumed Antigravity conversation ${job.conversationId}` };
 		}
 		if (job.closed) return { status: "queued", detail: "The backend process has closed; start a new subagent" };
@@ -880,6 +1100,10 @@ Task: ${task}`);
 		if (job.cancelling || (FINAL_STATUSES.has(job.status) && !job.nativeBlocked)) return publicJob(job);
 		const action = job.actionId;
 		clearTurnTimers(job);
+		for (const request of job.approvals.values()) request.abort();
+		job.approvals.clear();
+		job.pendingRequest = null;
+		job.nativeBlocked = false;
 		job.cancelling = true;
 		job.stalled = false;
 		job.stallReason = null;
@@ -889,6 +1113,13 @@ Task: ${task}`);
 		if (job.actionId !== action || job.status !== "cancelling") return publicJob(job);
 		if (job.backend === "pi" && job.child?.stdin?.writable) writeRecord(job.child, { id: `abort-${job.turn}`, type: "abort" });
 		else job.child?.kill("SIGINT");
+		if (job.child) {
+			job.cancelTimer = setTimeout(() => {
+				if (disposed || job.closed || job.actionId !== action || FINAL_STATUSES.has(job.status)) return;
+				scheduleKillEscalation(job.child, { firstSignal: "SIGTERM", delayMs: 3_000 });
+			}, cancelGraceMs);
+			job.cancelTimer.unref?.();
+		}
 		return publicJob(job);
 	};
 
@@ -914,57 +1145,66 @@ Task: ${task}`);
 
 	const dispose = async () => {
 		disposed = true; clearInterval(performanceTimer); clearInterval(idleTimer); unsubscribePerformance();
+		const pendingPersists = [];
 		for (const job of jobs.values()) {
 			clearTurnTimers(job);
 			for (const request of job.approvals.values()) request.abort();
 			job.approvals.clear();
-			if (!FINAL_STATUSES.has(job.status)) {
+			const child = job.child;
+			if (!FINAL_STATUSES.has(job.status) || job.status === "input_required") {
 				job.cancelling = true;
-				job.child?.kill("SIGTERM");
+				job.cancelledByShutdown = true;
+				job.pendingRequest = null;
+				job.nativeBlocked = false;
+				scheduleKillEscalation(child, { firstSignal: "SIGTERM", delayMs: 2_000 });
 				await settle(job, "cancelled", null, "Research Pi session closed");
+			} else if (child && !job.closed) {
+				child.stdin?.end();
+				let exited = false;
+				const fallback = setTimeout(() => {
+					if (exited || child.exitCode != null || child.signalCode != null) return;
+					scheduleKillEscalation(child, { firstSignal: "SIGTERM", delayMs: 1_000 });
+				}, 1_000);
+				fallback.unref?.();
+				const clear = () => { exited = true; clearTimeout(fallback); };
+				child.once?.("close", clear);
+				child.once?.("exit", clear);
 			}
-			job.child?.stdin?.end();
+			child?.stdin?.end();
 			finishHibernate(job);
+			if (job.persistChain) pendingPersists.push(job.persistChain);
 		}
+		await Promise.allSettled(pendingPersists);
 		jobs.clear(); actorJobs.clear();
 	};
 
 	const rehydrate = async ({ projectKey, branchId, workspaceKey, cwd, jobId } = {}) => {
 		if (disposed) return [];
 		const subagentsRoot = join(stateRoot, "subagents");
-		let entries;
-		try {
-			entries = await readdir(subagentsRoot, { withFileTypes: true });
-		} catch (error) {
-			if (error.code === "ENOENT") return [];
-			throw error;
-		}
-		const loaded = [];
-		for (const entry of entries) {
-			if (!entry.isDirectory() || (jobId && entry.name !== jobId)) continue;
-			const jobPath = join(subagentsRoot, entry.name, "job.json");
+		const hydrateEntry = async (entryName) => {
+			const jobPath = join(subagentsRoot, entryName, "job.json");
 			let data;
 			try {
 				data = JSON.parse(await readFile(jobPath, "utf8"));
 			} catch {
-				continue;
+				return null;
 			}
-			if (!data || typeof data !== "object") continue;
-			if (data.retired || !data.id || !data.actorId || !data.cwd) continue;
+			if (!data || typeof data !== "object") return null;
+			if (data.retired || !data.id || !data.actorId || !data.cwd) return null;
 			const watchWake = jobId && FINAL_STATUSES.has(data.status);
 			const savedAgy = watchWake && data.backend === "antigravity" && data.conversationId;
 			const savedPi = data.backend === "pi" && (data.residency === "cold" || watchWake) && data.sessionId && data.resumeSessionFile;
-			if (!savedAgy && !savedPi) continue;
-			if (projectKey !== undefined && data.projectKey && data.projectKey !== projectKey) continue;
-			if (branchId !== undefined && (data.branchId ?? null) !== (branchId ?? null)) continue;
-			if (workspaceKey !== undefined && data.workspaceKey && data.workspaceKey !== workspaceKey) continue;
-			if (!data.workspaceKey && cwd && resolve(data.cwd) !== resolve(cwd)) continue;
-			if (jobs.has(data.id) || actorJobs.has(data.actorId)) continue;
+			if (!savedAgy && !savedPi) return null;
+			if (projectKey !== undefined && data.projectKey && data.projectKey !== projectKey) return null;
+			if (branchId !== undefined && (data.branchId ?? null) !== (branchId ?? null)) return null;
+			if (workspaceKey !== undefined && data.workspaceKey && data.workspaceKey !== workspaceKey) return null;
+			if (!data.workspaceKey && cwd && resolve(data.cwd) !== resolve(cwd)) return null;
+			if (jobs.has(data.id) || actorJobs.has(data.actorId)) return null;
 			if (savedPi) {
 				const info = await stat(data.resumeSessionFile).catch(() => null);
-				if (!info?.isFile()) continue;
+				if (!info?.isFile()) return null;
 			}
-			if (jobs.has(data.id) || actorJobs.has(data.actorId)) continue;
+			if (jobs.has(data.id) || actorJobs.has(data.actorId)) return null;
 			const role = data.role ?? "general";
 			const job = {
 				id: data.id,
@@ -1028,9 +1268,25 @@ Task: ${task}`);
 			};
 			jobs.set(job.id, job);
 			actorJobs.set(job.actorId, job.id);
-			loaded.push(publicJob(job));
+			return publicJob(job);
+		};
+		if (jobId) {
+			if (!isSafeJobId(jobId)) return [];
+			const item = await hydrateEntry(jobId);
+			return item ? [item] : [];
 		}
-		return loaded;
+		let entries;
+		try {
+			entries = await readdir(subagentsRoot, { withFileTypes: true });
+		} catch (error) {
+			if (error.code === "ENOENT") return [];
+			throw error;
+		}
+		const dirNames = entries
+			.filter((entry) => entry.isDirectory() && entry.name !== "pi-sessions")
+			.map((entry) => entry.name);
+		const results = await mapBounded(dirNames, REHYDRATE_CONCURRENCY, hydrateEntry);
+		return results.filter(Boolean);
 	};
 
 	return {
@@ -1038,28 +1294,57 @@ Task: ${task}`);
 		retire: async (id) => {
 			const job = jobs.get(id);
 			if (!job) return; // A prior host already closed this process.
-			if (!["completed", "failed", "cancelled"].includes(job.status)) throw new Error("Finish or cancel the subagent before retirement");
+			const retireableInputRequired = job.status === "input_required"
+				&& (job.backend === "antigravity" || job.pendingRequest?.route !== "leader");
+			if (!["completed", "failed", "cancelled"].includes(job.status) && !retireableInputRequired) {
+				throw new Error("Finish or cancel the subagent before retirement");
+			}
+			clearTurnTimers(job);
+			for (const request of job.approvals.values()) request.abort();
+			job.approvals.clear();
+			job.pendingRequest = null;
+			job.nativeBlocked = false;
+			if (retireableInputRequired && job.backend === "pi") job.status = "cancelled";
 			await saveResult(job);
 			job.retired = true; job.residency = "retired";
 			job.closed = true;
-			job.child?.stdin?.end();
-			job.child?.kill("SIGTERM");
+			const child = job.child;
+			child?.stdin?.end();
+			scheduleKillEscalation(child, { firstSignal: "SIGTERM", delayMs: 2_000 });
 			trimClosed(job); finishHibernate(job);
 			await persistJob(job);
+			if (jobs.get(id) === job) jobs.delete(id);
+			if (actorJobs.get(job.actorId) === id) actorJobs.delete(job.actorId);
 		},
 		rehydrate,
 		sweepIdle,
 		readResult: async id => {
 			const job = jobs.get(id);
-			if (!job) throw new Error(`Unknown subagent job: ${id}`);
-			if (!job.resultPath) return publicJob(job);
-			const saved = JSON.parse(await readFile(job.resultPath, "utf8"));
-			return { ...publicJob(job), result: saved.result, task: saved.task };
+			if (job) {
+				if (!job.resultPath) return publicJob(job);
+				const saved = JSON.parse(await readFile(job.resultPath, "utf8"));
+				return { ...publicJob(job), result: saved.result, task: saved.task };
+			}
+			const retired = readRetiredJobFromDisk(id);
+			if (!retired) throw new Error(`Unknown subagent job: ${id}`);
+			if (!retired.resultPath) return retired;
+			const saved = JSON.parse(await readFile(retired.resultPath, "utf8"));
+			return { ...retired, result: saved.result, task: saved.task };
 		},
 		get,
 		getByActor,
 		resume,
-		list: (backend) => [...jobs.values()].filter((job) => !backend || job.backend === backend).map(publicJob),
+		list: (backend, listOptions = {}) => {
+			const activeOnly = listOptions?.activeOnly === true;
+			const result = [];
+			for (const job of jobs.values()) {
+				if (job.retired) continue;
+				if (backend && job.backend !== backend) continue;
+				if (activeOnly && job.residency !== "warm" && FINAL_STATUSES.has(job.status)) continue;
+				result.push(publicJob(job));
+			}
+			return result;
+		},
 		send,
 		cancel,
 		wait,
