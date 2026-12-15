@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { residentWebDirectory, findResidentWeb } from "./web-resident.mjs";
 import { residentControlDirectory } from "./web-tmux.mjs";
-import { residentRequest, attachResidentTerminal } from "./web-terminal.mjs";
+import { residentRequest, attachResidentTerminal, isSocketAlive } from "./web-terminal.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import { readNativeRecord } from "./native-runtime-record.mjs";
 
@@ -61,6 +61,9 @@ export async function findNativeRuntime(stateRoot, cwd, analysis = false) {
     } catch (probe) {
       if (probe.code === "ESRCH") {
         await unlink(join(directory, "access.json")).catch(() => {});
+        if (record?.terminalSocket && !(await isSocketAlive(record.terminalSocket))) {
+          await unlink(record.terminalSocket).catch(() => {});
+        }
         return null;
       }
       throw probe;
@@ -94,6 +97,9 @@ export async function listNativeRuntimes(stateRoot) {
       } catch (probe) {
         if (probe.code === "ESRCH") {
           await unlink(accessPath).catch(() => {});
+          if (record?.terminalSocket && !(await isSocketAlive(record.terminalSocket))) {
+            await unlink(record.terminalSocket).catch(() => {});
+          }
           return null;
         }
       }
@@ -206,6 +212,10 @@ export async function launchNativeRuntime(options) {
         if (e.code !== "ENOENT") throw e;
       }
       const control = await residentControlDirectory(directory);
+      const terminalSocket = join(control, "native.sock");
+      if (!(await isSocketAlive(terminalSocket))) {
+        await unlink(terminalSocket).catch(() => {});
+      }
       const instance = randomUUID();
       const proc = await launch(
         "native-runtime-process.mjs",
@@ -213,7 +223,7 @@ export async function launchNativeRuntime(options) {
           ...options,
           directory,
           instance,
-          terminalSocket: join(control, "native.sock"),
+          terminalSocket,
           bridgeSocket: join(control, "web.sock"),
         },
         directory,
