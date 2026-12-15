@@ -325,6 +325,7 @@ async function readRuntime(p, force = false) {
       mailboxStates: runtime.mailboxStates ?? {},
       retiredActorIds: runtime.retiredActorIds ?? [],
       pendingMailbox: runtime.pendingMailbox ?? [],
+      autoSupersededCount: runtime.autoSupersededCount ?? 0,
       dock,
     };
   } catch (err) {
@@ -354,8 +355,15 @@ async function readRuntime(p, force = false) {
   }
 }
 function runtimeBadge(button, p) {
-  const { rows, dock, watches, mailboxStates, retiredActorIds, pendingMailbox } =
-    runtimeCache.get(p.id) || {};
+  const {
+    rows,
+    dock,
+    watches,
+    mailboxStates,
+    retiredActorIds,
+    pendingMailbox,
+    autoSupersededCount,
+  } = runtimeCache.get(p.id) || {};
   if (button.id === "runtime-count") {
     const root = button.getRootNode();
     root.host.client?.setWatches(watches);
@@ -364,6 +372,7 @@ function runtimeBadge(button, p) {
         mailboxStates: mailboxStates || {},
         retiredActorIds: retiredActorIds || [],
         pendingMailbox: pendingMailbox || [],
+        autoSupersededCount: autoSupersededCount || 0,
       });
     }
     const strip = root.querySelector("#leader-dock");
@@ -659,6 +668,8 @@ function mountChat(content, node) {
         mailboxStates: actorId.mailboxStates ?? cached.mailboxStates ?? {},
         retiredActorIds: actorId.retiredActorIds ?? cached.retiredActorIds ?? [],
         pendingMailbox: actorId.pendingMailbox ?? cached.pendingMailbox ?? [],
+        autoSupersededCount:
+          actorId.autoSupersededCount ?? cached.autoSupersededCount ?? 0,
         checked: Date.now(),
       };
       next.signature = JSON.stringify({
@@ -667,6 +678,7 @@ function mountChat(content, node) {
         mailboxStates: next.mailboxStates,
         retiredActorIds: next.retiredActorIds,
         pendingMailbox: next.pendingMailbox,
+        autoSupersededCount: next.autoSupersededCount,
         dock: next.dock,
       });
       runtimeCache.set(workspace.id, next);

@@ -1,5 +1,5 @@
 {
-  "sourceHash": "494c2fe3bedcedb102c8dc202c818caad147261fa585ffc8695f7534e053c5be",
+  "sourceHash": "c688b54810746d8d45322e9ce6b597e48b28ac06bdf8447a56a9ad7fe3f90cde",
   "jsFiles": [
     "chunk-5HOKRH5F.js",
     "chunk-CFGIO7D4.js",
@@ -20,7 +20,7 @@
     "experiment-history-K7SIUWJW.js",
     "history-SWKV7ORT.js",
     "image-compare-HAWTGBHQ.js",
-    "live-DQKKHCSB.js",
+    "live-THKQKRZ7.js",
     "media-compare-4ZBXIQI5.js",
     "media-player-OZAD7GV7.js",
     "models-panel-3XROFXDK.js",
@@ -33,11 +33,11 @@
     "session-workflow-KEHFZGYH.js",
     "tabular-4PEQZU5W.js",
     "usage-X2UGJRVS.js",
-    "workspace-3EZGIAVN.js"
+    "workspace-QSQHUVBI.js"
   ],
   "cssFile": "workspace.css",
   "entryPreloads": [
-    "/workspace-3EZGIAVN.js",
+    "/workspace-QSQHUVBI.js",
     "/chunk-RSMPGC5O.js",
     "/chunk-UEAQO4HW.js",
     "/chunk-5HOKRH5F.js",

@@ -723,6 +723,7 @@ const server = http.createServer(async (req, res) => {
         runtimeRoot: join(root, "runtime/projects"),
       });
       const clearAll = input.clearAll === true;
+      const clearPassiveOnly = input.clearPassiveOnly === true;
       const includeTurnQueue = input.includeTurnQueue === true;
       const rawIds = Array.isArray(input.messageIds)
         ? input.messageIds
@@ -739,6 +740,40 @@ const server = http.createServer(async (req, res) => {
         });
         dismissedIds = Array.isArray(res?.dismissedIds) ? res.dismissedIds : [];
         snapshot = await runtimeApi.readRuntimeSnapshot(scope);
+      } else if (clearPassiveOnly) {
+        const reconciled = await runtimeApi.reconcileStaleRuntimeMailbox(
+          scope,
+          await runtimeApi.readRuntimeSnapshot(scope),
+          { to: "research-leader" },
+        );
+        const baseSnapshot =
+          reconciled?.snapshot || (await runtimeApi.readRuntimeSnapshot(scope));
+        const passiveIds = (baseSnapshot?.messages ?? [])
+          .filter(
+            (m) =>
+              m?.id &&
+              (m.status === "queued" || m.status === "delivered") &&
+              m.to === "research-leader" &&
+              ((m.type === "notify" && m.metadata?.kind !== "analysis_handoff") ||
+                m.type === "reply"),
+          )
+          .map((m) => m.id);
+        if (passiveIds.length) {
+          const res = await runtimeApi.dismissRuntimeMailboxMessages(
+            scope,
+            passiveIds,
+            {
+              snapshot: baseSnapshot,
+              to: "research-leader",
+              reason: "dismissed_by_user",
+            },
+          );
+          snapshot =
+            res?.snapshot || (await runtimeApi.readRuntimeSnapshot(scope));
+          dismissedIds = Array.isArray(res?.dismissedIds) ? res.dismissedIds : [];
+        } else {
+          snapshot = baseSnapshot;
+        }
       } else if (rawIds.length) {
         const res = await runtimeApi.dismissRuntimeMailboxMessages(
           scope,
