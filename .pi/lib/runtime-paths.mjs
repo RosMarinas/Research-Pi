@@ -38,6 +38,7 @@ export function resolveResearchPiPaths(options) {
 		credentialsPath: development ? join(harnessRoot, ".env") : join(configRoot, "credentials.env"),
 		agentDir: join(stateRoot, "agent"),
 		sessionDir: join(stateRoot, "sessions"),
+		mediaBlobsDir: join(stateRoot, "media-blobs"),
 		memoryDir: join(stateRoot, "memory"),
 		runtimeDir: join(stateRoot, "runtime"),
 		codexDir: join(stateRoot, "codex"),

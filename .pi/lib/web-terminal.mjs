@@ -1,9 +1,30 @@
 import { createServer, createConnection } from "node:net";
 import { randomUUID } from "node:crypto";
-import { chmod } from "node:fs/promises";
+import { chmod, unlink } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 
 const DEFAULT_ACTION_TIMEOUT_MS = 30_000;
+
+/** Probe whether a Unix domain socket currently has a live listener (fail-safe true on unknown/timeout). */
+export function isSocketAlive(socketPath, timeoutMs = 500) {
+	return new Promise((resolve) => {
+		let settled = false;
+		const socket = createConnection(socketPath);
+		const finish = (alive) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			socket.destroy();
+			resolve(alive);
+		};
+		const timer = setTimeout(() => finish(true), timeoutMs);
+		timer.unref?.();
+		socket.once("connect", () => finish(true));
+		socket.once("error", (error) => {
+			finish(!(error?.code === "ECONNREFUSED" || error?.code === "ENOENT"));
+		});
+	});
+}
 
 export function createNdjsonReader({
 	maxLineBytes = 1024 * 1024,
@@ -139,7 +160,32 @@ export async function createDesktopTerminal({ path, instance, terminal, state, s
 		});
 		socket.on("data", onData);
 	});
-	await new Promise((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
+	const listenServer = (srv, targetPath) =>
+		new Promise((resolve, reject) => {
+			const onError = (error) => {
+				srv.off("listening", onListening);
+				reject(error);
+			};
+			const onListening = () => {
+				srv.off("error", onError);
+				resolve();
+			};
+			srv.once("error", onError);
+			srv.once("listening", onListening);
+			srv.listen(targetPath);
+		});
+	try {
+		await listenServer(server, path);
+	} catch (error) {
+		if (process.platform !== "win32" && error?.code === "EADDRINUSE" && !(await isSocketAlive(path))) {
+			await unlink(path).catch((unlinkErr) => {
+				if (unlinkErr?.code !== "ENOENT") throw unlinkErr;
+			});
+			await listenServer(server, path);
+		} else {
+			throw error;
+		}
+	}
 	if (process.platform !== "win32") await chmod(path, 0o600);
 	return {
 		broadcast(event) {

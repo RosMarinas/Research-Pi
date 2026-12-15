@@ -50,7 +50,8 @@ import { promisify } from "node:util";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, basename, join, isAbsolute } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { projectImage, upload, download } from "./files.mjs";
+import { projectImage, upload, download, imageType } from "./files.mjs";
+import { readImageBlob, resolveMediaBlobsDir } from "../.pi/lib/session-media-blobs.mjs";
 import { buildWebBundle, computeWebSourceHash } from "./build-bundle.mjs";
 import { preserveActorMarkdown } from "./actor-markdown.mjs";
 import {
@@ -722,6 +723,7 @@ const server = http.createServer(async (req, res) => {
         runtimeRoot: join(root, "runtime/projects"),
       });
       const clearAll = input.clearAll === true;
+      const clearPassiveOnly = input.clearPassiveOnly === true;
       const includeTurnQueue = input.includeTurnQueue === true;
       const rawIds = Array.isArray(input.messageIds)
         ? input.messageIds
@@ -738,6 +740,40 @@ const server = http.createServer(async (req, res) => {
         });
         dismissedIds = Array.isArray(res?.dismissedIds) ? res.dismissedIds : [];
         snapshot = await runtimeApi.readRuntimeSnapshot(scope);
+      } else if (clearPassiveOnly) {
+        const reconciled = await runtimeApi.reconcileStaleRuntimeMailbox(
+          scope,
+          await runtimeApi.readRuntimeSnapshot(scope),
+          { to: "research-leader" },
+        );
+        const baseSnapshot =
+          reconciled?.snapshot || (await runtimeApi.readRuntimeSnapshot(scope));
+        const passiveIds = (baseSnapshot?.messages ?? [])
+          .filter(
+            (m) =>
+              m?.id &&
+              (m.status === "queued" || m.status === "delivered") &&
+              m.to === "research-leader" &&
+              ((m.type === "notify" && m.metadata?.kind !== "analysis_handoff") ||
+                m.type === "reply"),
+          )
+          .map((m) => m.id);
+        if (passiveIds.length) {
+          const res = await runtimeApi.dismissRuntimeMailboxMessages(
+            scope,
+            passiveIds,
+            {
+              snapshot: baseSnapshot,
+              to: "research-leader",
+              reason: "dismissed_by_user",
+            },
+          );
+          snapshot =
+            res?.snapshot || (await runtimeApi.readRuntimeSnapshot(scope));
+          dismissedIds = Array.isArray(res?.dismissedIds) ? res.dismissedIds : [];
+        } else {
+          snapshot = baseSnapshot;
+        }
       } else if (rawIds.length) {
         const res = await runtimeApi.dismissRuntimeMailboxMessages(
           scope,
@@ -959,6 +995,29 @@ const server = http.createServer(async (req, res) => {
           }),
         );
       }
+    }
+    const mediaBlobRoute =
+      /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/media-blob\/([a-f0-9]{64})$/.exec(
+        path,
+      );
+    if (mediaBlobRoute && req.method === "GET") {
+      const p = await projectById(mediaBlobRoute[1]);
+      if (!p) return output(404, { error: "Project not found" });
+      const buffer = await readImageBlob(
+        resolveMediaBlobsDir(join(root, "sessions")),
+        mediaBlobRoute[2],
+      );
+      if (!buffer) return output(404, { error: "Media blob not found" });
+      const mime = imageType(buffer);
+      if (!mime) return output(415, { error: "Unsupported image" });
+      res.writeHead(200, {
+        "Content-Type": mime,
+        "Content-Length": buffer.length,
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(buffer);
+      return;
     }
     const transcriptDir = url.searchParams.get("source") === "pi-actor" ? join(root,"subagents","pi-sessions") : join(root,"sessions");
     const artifactRoute =

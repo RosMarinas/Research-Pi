@@ -208,7 +208,13 @@ export function mountConversation(
     scopeSignature = "",
     deliveryMode = "followUp",
     lastQueue = null,
-    runtimeMailbox = { mailboxStates: {}, retiredActorIds: [], pendingMailbox: [] },
+    runtimeMailbox = {
+      mailboxStates: {},
+      retiredActorIds: [],
+      pendingMailbox: [],
+      autoSupersededCount: 0,
+    },
+    expandedMailboxIds = new Set(),
     clearingQueue = false,
     workingSince = 0,
     workingTimerActive = false,
@@ -593,9 +599,16 @@ export function mountConversation(
     $("#pending").replaceChildren();
     lastQueue = null;
     clearingQueue = false;
-    runtimeMailbox = { mailboxStates: {}, retiredActorIds: [], pendingMailbox: [] };
+    expandedMailboxIds.clear();
+    runtimeMailbox = {
+      mailboxStates: {},
+      retiredActorIds: [],
+      pendingMailbox: [],
+      autoSupersededCount: 0,
+    };
     $("#turn-queue").hidden = true;
     $("#turn-queue").open = false;
+    delete $("#turn-queue").dataset.urgency;
     delete $("#turn-queue").dataset.signature;
     for (const item of $(".session-metrics").children) item.textContent = "";
     modelText.textContent = "";
@@ -963,8 +976,25 @@ export function mountConversation(
     reply: "Reply",
     steer: "Steer",
     result: "Result",
-    notify: "Message",
+    notify: "Handoff",
   };
+  const actorStatusLabel = {
+    input_required: "waiting",
+    completed: "done",
+    outcome_unknown: "unknown",
+  };
+  function shortAge(iso) {
+    if (!iso) return "";
+    const ms = Date.now() - Date.parse(iso);
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60) return "just now";
+    const min = Math.floor(sec / 60);
+    if (min < 60) return min + "m";
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return hr + "h";
+    return Math.floor(hr / 24) + "d";
+  }
   async function dismissMailbox(payload) {
     if (!project || clearingQueue) return;
     const targetProject = project;
@@ -983,14 +1013,20 @@ export function mountConversation(
         body,
       );
       if (turn !== epoch || project !== targetProject) return;
+      const nextPending = Array.isArray(res.pendingMailbox)
+        ? res.pendingMailbox
+        : [];
+      const activeIds = new Set(nextPending.map((m) => m.id));
+      for (const id of [...expandedMailboxIds]) {
+        if (!activeIds.has(id)) expandedMailboxIds.delete(id);
+      }
       runtimeMailbox = {
         mailboxStates: res.mailboxStates || runtimeMailbox.mailboxStates,
         retiredActorIds: Array.isArray(res.retiredActorIds)
           ? res.retiredActorIds
           : runtimeMailbox.retiredActorIds,
-        pendingMailbox: Array.isArray(res.pendingMailbox)
-          ? res.pendingMailbox
-          : [],
+        pendingMailbox: nextPending,
+        autoSupersededCount: Number(res.autoSupersededCount) || 0,
       };
       if (payload.includeTurnQueue && res.turnQueueCleared) {
         lastQueue = { count: 0, steering: [], followUp: [] };
@@ -1005,6 +1041,12 @@ export function mountConversation(
             : res.turnQueueCleared
               ? "Cleared queued turns"
               : "No queued items to clear",
+        );
+      } else if (payload.clearPassiveOnly) {
+        notice(
+          dismissed
+            ? "Cleared " + dismissed + " FYI item" + (dismissed === 1 ? "" : "s")
+            : "No FYI items to clear",
         );
       } else if (dismissed) {
         notice("Dismissed mailbox item");
@@ -1031,39 +1073,123 @@ export function mountConversation(
     box.hidden = !totalCount;
     if (!totalCount) {
       box.open = false;
+      delete box.dataset.urgency;
       box.dataset.signature = "";
       box.querySelector("summary").replaceChildren();
       box.querySelector("ol").replaceChildren();
       return;
     }
+    const activeIds = new Set(mailboxItems.map((m) => m.id));
+    for (const id of [...expandedMailboxIds]) {
+      if (!activeIds.has(id)) expandedMailboxIds.delete(id);
+    }
+    let blockingCount = 0;
+    let wakingCount = 0;
+    let wakingResults = 0;
+    let passiveCount = 0;
+    for (const item of mailboxItems) {
+      const urgency = item.urgency || (item.type === "ask" && item.requestId ? "blocking" : item.type === "result" || item.type === "steer" ? "waking" : "passive");
+      if (urgency === "blocking") blockingCount++;
+      else if (urgency === "waking") {
+        wakingCount++;
+        if (item.type === "result") wakingResults++;
+      } else {
+        passiveCount++;
+      }
+    }
+    const autoSuperseded = Number(runtimeMailbox.autoSupersededCount) || 0;
+    const overallUrgency = blockingCount
+      ? "blocking"
+      : wakingCount
+        ? "waking"
+        : turnCount
+          ? "turn"
+          : "passive";
+    box.dataset.urgency = overallUrgency;
     const signature = JSON.stringify([
       turnQueue,
       mailboxItems,
+      autoSuperseded,
       clearingQueue,
       canManageMailbox,
+      [...expandedMailboxIds].sort(),
     ]);
     if (box.dataset.signature === signature) return;
     box.dataset.signature = signature;
     const summary = box.querySelector("summary");
+    const mailboxParts = [];
+    if (blockingCount) mailboxParts.push(blockingCount + " blocking");
+    if (wakingCount) {
+      mailboxParts.push(
+        wakingCount +
+          " " +
+          (wakingResults === wakingCount
+            ? wakingCount === 1
+              ? "result"
+              : "results"
+            : "waking"),
+      );
+    }
+    if (passiveCount) mailboxParts.push(passiveCount + " FYI");
     const labelText =
       turnCount && mailboxCount
-        ? "Queued · " + totalCount + " (Mailbox · " + mailboxCount + ")"
+        ? "Queued · " + turnCount + " · Mailbox: " + mailboxParts.join(" · ")
         : mailboxCount
-          ? "Mailbox · " + mailboxCount
+          ? "Mailbox · " + mailboxParts.join(" · ")
           : "Queued · " + turnCount;
     const summaryLabel = el("span", "queue-summary-label", labelText);
     summary.replaceChildren(summaryLabel);
+    if (autoSuperseded > 0) {
+      summary.append(
+        el("span", "queue-merged-hint", "+" + autoSuperseded + " merged"),
+      );
+    }
     if (canManageMailbox) {
-      const clearBtn = el("button", "queue-clear-btn", clearingQueue ? "Clearing…" : "Clear queued");
+      const actions = el("span", "queue-actions");
+      if (passiveCount > 0) {
+        const clearFyiBtn = el(
+          "button",
+          "queue-clear-fyi-btn",
+          clearingQueue ? "Clearing…" : "Clear FYI",
+        );
+        clearFyiBtn.type = "button";
+        clearFyiBtn.disabled = clearingQueue;
+        clearFyiBtn.title = "Dismiss passive progress/FYI notices while keeping blocking asks and results";
+        clearFyiBtn.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void dismissMailbox({ clearPassiveOnly: true });
+        };
+        actions.append(clearFyiBtn);
+      }
+      const clearBtn = el(
+        "button",
+        "queue-clear-btn",
+        clearingQueue ? "Clearing…" : "Clear all",
+      );
       clearBtn.type = "button";
       clearBtn.disabled = clearingQueue;
-      clearBtn.title = "Clear pending mailbox items and queued turns";
+      clearBtn.title = "Clear all pending mailbox items and queued turns";
       clearBtn.onclick = (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (
+          (blockingCount > 0 || wakingCount > 0) &&
+          typeof window.confirm === "function" &&
+          !window.confirm(
+            "Clear all mailbox items and queued turns, including " +
+              blockingCount +
+              " blocking ask(s) and " +
+              wakingCount +
+              " result/waking item(s)?",
+          )
+        ) {
+          return;
+        }
         void dismissMailbox({ clearAll: true, includeTurnQueue: true });
       };
-      summary.append(clearBtn);
+      actions.append(clearBtn);
+      summary.append(actions);
     }
     const list = box.querySelector("ol");
     list.replaceChildren();
@@ -1088,19 +1214,63 @@ export function mountConversation(
       );
     }
     for (const item of mailboxItems) {
+      const urgency = item.urgency || (item.type === "ask" && item.requestId ? "blocking" : item.type === "result" || item.type === "steer" ? "waking" : "passive");
+      const expanded = expandedMailboxIds.has(item.id);
       const li = el("li", "queue-item queue-item-mailbox");
       li.dataset.messageId = item.id;
-      const kind = el(
-        "span",
-        "queue-kind queue-kind-mailbox",
-        "Mailbox · " + (mailKindLabel[item.type] || item.type || "Message"),
-      );
-      li.append(kind);
+      li.dataset.urgency = urgency;
+      if (expanded) li.dataset.expanded = "";
+
+      const row = el("div", "queue-item-row");
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
+      row.setAttribute("aria-expanded", String(expanded));
+      row.title = expanded ? "Click to collapse full message" : "Click to inspect full message";
+      const toggleExpand = () => {
+        if (expandedMailboxIds.has(item.id)) expandedMailboxIds.delete(item.id);
+        else expandedMailboxIds.add(item.id);
+        renderTurnQueue();
+      };
+      row.onclick = (e) => {
+        if (e.target.closest("button")) return;
+        toggleExpand();
+      };
+      row.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          toggleExpand();
+        }
+      };
+
+      const badgeText =
+        urgency === "blocking"
+          ? "Blocking"
+          : urgency === "waking"
+            ? mailKindLabel[item.type] || "Waking"
+            : "FYI";
+      const kind = el("span", "queue-kind queue-kind-mailbox", badgeText);
+      row.append(kind);
+
       if (item.label) {
         const from = el("span", "queue-from", item.label);
         from.title = item.from || item.label;
-        li.append(from);
+        row.append(from);
       }
+
+      const meta = el("span", "queue-meta");
+      if (item.actorStatus) {
+        const statusText = actorStatusLabel[item.actorStatus] || item.actorStatus;
+        const statusChip = el("span", "queue-status", statusText);
+        statusChip.dataset.status = item.actorStatus;
+        meta.append(statusChip);
+      }
+      const age = shortAge(item.createdAt);
+      if (age) meta.append(el("span", "queue-age", age));
+      if (item.coalescedCount > 0) {
+        meta.append(el("span", "queue-merged", "+" + item.coalescedCount + " merged"));
+      }
+      if (meta.childNodes.length) row.append(meta);
+
       const text = item.summary || item.id;
       const body = el("span", "queue-text", text);
       body.title = text;
@@ -1108,10 +1278,17 @@ export function mountConversation(
       dismissBtn.type = "button";
       dismissBtn.disabled = clearingQueue;
       dismissBtn.title = "Dismiss this pending mailbox item";
-      dismissBtn.onclick = () => {
+      dismissBtn.onclick = (e) => {
+        e.stopPropagation();
         void dismissMailbox({ messageIds: [item.id] });
       };
-      li.append(body, dismissBtn);
+      row.append(body, dismissBtn);
+      li.append(row);
+
+      if (expanded) {
+        const full = el("pre", "queue-body", item.body || item.summary || item.id);
+        li.append(full);
+      }
       list.append(li);
     }
   }
@@ -2230,6 +2407,7 @@ export function mountConversation(
         pendingMailbox: Array.isArray(data.pendingMailbox)
           ? data.pendingMailbox
           : [],
+        autoSupersededCount: Number(data.autoSupersededCount) || 0,
       };
       syncMailboxCardStates(feed, runtimeMailbox);
       renderTurnQueue();

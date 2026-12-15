@@ -8,6 +8,10 @@ import {
   sep,
 } from "node:path";
 import { imageType, mediaType } from "./files.mjs";
+import {
+  readImageBlob,
+  resolveMediaBlobsDir,
+} from "../.pi/lib/session-media-blobs.mjs";
 
 const indexes = new Map();
 const pathCache = new Map();
@@ -194,9 +198,19 @@ async function scanIncremental(path, cwd, sessionId, projectId, source, existing
       const targetRefs = terminated ? state.refs : extraRefs;
       const targetImages = terminated ? state.images : extraImages;
       for (const [index, b] of blocks.entries()) {
-        if (b.type === "image" && typeof b.data === "string") {
+        if (
+          b.type === "image" &&
+          (typeof b.data === "string" || typeof b.blobRef === "string")
+        ) {
           const key = e.id + "." + index;
-          targetImages.set(key, { offset, length, index, id: e.id });
+          targetImages.set(key, {
+            offset,
+            length,
+            index,
+            id: e.id,
+            blobRef: typeof b.blobRef === "string" ? b.blobRef : null,
+            mimeType: typeof b.mimeType === "string" ? b.mimeType : null,
+          });
           targetRefs.push({
             kind: "image",
             sessionImage: key,
@@ -322,6 +336,23 @@ export async function sessionArtifacts(directory, project, params, res) {
   if (!res) return refs;
   const meta = images.get(params.get("image"));
   if (!meta) throw Error("Image entry not found");
+  if (meta.blobRef) {
+    const blobsDir = resolveMediaBlobsDir(path);
+    const buffer = blobsDir
+      ? await readImageBlob(blobsDir, meta.blobRef, meta.mimeType)
+      : null;
+    if (!buffer) throw Error("Media blob not found");
+    const mime = imageType(buffer);
+    if (!mime) throw Error("Unsupported image");
+    res.writeHead(200, {
+      "Content-Type": mime,
+      "Content-Length": buffer.length,
+      "Cache-Control": "private, max-age=31536000, immutable",
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(buffer);
+    return;
+  }
   const file = await open(path, "r");
   try {
     const bytes = Buffer.alloc(meta.length);

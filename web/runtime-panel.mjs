@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createGunzip } from "node:zlib";
+import { classifyLeaderMessage, planLeaderMailboxBatch } from "../.pi/lib/runtime-mailbox-delivery.mjs";
 
 // The supervisor file is shared by all projects and also contains private probe
 // settings. Only send the current worktree's active schedules and display fields.
@@ -670,6 +671,14 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
 
 const MAILBOX_SETTLED_STATE_LIMIT = 300;
 const MAILBOX_PENDING_LIMIT = 50;
+const TERMINAL_RESULT_STATUSES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "outcome_unknown",
+  "retired",
+]);
+const MAILBOX_URGENCY_RANK = { blocking: 0, waking: 1, passive: 2 };
 
 function extractCardField(text, key) {
   return text.match(new RegExp("(?:^|\\n)" + key + ":\\s*([^\\n]+)"))?.[1]?.trim();
@@ -693,8 +702,32 @@ function mailboxSummaryText(message) {
   return concise.length <= 240 ? concise : concise.slice(0, 237) + "...";
 }
 
+function mailboxBodyText(message) {
+  if (message?.metadata?.secret) return "Protected request";
+  const body = String(message?.body ?? "").trim();
+  return body.length <= 4000 ? body : body.slice(0, 3997) + "...";
+}
+
+function inferMessageRespondableAsk(message, api) {
+  if (typeof api?.isRespondableRuntimeAsk === "function") {
+    return Boolean(api.isRespondableRuntimeAsk(message));
+  }
+  if (message?.type !== "ask") return false;
+  if (!String(message?.metadata?.requestId ?? "").trim()) return false;
+  if (message?.metadata?.respondable === false) return false;
+  if (message?.metadata?.respondable === true) return true;
+  const backend = String(message?.metadata?.backend ?? "").trim().toLowerCase();
+  if (backend) return backend === "codex";
+  const jobId = String(message?.metadata?.jobId ?? "").trim().toLowerCase();
+  if (jobId.startsWith("codex-")) return true;
+  if (jobId.startsWith("pi-") || jobId.startsWith("antigravity-")) return false;
+  const from = String(message?.from ?? "").trim().toLowerCase();
+  return from.startsWith("codex:");
+}
+
 export function runtimeMailboxState(snapshot, api = {}) {
   const actors = Array.isArray(snapshot?.actors) ? snapshot.actors : [];
+  const actions = Array.isArray(snapshot?.actions) ? snapshot.actions : [];
   const messages = Array.isArray(snapshot?.messages) ? snapshot.messages : [];
   const actorById = new Map();
   const retiredSet = new Set();
@@ -707,12 +740,37 @@ export function runtimeMailboxState(snapshot, api = {}) {
   }
   const retiredActorIds = [...retiredSet];
 
+  const actionById = new Map();
+  const latestActionByActor = new Map();
+  const latestActionByJob = new Map();
+  for (const action of actions) {
+    if (!action) continue;
+    if (action.id) actionById.set(action.id, action);
+    if (action.actorId) latestActionByActor.set(action.actorId, action);
+    const externalId = String(action.externalId ?? "").trim();
+    if (externalId) latestActionByJob.set(externalId, action);
+  }
+
+  const latestTerminalResultIdxByJobId = new Map();
+  const latestTerminalResultIdxByActor = new Map();
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m?.type !== "result") continue;
+    const status = m.metadata?.status;
+    if (status && !TERMINAL_RESULT_STATUSES.has(status)) continue;
+    if (m.from) latestTerminalResultIdxByActor.set(m.from, i);
+    const jobId = String(m.metadata?.jobId ?? "").trim();
+    if (jobId) latestTerminalResultIdxByJobId.set(jobId, i);
+  }
+
   // Include all settled ask messages plus the latest 300 settled messages so
   // historical feed cards reconcile without bloating the runtime payload.
   const settled = [];
   const askSettled = [];
   const openLeader = [];
-  for (const m of messages) {
+  const snapshotGen = snapshot?.generation;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
     if (!m?.id) continue;
     if (m.status === "superseded" || m.status === "consumed") {
       settled.push(m);
@@ -721,7 +779,24 @@ export function runtimeMailboxState(snapshot, api = {}) {
       (m.status === "queued" || m.status === "delivered") &&
       m.to === "research-leader"
     ) {
-      if (m.type === "ask" && retiredSet.has(m.from)) continue;
+      if (Number.isFinite(m.generation) && Number.isFinite(snapshotGen) && m.generation < snapshotGen) {
+        continue;
+      }
+      const isPassiveNotify = m.type === "notify" && m.metadata?.kind !== "analysis_handoff";
+      if (retiredSet.has(m.from) && (m.type === "ask" || isPassiveNotify)) {
+        continue;
+      }
+      if (isPassiveNotify) {
+        const jobId = String(m.metadata?.jobId ?? "").trim();
+        const latestJobResultIdx = jobId ? latestTerminalResultIdxByJobId.get(jobId) : undefined;
+        const latestActorResultIdx = m.from ? latestTerminalResultIdxByActor.get(m.from) : undefined;
+        if (
+          (latestJobResultIdx !== undefined && i < latestJobResultIdx) ||
+          (latestActorResultIdx !== undefined && i < latestActorResultIdx)
+        ) {
+          continue;
+        }
+      }
       openLeader.push(m);
     }
   }
@@ -745,31 +820,99 @@ export function runtimeMailboxState(snapshot, api = {}) {
     };
   }
 
-  const pendingStart =
-    openLeader.length > MAILBOX_PENDING_LIMIT
-      ? openLeader.length - MAILBOX_PENDING_LIMIT
-      : 0;
-  const pendingMailbox = [];
-  for (let i = pendingStart; i < openLeader.length; i++) {
-    const m = openLeader[i];
-    const fromActor = actorById.get(m.from);
-    const label =
-      m.from === "user"
-        ? "You"
-        : m.from === "research-leader"
-          ? "Leader"
-          : (fromActor?.label || m.from || "").replace(/^(pi|codex|antigravity) · /i, "");
-    pendingMailbox.push({
-      id: m.id,
-      type: m.type || "notify",
-      from: m.from || "",
-      label,
-      summary: mailboxSummaryText(m),
-      createdAt: m.queuedAt || m.createdAt || null,
-      workstreamId: m.workstreamId ?? m.metadata?.workstreamId ?? null,
-      requestId: m.metadata?.requestId ?? null,
-    });
+  const plan = planLeaderMailboxBatch(openLeader, {
+    actors,
+    actions,
+    includeOtherWorkstreams: true,
+  });
+  const deliverables = plan.deliverableMessages;
+  const coalescedCountBySurvivorId = new Map();
+  const addCoalesced = (survivorId) => {
+    if (!survivorId) return;
+    coalescedCountBySurvivorId.set(survivorId, (coalescedCountBySurvivorId.get(survivorId) ?? 0) + 1);
+  };
+  for (const sup of plan.superseded) {
+    const sMsg = sup?.message;
+    const reason = sup?.reason;
+    if (!sMsg) continue;
+    if (reason === "coalesced_newer_notify") {
+      for (let i = deliverables.length - 1; i >= 0; i--) {
+        const d = deliverables[i];
+        if (d.from === sMsg.from && d.type === "notify" && d.metadata?.kind !== "analysis_handoff") {
+          addCoalesced(d.id);
+          break;
+        }
+      }
+    } else if (reason === "request_replaced") {
+      const sJobId = String(sMsg.metadata?.jobId ?? "").trim();
+      for (let i = deliverables.length - 1; i >= 0; i--) {
+        const d = deliverables[i];
+        const dJobId = String(d.metadata?.jobId ?? "").trim();
+        if (d.type === "ask" && d.from === sMsg.from && (!sJobId || dJobId === sJobId)) {
+          addCoalesced(d.id);
+          break;
+        }
+      }
+    } else if (reason === "superseded_by_terminal_result") {
+      const sJobId = String(sMsg.metadata?.jobId ?? "").trim();
+      for (let i = deliverables.length - 1; i >= 0; i--) {
+        const d = deliverables[i];
+        const dJobId = String(d.metadata?.jobId ?? "").trim();
+        if (d.type === "result" && ((sJobId && dJobId === sJobId) || (sMsg.from && d.from === sMsg.from))) {
+          addCoalesced(d.id);
+          break;
+        }
+      }
+    }
   }
 
-  return { mailboxStates, retiredActorIds, pendingMailbox };
+  const pendingMailbox = deliverables
+    .map((m) => {
+      const fromActor = actorById.get(m.from);
+      const label =
+        m.from === "user"
+          ? "You"
+          : m.from === "research-leader"
+            ? "Leader"
+            : (fromActor?.label || m.from || "").replace(/^(pi|codex|antigravity) · /i, "");
+      const jobId = String(m.metadata?.jobId ?? "").trim();
+      const matchedAction =
+        (m.metadata?.actionId ? actionById.get(m.metadata.actionId) : undefined) ||
+        (m.relatesTo ? actionById.get(m.relatesTo) : undefined) ||
+        (jobId ? latestActionByJob.get(jobId) || actionById.get(`action:${jobId}`) : undefined) ||
+        (m.from ? latestActionByActor.get(m.from) : undefined);
+      const urgency = inferMessageRespondableAsk(m, api)
+        ? "blocking"
+        : classifyLeaderMessage(m) === "waking"
+          ? "waking"
+          : "passive";
+      return {
+        id: m.id,
+        type: m.type || "notify",
+        from: m.from || "",
+        label,
+        summary: mailboxSummaryText(m),
+        body: mailboxBodyText(m),
+        urgency,
+        deliveryStatus: m.status,
+        actorStatus: retiredSet.has(m.from) ? "retired" : (matchedAction?.status ?? null),
+        createdAt: m.queuedAt || m.createdAt || null,
+        workstreamId: m.workstreamId ?? m.metadata?.workstreamId ?? null,
+        requestId: m.metadata?.requestId ?? null,
+        coalescedCount: coalescedCountBySurvivorId.get(m.id) ?? 0,
+      };
+    })
+    .sort((a, b) => {
+      const ur = (MAILBOX_URGENCY_RANK[a.urgency] ?? 9) - (MAILBOX_URGENCY_RANK[b.urgency] ?? 9);
+      if (ur !== 0) return ur;
+      return (Date.parse(b.createdAt || "") || 0) - (Date.parse(a.createdAt || "") || 0);
+    })
+    .slice(0, MAILBOX_PENDING_LIMIT);
+
+  return {
+    mailboxStates,
+    retiredActorIds,
+    pendingMailbox,
+    autoSupersededCount: plan.superseded.length,
+  };
 }
