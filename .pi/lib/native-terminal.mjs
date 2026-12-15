@@ -9,10 +9,10 @@ export class NativeTerminal {
   constructor({ cols = 100, rows = 30, output = () => {} } = {}) {
     this.screen = new Terminal({ cols, rows, scrollback: 2000, allowProposedApi: true });
     this.serializer = new SerializeAddon(); this.screen.loadAddon(this.serializer);
-    this.output = output; this.seq = 0; this.kittyProtocolActive = false;
+    this.output = output; this.seq = 0; this.kittyProtocolActive = false; this.progressActive = false;
   }
   start(onInput, onResize) { this.onInput = onInput; this.onResize = onResize; }
-  stop() { this.onInput = undefined; this.onResize = undefined; clearInterval(this.progressTimer); this.progressTimer = undefined; }
+  stop() { this.onInput = undefined; this.onResize = undefined; clearInterval(this.progressTimer); this.progressTimer = undefined; this.progressActive = false; }
   get columns() { return this.screen.cols; }
   get rows() { return this.screen.rows; }
   async drainInput() {}
@@ -31,9 +31,12 @@ export class NativeTerminal {
   // support OSC 7501, so retain the report without emitting that protocol.
   setProgramStatus(status) { this.programStatus = status.state === 'clear' ? undefined : { ...status }; }
   setProgress(active) {
+    const next = Boolean(active);
+    if (!next && !this.progressActive) return;
     clearInterval(this.progressTimer); this.progressTimer = undefined;
-    this.write(active ? "\x1b]9;4;3\x07" : "\x1b]9;4;0\x07");
-    if (active) { this.progressTimer = setInterval(() => this.write("\x1b]9;4;3\x07"), 1000); this.progressTimer.unref(); }
+    this.progressActive = next;
+    this.write(next ? "\x1b]9;4;3\x07" : "\x1b]9;4;0\x07");
+    if (next) { this.progressTimer = setInterval(() => this.write("\x1b]9;4;3\x07"), 1000); this.progressTimer.unref(); }
   }
   dispose() { this.stop(); this.screen.dispose(); }
 }

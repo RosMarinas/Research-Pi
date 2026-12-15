@@ -1,16 +1,113 @@
 import { messageCopyButton } from "./clipboard.js";
+import { disposeCodeBlocks } from "./code-blocks.js";
 import { parseMessage } from "./drafts.js";
 import { addFileChip } from "./file-links.js";
 import { actionIcon, icon, iconLabel } from "./icons.js";
 import { decorateResearch } from "./research-cards.js";
 import { activityInfo, activitySummary } from "./tool-activity.js";
-import { setImageData } from "./image-data.js";
+import { releaseImages, setImageData } from "./image-data.js";
 import { mathCitation, renderMarkdown, restoreMathCitation } from "./render.js";
+import { reconcile } from "./ui.js";
+
+function resolveMailboxCardState(box, mailboxStates, retiredSet) {
+  const messageId = box?.dataset?.messageId || "";
+  const actorId = box?.dataset?.actorId || "";
+  const mailType = box?.dataset?.mailType || "";
+  const entry = messageId && mailboxStates ? mailboxStates[messageId] : null;
+  const status = entry?.status || "";
+  const reason = entry?.reason || "";
+  const isRetiredActor = Boolean(actorId && retiredSet?.has(actorId));
+  const isRetiredReason =
+    reason === "actor_retired" || reason === "actor_retired_outbound";
+
+  if (mailType === "ask") {
+    if (status === "superseded") {
+      if (isRetiredReason || isRetiredActor) {
+        return { state: "retired", label: "Retired", reason: reason || "actor_retired" };
+      }
+      return { state: "superseded", label: "Superseded", reason };
+    }
+    if (status === "consumed") {
+      return { state: "consumed", label: "Answered", reason };
+    }
+    if (isRetiredActor) {
+      return { state: "retired", label: "Retired", reason: "actor_retired" };
+    }
+    return null;
+  }
+  if (status === "superseded") {
+    return { state: "superseded", label: "Superseded", reason };
+  }
+  return null;
+}
+
+function applyMailboxCardState(box, mailboxStates, retiredSet) {
+  if (!box) return;
+  const resolved = resolveMailboxCardState(box, mailboxStates, retiredSet);
+  const head = box.querySelector?.("summary") || box.firstElementChild || null;
+  let badge = head?.querySelector?.(".mail-status") || null;
+
+  if (!resolved) {
+    if (box.dataset?.mailState) delete box.dataset.mailState;
+    if (badge?.dataset?.reconciled === "1") {
+      if (badge.dataset.baseStatus) {
+        badge.textContent = badge.dataset.baseStatus;
+        delete badge.dataset.reconciled;
+        badge.title = "";
+      } else {
+        badge.remove?.();
+      }
+    }
+    return;
+  }
+
+  const nextTitle = resolved.reason
+    ? resolved.label + " · " + String(resolved.reason).replace(/_/g, " ")
+    : resolved.label;
+  if (
+    box.dataset.mailState === resolved.state &&
+    badge?.dataset?.reconciled === "1" &&
+    badge.textContent === resolved.label &&
+    badge.title === nextTitle
+  ) {
+    return;
+  }
+
+  box.dataset.mailState = resolved.state;
+  if (!badge && head) {
+    const doc = box.ownerDocument || document;
+    badge = Object.assign(doc.createElement("small"), {
+      className: "mail-status",
+    });
+    const stateEl = head.querySelector?.(".event-state");
+    if (stateEl?.before) stateEl.before(badge);
+    else head.append(badge);
+  }
+  if (badge) {
+    badge.dataset.reconciled = "1";
+    badge.textContent = resolved.label;
+    badge.title = nextTitle;
+  }
+}
+
+export function syncMailboxCardStates(feedEl, state = {}) {
+  if (!feedEl) return;
+  const mailboxStates = state?.mailboxStates || {};
+  const retiredSet = new Set(
+    Array.isArray(state?.retiredActorIds) ? state.retiredActorIds : [],
+  );
+  const cards = feedEl.querySelectorAll?.("details.research-event") || [];
+  for (const box of cards) {
+    applyMailboxCardState(box, mailboxStates, retiredSet);
+  }
+}
+
 export function createFeedRenderer({
   root,
   el,
   input,
   getProject,
+  getMailboxState,
   name,
   formatElapsed,
   actorLabel,
@@ -142,132 +239,184 @@ export function createFeedRenderer({
     detail.toggleAttribute("data-running", phase === "running");
     return expanded.has(detail.id) && !(phase === "completed" && expanded.get(detail.id));
   }
-  function activityList(rows, offset, expanded) {
-    function buildList() {
-      const list = el("div", "activity-list");
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        const info = activityInfo(row);
-        const detail = el("details", "activity-row");
-        detail.id = "msg-" + activityKey(row, offset + i);
-        const summary = el("summary", "activity-line");
-        const mark = el(
-          "span",
-          "activity-mark",
-          { running: "", completed: "✓", failed: "!", unconfirmed: "·" }[
-            info.phase
-          ] ?? "·",
-        );
-        mark.dataset.phase = info.phase;
-        mark.title =
-          {
-            running: "Running",
-            completed: "Completed",
-            failed: "Failed",
-            unconfirmed: "No result yet",
-          }[info.phase] || "Recorded";
-        summary.append(
-          mark,
-          el("span", "activity-verb", info.verb),
-          el("span", "activity-object", info.object),
-          el("small", "activity-meta", info.extra),
-        );
-        if (info.phase === "running") summary.append(toolTimer(row));
-        if (info.phase === "failed") {
-          detail.dataset.error = "";
-          const error = el("span", "tool-failure", errorSummary(row));
-          error.title = error.textContent;
-          summary.querySelector(".activity-object").after(error);
-        }
-        if (row.resultId && row.resultId !== row.id)
-          summary.id = "msg-" + row.resultId;
-        const path =
-          row.args?.path || row.args?.filePath || row.args?.file_path;
-        if (path && ["edit", "write", "read"].includes(row.tool || row.label)) {
-          const file = el("a", "activity-object", info.object);
-          file.href =
-            "/api/projects/" +
-            getProject().id +
-            "/file?download=1&path=" +
-            encodeURIComponent(path);
-          addFileChip(file, { path, inline: true });
-          summary.querySelector(".activity-object").replaceWith(file);
-        }
-        summary.title = [info.verb, info.object, info.extra, mark.title]
-          .filter(Boolean)
-          .join(" · ");
-        detail.append(summary);
-        list.append(detail);
-        fillOnOpen(detail, keepOpen(detail, info.phase, expanded), () => {
-          const command = row.command || row.args?.command;
-          if (command)
-            detail.append(el("code", "tool-command", "$ " + command));
-          const stats = [
-            row.exitCode != null ? "Exit code " + row.exitCode : "",
-            row.durationMs != null ? row.durationMs + " ms" : "",
-          ].filter(Boolean);
-          if (stats.length)
-            detail.append(el("small", "tool-meta", stats.join(" · ")));
-          const outputText = row.diff || row.output || row.text || "";
-          const output = el("pre", "body tool-output", outputText);
-          if (row.diff) {
-            output.replaceChildren();
-            for (const line of row.diff.split("\n"))
-              output.append(
-                el(
-                  "span",
-                  line.startsWith("+")
-                    ? "diff-add"
-                    : line.startsWith("-")
-                      ? "diff-del"
-                      : "",
-                  "" + line + "\n",
-                ),
-              );
-          }
-          if (row.hits?.length) {
-            for (const hit of row.hits)
-              detail.append(
-                el(
-                  "p",
-                  "memory-snippet",
-                  [hit.id, hit.text].filter(Boolean).join(" · "),
-                ),
-              );
-            const raw = el("details", "activity-raw");
-            raw.append(el("summary", "", "Raw output"), output);
-            detail.append(raw);
-          } else if (outputText) detail.append(output);
-          if (
-            outputText.split("\n").length > 12 || outputText.length > 1200
-          ) {
-            const more = actionIcon(
-              el("button", "tool-expand"),
-              "expand",
-              "Expand output",
-            );
-            output.classList.add("clipped");
-            more.onclick = () => {
-              const clipped = output.classList.toggle("clipped");
-              actionIcon(
-                more,
-                clipped ? "expand" : "collapse",
-                clipped ? "Expand output" : "Collapse output",
-              );
-            };
-            detail.append(more);
-          }
-          if (row.isError) appendImages(detail, row.blocks);
-        });
-        if (!row.isError) appendImages(list, row.blocks);
-      }
-      return list;
+  const listRowCache = new WeakMap();
+  const groupUpdaters = new WeakMap();
+
+  function rowVersionKey(row) {
+    return row.rowVersion
+      ? [row.rowVersion, row.phase, row.durationMs].join(":")
+      : JSON.stringify(row);
+  }
+
+  function buildActivityRow(row, index, expanded, detailId) {
+    const info = activityInfo(row);
+    const detail = el("details", "activity-row");
+    detail.id = detailId;
+    const summary = el("summary", "activity-line");
+    if ((row.tool || row.label) === "watch_run" && info.extra) summary.classList.add("watch-line");
+    const mark = el(
+      "span",
+      "activity-mark",
+      { running: "", completed: "✓", failed: "!", unconfirmed: "·" }[
+        info.phase
+      ] ?? "·",
+    );
+    mark.dataset.phase = info.phase;
+    mark.title =
+      {
+        running: "Running",
+        completed: "Completed",
+        failed: "Failed",
+        unconfirmed: "No result yet",
+      }[info.phase] || "Recorded";
+    summary.append(
+      mark,
+      el("span", "activity-verb", info.verb),
+      el("span", "activity-object", info.object),
+      el("small", "activity-meta", info.extra),
+    );
+    if (info.phase === "running") summary.append(toolTimer(row));
+    if (info.phase === "failed") {
+      detail.dataset.error = "";
+      const error = el("span", "tool-failure", errorSummary(row));
+      error.title = error.textContent;
+      summary.querySelector(".activity-object").after(error);
     }
-    if (rows.length === 1) return buildList();
+    if (row.resultId && row.resultId !== row.id)
+      summary.id = "msg-" + row.resultId;
+    const path =
+      row.args?.path || row.args?.filePath || row.args?.file_path;
+    if (path && ["edit", "write", "read"].includes(row.tool || row.label)) {
+      const file = el("a", "activity-object", info.object);
+      file.href =
+        "/api/projects/" +
+        getProject().id +
+        "/file?download=1&path=" +
+        encodeURIComponent(path);
+      addFileChip(file, { path, inline: true });
+      summary.querySelector(".activity-object").replaceWith(file);
+    }
+    summary.title = [info.verb, info.object, info.extra, mark.title]
+      .filter(Boolean)
+      .join(" · ");
+    detail.append(summary);
+    fillOnOpen(detail, keepOpen(detail, info.phase, expanded), () => {
+      const command = row.command || row.args?.command;
+      if (command)
+        detail.append(el("code", "tool-command", "$ " + command));
+      const stats = [
+        row.exitCode != null ? "Exit code " + row.exitCode : "",
+        row.durationMs != null ? row.durationMs + " ms" : "",
+      ].filter(Boolean);
+      if (stats.length)
+        detail.append(el("small", "tool-meta", stats.join(" · ")));
+      const outputText = row.diff || row.output || row.text || "";
+      const output = el("pre", "body tool-output", outputText);
+      if (row.diff) {
+        output.replaceChildren();
+        for (const line of row.diff.split("\n"))
+          output.append(
+            el(
+              "span",
+              line.startsWith("+")
+                ? "diff-add"
+                : line.startsWith("-")
+                  ? "diff-del"
+                  : "",
+              "" + line + "\n",
+            ),
+          );
+      }
+      if (row.hits?.length) {
+        for (const hit of row.hits)
+          detail.append(
+            el(
+              "p",
+              "memory-snippet",
+              [hit.id, hit.text].filter(Boolean).join(" · "),
+            ),
+          );
+        const raw = el("details", "activity-raw");
+        raw.append(el("summary", "", "Raw output"), output);
+        detail.append(raw);
+      } else if (outputText) detail.append(output);
+      if (
+        outputText.split("\n").length > 12 || outputText.length > 1200
+      ) {
+        const more = actionIcon(
+          el("button", "tool-expand"),
+          "expand",
+          "Expand output",
+        );
+        output.classList.add("clipped");
+        more.onclick = () => {
+          const clipped = output.classList.toggle("clipped");
+          actionIcon(
+            more,
+            clipped ? "expand" : "collapse",
+            clipped ? "Expand output" : "Collapse output",
+          );
+        };
+        detail.append(more);
+      }
+      if (row.isError) appendImages(detail, row.blocks);
+    });
+    return detail;
+  }
+
+  function buildRowImages(row) {
+    if (row.isError || !row.blocks?.length) return [];
+    const imgs = [];
+    for (const block of row.blocks) {
+      if (block.type === "image") imgs.push(nativeImage(block));
+    }
+    if (imgs.length <= 1) return imgs;
+    const grid = el("div", "native-image-grid");
+    grid.append(...imgs);
+    return [grid];
+  }
+
+  function reconcileActivityList(list, rows, offset, expanded) {
+    const prevCache = listRowCache.get(list) || new Map();
+    const nextCache = new Map();
+    const nextNodes = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const baseId = "msg-" + activityKey(row, offset + i);
+      const cacheKey = nextCache.has(baseId) ? baseId + ":" + i : baseId;
+      const version = rowVersionKey(row);
+      const cached = prevCache.get(cacheKey);
+      let entry;
+      if (cached && cached.version === version) {
+        entry = cached;
+      } else {
+        if (cached) {
+          disposeCodeBlocks(cached.detail);
+          releaseImages(cached.detail);
+          for (const imgNode of cached.images) releaseImages(imgNode);
+        }
+        entry = {
+          version,
+          detail: buildActivityRow(row, offset + i, expanded, baseId),
+          images: buildRowImages(row),
+        };
+      }
+      nextCache.set(cacheKey, entry);
+      nextNodes.push(entry.detail, ...entry.images);
+    }
+    for (const [id, old] of prevCache) {
+      if (!nextCache.has(id)) {
+        disposeCodeBlocks(old.detail);
+        releaseImages(old.detail);
+        for (const imgNode of old.images) releaseImages(imgNode);
+      }
+    }
+    reconcile(list, nextNodes);
+    listRowCache.set(list, nextCache);
+  }
+
+  function buildGroupSummary(rows) {
     const { label, phase, running, failure, count } = activitySummary(rows);
-    const group = el("details", "activity-group");
-    group.id = "group-" + activityKey(rows[0], offset);
-    if (failure) group.dataset.error = "";
     const summary = el("summary", "activity-group-label");
     const mark = el("span", "activity-mark", { completed: "✓", failed: "!" }[phase] || "");
     mark.dataset.phase = phase;
@@ -282,8 +431,45 @@ export function createFeedRenderer({
       summary.append(duration);
     }
     if (failure) summary.append(el("span", "tool-failure", errorSummary(failure)));
-    group.append(summary);
-    fillOnOpen(group, keepOpen(group, phase, expanded), () => group.append(buildList()));
+    return { summary, phase, failure };
+  }
+
+  function activityList(rows, offset, expanded, existingNode) {
+    if (rows.length === 1) {
+      const list = existingNode?.classList.contains("activity-list")
+        ? existingNode
+        : el("div", "activity-list");
+      reconcileActivityList(list, rows, offset, expanded);
+      return list;
+    }
+    const { summary, phase, failure } = buildGroupSummary(rows);
+    const reuse = Boolean(existingNode?.classList.contains("activity-group"));
+    const group = reuse ? existingNode : el("details", "activity-group");
+    group.id = "group-" + activityKey(rows[0], offset);
+    if (failure) group.dataset.error = "";
+    else delete group.dataset.error;
+    if (reuse) {
+      const oldSummary = group.querySelector(":scope > summary");
+      if (oldSummary) oldSummary.replaceWith(summary);
+      else group.prepend(summary);
+    } else {
+      group.append(summary);
+      group.addEventListener("toggle", () => {
+        if (group.open) groupUpdaters.get(group)?.();
+      });
+    }
+    const syncChildren = (exp) => {
+      let list = group.querySelector(":scope > .activity-list");
+      if (!list) {
+        list = el("div", "activity-list");
+        group.append(list);
+      }
+      reconcileActivityList(list, rows, offset, exp);
+    };
+    groupUpdaters.set(group, () => syncChildren(new Map()));
+    const shouldOpen = keepOpen(group, phase, expanded);
+    if (group.open !== shouldOpen) group.open = shouldOpen;
+    if (group.open) syncChildren(expanded);
     return group;
   }
   function fillOnOpen(detail, open, fill) {
@@ -345,6 +531,16 @@ export function createFeedRenderer({
       box.id = "msg-" + key;
       const head = el("summary");
       box.dataset.kind = card.kind;
+      const messageId =
+        card.messageId ||
+        m.messageId ||
+        m.mail?.messageId ||
+        (card.key?.startsWith("mail:") ? card.key.slice(5) : "");
+      const actorId = card.actorId || m.actorId || card.from || m.mail?.from || "";
+      const mailType = card.messageType || m.mail?.type || "";
+      if (messageId) box.dataset.messageId = messageId;
+      if (actorId) box.dataset.actorId = actorId;
+      if (mailType) box.dataset.mailType = mailType;
       const title = el("span", "event-title");
       const routed = card.from || card.to;
       const badge = card.kind === "dispatch" || card.kind === "message";
@@ -377,7 +573,11 @@ export function createFeedRenderer({
       head.append(title);
       if (card.receipt) box.dataset.receipt = "";
       else head.append(excerpt);
-      if (card.status) head.append(el("small", "mail-status", card.status));
+      if (card.status) {
+        const statusBadge = el("small", "mail-status", card.status);
+        statusBadge.dataset.baseStatus = card.status;
+        head.append(statusBadge);
+      }
       if (m.phase === "running" || m.isError)
         head.append(el("small", "event-state", m.isError ? "Failed" : "Running"));
       if (m.phase === "running") head.querySelector(".event-state")?.append(toolTimer(m));
@@ -386,6 +586,18 @@ export function createFeedRenderer({
         excerpt.textContent = errorSummary(m);
       }
       box.append(head);
+      const mailboxState = getMailboxState?.();
+      if (mailboxState) {
+        applyMailboxCardState(
+          box,
+          mailboxState.mailboxStates || {},
+          new Set(
+            Array.isArray(mailboxState.retiredActorIds)
+              ? mailboxState.retiredActorIds
+              : [],
+          ),
+        );
+      }
       fillOnOpen(box, keepOpen(box, m.phase, expanded), () => {
         const body = el("div", "body rich event-detail"), project = getProject();
         body.dataset.key = key;
@@ -405,7 +617,7 @@ export function createFeedRenderer({
           actions.append(open);
         }
         if (card.messageType === "ask" && card.from === current && card.to === "user" &&
-            ["queued", "delivered"].includes(card.status)) {
+            ["queued", "delivered"].includes(card.status) && !box.dataset.mailState) {
           const answer = el("button", "mail-action", "Reply to agent");
           answer.onclick = reply;
           actions.append(answer);

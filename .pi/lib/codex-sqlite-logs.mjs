@@ -26,6 +26,25 @@ export function configureCodexSqliteLogs(sqliteHome, options = {}) {
 	const databasePath = resolveCodexLogDatabase(sqliteHome);
 	if (!databasePath) return { mode: "unavailable", databasePath: null };
 
+	const expectedTriggerPresent = mode === "suppress";
+	let needsDdl = true;
+	const reader = new DatabaseSync(databasePath, { readOnly: true });
+	try {
+		const existing = reader
+			.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+			.get(CODEX_SQLITE_LOG_TRIGGER);
+		const hasDesiredTrigger = Boolean(
+			existing
+			&& typeof existing.sql === "string"
+			&& /BEFORE\s+INSERT\s+ON\s+logs\b/i.test(existing.sql)
+			&& /RAISE\s*\(\s*IGNORE\s*\)/i.test(existing.sql),
+		);
+		needsDdl = expectedTriggerPresent ? !hasDesiredTrigger : Boolean(existing);
+	} finally {
+		reader.close();
+	}
+	if (!needsDdl) return { mode, databasePath };
+
 	const database = new DatabaseSync(databasePath);
 	try {
 		database.exec("PRAGMA busy_timeout=5000;");

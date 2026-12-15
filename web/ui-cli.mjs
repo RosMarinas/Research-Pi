@@ -336,6 +336,23 @@ export async function ensureWebHub({
     await sleep(150);
   }
   if (!state) {
+    if (child?.pid && !exited && isPidAlive(child.pid)) {
+      try {
+        process.kill(child.pid, "SIGTERM");
+      } catch {}
+      const killDeadline = Date.now() + 2000;
+      while (Date.now() < killDeadline && isPidAlive(child.pid)) {
+        await sleep(100);
+      }
+      if (isPidAlive(child.pid)) {
+        try {
+          process.kill(child.pid, "SIGKILL");
+        } catch {}
+      }
+    }
+    if (child?.pid) {
+      await removeUiStateIfOwned(stateRoot, child.pid).catch(() => {});
+    }
     throw new Error(`Timed out waiting for Web Hub to start. Check ${logPath}`);
   }
   const tailscaleAccessUrl = await buildTailscaleAccessUrl(state, stateRoot);

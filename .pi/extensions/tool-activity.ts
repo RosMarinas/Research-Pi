@@ -82,21 +82,36 @@ export default function toolActivityExtension(pi: ExtensionAPI) {
 	let ticker: NodeJS.Timeout | undefined;
 	let terminalClear: NodeJS.Timeout | undefined;
 	let latestContext: ExtensionContext | undefined;
+	let lastStatusText: string | undefined;
 
-	const refresh = () => {
-		if (!latestContext?.hasUI) return;
-		latestContext.ui.setStatus(STATUS_KEY, formatToolActivity([...active.values()]));
+	const setStatus = (ctx: ExtensionContext | undefined, value: string | undefined) => {
+		if (!ctx?.hasUI) return;
+		if (value === lastStatusText) return;
+		lastStatusText = value;
+		ctx.ui.setStatus(STATUS_KEY, value);
 	};
 
-	const stopTickerIfIdle = () => {
-		if (active.size > 0 || !ticker) return;
-		clearInterval(ticker);
+	const refresh = () => {
+		setStatus(latestContext, formatToolActivity([...active.values()]));
+	};
+
+	const stopTicker = () => {
+		if (!ticker) return;
+		clearTimeout(ticker);
 		ticker = undefined;
 	};
 
-	const ensureTicker = () => {
-		if (ticker) return;
-		ticker = setInterval(refresh, 500);
+	const scheduleTicker = () => {
+		if (ticker || active.size === 0) return;
+		const latest = [...active.values()].at(-1);
+		const elapsed = latest ? Date.now() - latest.startedAt : 0;
+		const delay = elapsed >= 60_000 ? 1000 : 500;
+		ticker = setTimeout(() => {
+			ticker = undefined;
+			if (active.size === 0) return;
+			refresh();
+			scheduleTicker();
+		}, delay);
 		ticker.unref();
 	};
 
@@ -113,12 +128,11 @@ export default function toolActivityExtension(pi: ExtensionAPI) {
 			startedAt: Date.now(),
 		});
 		refresh();
-		ensureTicker();
+		scheduleTicker();
 	});
 
 	pi.on("tool_execution_update", (_event, ctx) => {
 		latestContext = ctx;
-		refresh();
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
@@ -130,27 +144,27 @@ export default function toolActivityExtension(pi: ExtensionAPI) {
 			startedAt: Date.now(),
 		};
 		active.delete(event.toolCallId);
-		stopTickerIfIdle();
+		if (active.size === 0) stopTicker();
 
 		if (active.size > 0) {
 			refresh();
 			return;
 		}
 		if (!ctx.hasUI) return;
-		ctx.ui.setStatus(STATUS_KEY, formatToolTerminal(finished, event.isError));
+		setStatus(ctx, formatToolTerminal(finished, event.isError));
 		terminalClear = setTimeout(() => {
-			if (active.size === 0 && latestContext?.hasUI) latestContext.ui.setStatus(STATUS_KEY, undefined);
+			if (active.size === 0) setStatus(latestContext, undefined);
 			terminalClear = undefined;
 		}, TERMINAL_HOLD_MS);
 		terminalClear.unref();
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
-		if (ticker) clearInterval(ticker);
+		stopTicker();
 		if (terminalClear) clearTimeout(terminalClear);
-		ticker = undefined;
 		terminalClear = undefined;
 		active.clear();
+		lastStatusText = undefined;
 		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
 		latestContext = undefined;
 	});

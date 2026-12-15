@@ -25,7 +25,7 @@ export default function cacheAuditExtension(pi: ExtensionAPI) {
 			if (typeof init?.body !== "string") return;
 			const payload = JSON.parse(init.body);
 			if (payload.model !== activeContext.model.id) return;
-			const wire = fingerprintProviderPayload(payload, activeContext.model);
+			const wire = fingerprintProviderPayload(payload, activeContext.model, { rawBody: init.body });
 			if (!wire) return;
 			const actualHeaders = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
 			const sessionId = activeContext.sessionManager.getSessionId();
@@ -56,7 +56,16 @@ export default function cacheAuditExtension(pi: ExtensionAPI) {
 		enabled = preference ?? pi.getFlag("cache-audit") === true;
 		observeTransport();
 	});
-	pi.on("session_shutdown", () => { enabled = false; transport?.restore(); });
+	pi.on("session_shutdown", () => {
+		enabled = false;
+		transport?.restore();
+		transport = undefined;
+		reset();
+		activeContext = undefined;
+	});
+	pi.on("agent_settled", () => {
+		pending = undefined;
+	});
 	pi.registerCommand("cache-audit", {
 		description: "Enable/disable redacted request-prefix diagnostics, or show the last result",
 		handler: async (args, ctx) => {
@@ -96,8 +105,9 @@ export default function cacheAuditExtension(pi: ExtensionAPI) {
 		if (pending) pending.httpStatus = event.status;
 	});
 	pi.on("message_end", (event) => {
-		if (!enabled || !pending || event.message.role !== "assistant") return;
-		const { input, output, cacheRead, cacheWrite } = event.message.usage;
+		if (!enabled || !pending || event.message?.role !== "assistant") return;
+		const usage = event.message.usage ?? {};
+		const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0 } = usage;
 		const responseEndedAt = Date.now();
 		latest = { ...pending, responseEndedAt, durationMs: responseEndedAt - pending.requestStartedAt, usage: { input, output, cacheRead, cacheWrite }, stopReason: event.message.stopReason };
 		previousResponseEndedAt = responseEndedAt;

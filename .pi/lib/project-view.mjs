@@ -232,38 +232,53 @@ export async function readRecentExperiments(path, maxRecords = 6) {
 
 export function buildProjectView({ runtime, snapshot, git = {}, experiments = [], anchor = null, siblingBranches = [] }) {
 	const currentTrack = runtimeResearchTrack(snapshot);
+	const liveTracks = new Set(["project:initial"]);
+	let primaryTrack = "project:initial";
+	for (const transition of snapshot?.transitions ?? []) {
+		const fromTrackRef = transition.fromTrackRef ?? primaryTrack;
+		if (transition.oldDisposition !== "parallel") liveTracks.delete(fromTrackRef);
+		const nextTrackRef = transition.trackRef ?? `transition:${transition.id}`;
+		liveTracks.add(nextTrackRef);
+		primaryTrack = nextTrackRef;
+	}
+	const trackStatus = (trackRef) => {
+		const ref = trackRef ?? "project:initial";
+		if (ref === currentTrack.ref) return "current";
+		return liveTracks.has(ref) ? "parallel" : "retired";
+	};
 	const briefState = snapshot.projectBrief?.state ?? snapshot.projectState?.state ?? null;
 	const liveActions = snapshot.actions.filter((action) => LIVE_ACTION_STATUSES.has(action.status));
-	const actions = liveActions.slice(-8).map((action) => ({ ...action, routeStatus: runtimeTrackStatus(snapshot, action.trackRef) }));
+	const actions = liveActions.slice(-8).map((action) => ({ ...action, routeStatus: trackStatus(action.trackRef) }));
 	const externalRuns = snapshot.actions.flatMap((action) => (action.metadata?.externalRuns ?? [])
 		.filter((run) => !["completed", "failed", "cancelled"].includes(run.status))
-		.map((run) => ({ ...run, jobId: action.externalId, routeStatus: runtimeTrackStatus(snapshot, action.trackRef) })));
+		.map((run) => ({ ...run, jobId: action.externalId, routeStatus: trackStatus(action.trackRef) })));
 	const handoffs = [...(snapshot.handoffs ?? [])]
 		.sort((left, right) => Date.parse(left.recordedAt ?? "") - Date.parse(right.recordedAt ?? ""))
 		.slice(-6)
-		.map((handoff) => ({ ...handoff, routeStatus: runtimeTrackStatus(snapshot, handoff.trackRef) }));
-	const terminalActions = snapshot.actions
-		.filter((action) => TERMINAL_ACTION_STATUSES.has(action.status) && action.metadata?.summary)
-		.sort((left, right) => Date.parse(left.updatedAt ?? left.createdAt ?? "") - Date.parse(right.updatedAt ?? right.createdAt ?? ""))
-		.slice(-4)
-		.map((action) => ({
-			id: action.id,
-			kind: action.kind ?? "runtime-action",
-			task: action.label,
-			summary: action.metadata.summary,
-			toolNames: [],
-			git: null,
-			trackRef: action.trackRef ?? null,
-			trackLabel: action.trackLabel ?? null,
-			routeStatus: runtimeTrackStatus(snapshot, action.trackRef),
-			recordedAt: action.updatedAt ?? action.createdAt ?? null,
-			action: action,
-		}));
-	const completedTasks = handoffs.length ? handoffs : terminalActions;
+		.map((handoff) => ({ ...handoff, routeStatus: trackStatus(handoff.trackRef) }));
+	const completedTasks = handoffs.length
+		? handoffs
+		: snapshot.actions
+			.filter((action) => TERMINAL_ACTION_STATUSES.has(action.status) && action.metadata?.summary)
+			.sort((left, right) => Date.parse(left.updatedAt ?? left.createdAt ?? "") - Date.parse(right.updatedAt ?? right.createdAt ?? ""))
+			.slice(-4)
+			.map((action) => ({
+				id: action.id,
+				kind: action.kind ?? "runtime-action",
+				task: action.label,
+				summary: action.metadata.summary,
+				toolNames: [],
+				git: null,
+				trackRef: action.trackRef ?? null,
+				trackLabel: action.trackLabel ?? null,
+				routeStatus: trackStatus(action.trackRef),
+				recordedAt: action.updatedAt ?? action.createdAt ?? null,
+				action: action,
+			}));
 	const stateRevision = snapshot.projectState?.revision ?? 0;
 	const stateTrackRef = snapshot.projectState?.source?.trackRef ?? "project:initial";
 	const stateTrackLabel = snapshot.projectState?.source?.trackLabel ?? snapshot.projectState?.state?.researchQuestion ?? "initial project track";
-	const stateRouteStatus = runtimeTrackStatus(snapshot, stateTrackRef);
+	const stateRouteStatus = trackStatus(stateTrackRef);
 	const transitionAfterState = snapshot.transitions?.find((transition) => transition.revision > stateRevision);
 	const evidenceById = new Map();
 	for (const item of experiments) if (item?.id && (!runtime.branchId || item.branchId === runtime.branchId)) evidenceById.set(item.id, item);
@@ -271,7 +286,7 @@ export function buildProjectView({ runtime, snapshot, git = {}, experiments = []
 	const recentEvidence = [...evidenceById.values()]
 		.sort((left, right) => Date.parse(left.timestamp ?? left.recordedAt ?? "") - Date.parse(right.timestamp ?? right.recordedAt ?? ""))
 		.slice(-6)
-		.map((item) => ({ ...item, routeStatus: runtimeTrackStatus(snapshot, item.trackRef) }));
+		.map((item) => ({ ...item, routeStatus: trackStatus(item.trackRef) }));
 	const stateUpdatedAt = Date.parse(snapshot.projectState?.updatedAt ?? snapshot.projectState?.committedAt ?? "");
 	const evidenceAfterState = recentEvidence.filter((item) => {
 		if (!snapshot.projectState) return true;

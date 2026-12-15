@@ -1,10 +1,39 @@
 import { estimateTokens, shouldCompact } from '@earendil-works/pi-coding-agent';
 
+const messageTokenCache = new WeakMap();
+const sessionEstimateCache = new WeakMap();
+
+function estimateMessageTokensCached(message) {
+ if (message && typeof message === 'object') {
+  const cached = messageTokenCache.get(message);
+  if (cached !== undefined) return cached;
+  const tokens = estimateTokens(message);
+  messageTokenCache.set(message, tokens);
+  return tokens;
+ }
+ return estimateTokens(message);
+}
+
 // ACP prompt usage is accounting across internal calls, not window occupancy.
 // No server occupancy metric is currently exposed by the installed provider.
 export function estimateAcpContext(session) {
  if (session.model?.provider !== 'antigravity-acp' || typeof session.sessionManager?.buildSessionProjection !== 'function') return undefined;
- return session.sessionManager.buildSessionProjection().messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+ const sm = session.sessionManager;
+ const canMemoize = typeof sm.getLeafId === 'function';
+ const leafId = canMemoize ? sm.getLeafId() : undefined;
+ const sessionId = canMemoize && typeof sm.getSessionId === 'function' ? sm.getSessionId() : undefined;
+ const modelId = session.model?.id;
+ if (canMemoize) {
+  const cached = sessionEstimateCache.get(session);
+  if (cached && cached.sm === sm && cached.leafId === leafId && cached.sessionId === sessionId && cached.modelId === modelId) {
+   return cached.tokens;
+  }
+ }
+ const tokens = sm.buildSessionProjection().messages.reduce((sum, message) => sum + estimateMessageTokensCached(message), 0);
+ if (canMemoize) {
+  sessionEstimateCache.set(session, { sm, leafId, sessionId, modelId, tokens });
+ }
+ return tokens;
 }
 
 export function acpContextUsage(session) {

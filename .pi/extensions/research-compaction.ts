@@ -21,7 +21,7 @@ import {
 	RESEARCH_STATE_TOOL,
 	selectResearchCompactionPolicy,
 } from "../lib/research-compact.mjs";
-import { readRuntimeSnapshot, resolveResearchRuntime, runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
+import { readRuntimeSnapshot, resolveResearchRuntime, runtimeResearchTrack, runtimeSessionInheritancePolicy } from "../lib/research-runtime.mjs";
 import { researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 import { DEFAULT_WORKSTREAM_ID, resolveSessionWorkstream } from "../lib/research-workstreams.mjs";
 
@@ -101,13 +101,13 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_settled", (_event, ctx) => {
 		if (!scheduledCompaction || compactionRunning) return;
+		const release = reserveRuntimeCompaction(ctx);
 		compactionRunning = true;
-		releaseCompaction = reserveRuntimeCompaction(ctx);
+		releaseCompaction = release;
 		// Leave agent_settled before invoking the native manual interface. Other
 		// extensions may already have queued a continuation at this boundary.
 		compactTimer = setTimeout(() => {
 			compactTimer = undefined;
-			const release = releaseCompaction;
 			const finish = () => {
 				release?.();
 				if (releaseCompaction === release) {
@@ -115,29 +115,39 @@ export default function (pi: ExtensionAPI) {
 					compactionRunning = false;
 				}
 			};
-			if (!ctx.isIdle() || ctx.hasPendingMessages()) {
-				// Keep the request for the next settle; never abort a new run.
-				finish();
-				return;
-			}
-			scheduledCompaction = undefined;
-			// A native ACP compaction or model switch can lower context pressure
-			// after a tool turn scheduled this request. Use the settled context.
-			const usage = contextUsage(ctx);
-			const thresholds = researchCompactionThresholds(ctx.model);
-			if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
-				finish();
-				return;
-			}
-			const trigger = usage.tokens >= thresholds.hardTokens ? "hard" : "soft";
-			ctx.compact({
-				customInstructions: `Automatic research ${trigger} compaction at ${usage.tokens} context tokens.`,
-				onComplete: finish,
-				onError: (error) => {
+			try {
+				if (!ctx.isIdle() || ctx.hasPendingMessages()) {
+					// Keep the request for the next settle; never abort a new run.
 					finish();
-					if (ctx.hasUI) ctx.ui.notify(`Research compaction failed: ${error.message}`, "warning");
-				},
-			});
+					return;
+				}
+				scheduledCompaction = undefined;
+				// A native ACP compaction or model switch can lower context pressure
+				// after a tool turn scheduled this request. Use the settled context.
+				const usage = contextUsage(ctx);
+				const thresholds = researchCompactionThresholds(ctx.model);
+				if (!usage || usage.tokens === null || usage.tokens < thresholds.softTokens) {
+					finish();
+					return;
+				}
+				const trigger = usage.tokens >= thresholds.hardTokens ? "hard" : "soft";
+				ctx.compact({
+					customInstructions: `Automatic research ${trigger} compaction at ${usage.tokens} context tokens.`,
+					onComplete: finish,
+					onError: (error) => {
+						finish();
+						if (ctx.hasUI) ctx.ui.notify(`Research compaction failed: ${error.message}`, "warning");
+					},
+				});
+			} catch (error) {
+				finish();
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`Research compaction failed: ${error instanceof Error ? error.message : String(error)}`,
+						"warning",
+					);
+				}
+			}
 		}, 0);
 	});
 
@@ -188,6 +198,7 @@ export default function (pi: ExtensionAPI) {
 				convertToLlm([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]),
 			);
 			const selectedTransitions = inheritancePolicy === "clean" ? [] : runtimeSnapshot.transitions?.slice(-4) ?? [];
+			const activeTrackRef = inheritancePolicy === "clean" ? null : runtimeResearchTrack(runtimeSnapshot).ref;
 			const prompt = buildResearchCompactionPrompt({
 				conversationText,
 				previousState: evidence.previousState,
@@ -197,6 +208,7 @@ export default function (pi: ExtensionAPI) {
 				independentSessionSummary,
 				experiments: evidence.experiments,
 				checkpoints: evidence.checkpoints,
+				activeTrackRef,
 				sourceCatalog: evidence.sourceCatalog,
 				sourceCatalogCount: evidence.sourceCatalogCount,
 				projectTransitions: selectedTransitions,

@@ -129,6 +129,140 @@ const allowedImageTypes = new Set([
   "image/gif",
 ]);
 const imageDimensionsRequests = new Map();
+const imageDimensionsTtlMs = 30000;
+const pendingImageMeta = new WeakMap();
+const observedImages = new Set();
+let imageMetaObserver;
+let imageMetaPruneTimer = 0;
+
+function cleanupImageMetaObserver() {
+  if (!observedImages.size && imageMetaObserver) {
+    imageMetaObserver.disconnect();
+    imageMetaObserver = undefined;
+  }
+}
+
+function pruneObservedImages() {
+  if (!observedImages.size) {
+    cleanupImageMetaObserver();
+    return;
+  }
+  for (const img of observedImages) {
+    if (!img.isConnected) {
+      pendingImageMeta.delete(img);
+      imageMetaObserver?.unobserve(img);
+      observedImages.delete(img);
+    }
+  }
+  cleanupImageMetaObserver();
+}
+
+function fetchImageDimensions(projectId, path) {
+  const key = projectId + ":" + path;
+  const cached = imageDimensionsRequests.get(key);
+  if (cached && Date.now() - cached.at <= imageDimensionsTtlMs)
+    return cached.request;
+  const entry = { at: Date.now(), request: null };
+  const request = fetch(
+    "/api/projects/" + encodeURIComponent(projectId) + "/file?meta=1&path=" + encodeURIComponent(path),
+    { credentials: "same-origin" },
+  )
+    .then((response) => {
+      if (!response.ok) {
+        if (imageDimensionsRequests.get(key) === entry)
+          imageDimensionsRequests.delete(key);
+        return null;
+      }
+      return response.json();
+    })
+    .then((file) => {
+      if (file?.width > 0 && file?.height > 0) return file;
+      if (imageDimensionsRequests.get(key) === entry)
+        imageDimensionsRequests.delete(key);
+      return null;
+    })
+    .catch(() => {
+      if (imageDimensionsRequests.get(key) === entry)
+        imageDimensionsRequests.delete(key);
+      return null;
+    });
+  entry.request = request;
+  imageDimensionsRequests.set(key, entry);
+  while (imageDimensionsRequests.size > 256)
+    imageDimensionsRequests.delete(imageDimensionsRequests.keys().next().value);
+  return request;
+}
+
+function applyImageDimensions(image, projectId, path) {
+  if (!image.isConnected || (image.complete && image.naturalWidth > 0)) return;
+  fetchImageDimensions(projectId, path).then((file) => {
+    if (!file || !image.isConnected) return;
+    image.width = file.width;
+    image.height = file.height;
+    image.style.aspectRatio = `${file.width} / ${file.height}`;
+  });
+}
+
+function scheduleImageDimensions(image, projectId, path) {
+  const key = projectId + ":" + path;
+  const cached = imageDimensionsRequests.get(key);
+  if (cached && Date.now() - cached.at <= imageDimensionsTtlMs) {
+    cached.request.then((file) => {
+      if (!file) return;
+      image.width = file.width;
+      image.height = file.height;
+      image.style.aspectRatio = `${file.width} / ${file.height}`;
+    });
+    return;
+  }
+  if (
+    typeof IntersectionObserver === "undefined" ||
+    typeof requestAnimationFrame === "undefined"
+  ) {
+    applyImageDimensions(image, projectId, path);
+    return;
+  }
+  pendingImageMeta.set(image, { projectId, path });
+  requestAnimationFrame(() => {
+    const info = pendingImageMeta.get(image);
+    if (!info) return;
+    if (!image.isConnected) {
+      pendingImageMeta.delete(image);
+      return;
+    }
+    if (!imageMetaObserver) {
+      imageMetaObserver = new IntersectionObserver(
+        (entries, observer) => {
+          for (const entry of entries) {
+            if (!entry.target.isConnected) {
+              pendingImageMeta.delete(entry.target);
+              observer.unobserve(entry.target);
+              observedImages.delete(entry.target);
+              continue;
+            }
+            if (!entry.isIntersecting) continue;
+            const queued = pendingImageMeta.get(entry.target);
+            pendingImageMeta.delete(entry.target);
+            observer.unobserve(entry.target);
+            observedImages.delete(entry.target);
+            if (queued)
+              applyImageDimensions(entry.target, queued.projectId, queued.path);
+          }
+          cleanupImageMetaObserver();
+        },
+        { rootMargin: "320px 0px" },
+      );
+    }
+    observedImages.add(image);
+    imageMetaObserver.observe(image);
+    if (!imageMetaPruneTimer) {
+      imageMetaPruneTimer = setTimeout(() => {
+        imageMetaPruneTimer = 0;
+        pruneObservedImages();
+      }, 2000);
+    }
+  });
+}
 
 function safeMathMarkdown(source) {
   return marked.parse(source, { gfm: true, breaks: true });
@@ -280,30 +414,7 @@ function useProjectImage(image, projectId, cwd) {
     return;
   }
   image.dataset.projectFile = path;
-  const key = projectId + ":" + path;
-  let dimensionsRequest = imageDimensionsRequests.get(key);
-  if (!dimensionsRequest) {
-    const request = fetch(
-      "/api/projects/" + encodeURIComponent(projectId) + "/file?meta=1&path=" + encodeURIComponent(path),
-      { credentials: "same-origin" },
-    )
-      .then((response) => response.ok ? response.json() : null)
-      .then((file) => file?.width > 0 && file?.height > 0 ? file : null)
-      .catch(() => {
-        if (imageDimensionsRequests.get(key) === request) imageDimensionsRequests.delete(key);
-        return null;
-      });
-    dimensionsRequest = request;
-    imageDimensionsRequests.set(key, request);
-    while (imageDimensionsRequests.size > 256)
-      imageDimensionsRequests.delete(imageDimensionsRequests.keys().next().value);
-  }
-  dimensionsRequest.then((file) => {
-    if (!file) return;
-    image.width = file.width;
-    image.height = file.height;
-    image.style.aspectRatio = `${file.width} / ${file.height}`;
-  });
+  scheduleImageDimensions(image, projectId, path);
   image.src = resolved;
   image.loading = "lazy";
   image.decoding = "async";

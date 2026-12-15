@@ -76,6 +76,12 @@ export function researchPiFullAccessEnabled(environment = process.env) {
 	return environment.RESEARCH_PI_FULL_ACCESS === "1";
 }
 
+export const FULL_ACCESS_PROMPT_SUFFIX = "\n\n<research_pi_full_access>\nThe user explicitly launched Research Pi with full access. The project remains the task scope, but it is not an OS filesystem or command sandbox for this Leader Session. You may use host files, commands, network, Unix sockets, credentials, and external paths when they are genuinely required by the user's task, without requesting a Research Pi boundary grant. Tool access does not authorize additional tasks or cancellation of active runs. Do not broaden the task, expose secrets, or skip exact-target checks for destructive operations. Analysis Sessions and Codex advisor Actors remain read-only.\n</research_pi_full_access>";
+
+export function appendFullAccessPrompt(prompt) {
+	return prompt.includes(FULL_ACCESS_PROMPT_SUFFIX) ? prompt : prompt + FULL_ACCESS_PROMPT_SUFFIX;
+}
+
 export function codexPermissionProfile(mode, options = {}) {
 	if (mode !== "advisor" && options.fullAccess === true) return CODEX_FULL_ACCESS_PROFILE;
 	return mode === "advisor" ? CODEX_ADVISOR_PROFILE : CODEX_EXECUTOR_PROFILE;
@@ -100,9 +106,26 @@ export const CREDENTIAL_RELATIVE_PATHS = Object.freeze([
 ]);
 const REMOTE_CREDENTIAL_PATH_PATTERN = /(?:^|[\s'"/])(?:\.ssh|\.gnupg|\.aws|\.config\/gcloud|\.config\/gh|\.config\/research-pi|\.codex|\.docker|\.kube)(?:[\s'"/]|$)|(?:^|[\s'"/])(?:id_rsa|id_ed25519|auth\.json|credentials(?:\.json|\.env)?|\.env(?:\.[^\s/'"]*)?|\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|hosts\.yml|[^\s/'"]+\.(?:pem|key|p12|pfx))(?:[\s'"/]|$)|\/proc\/(?:self|\d+)\/environ|\/etc\/(?:shadow|gshadow)/i;
 
-function parseAnalysisShellWords(input) {
+const CREDENTIAL_ADJACENT_GLOB_PATTERN = new RegExp(
+	[
+		"^(?:~|\\$HOME)(?:\\/|$)",
+		"(?:^|\\/)etc\\/",
+		"(?:^|\\/)proc\\/",
+		"(?:^|\\/)root\\/",
+		"(?:^|\\/)(?:home|Users)\\/[^/]*[*?\\[]",
+		"(?:^|\\/)\\.(?!\\/|\\.\\.(?:\\/|$)|$)",
+		"(?:^|\\/)\\[[^\\]]*\\.",
+		"(?:^|\\/|[^A-Za-z0-9])(?:ssh|gnupg|aws|gcloud|codex|docker|kube|id_|auth|cred|secret|token|shadow|gshadow|netrc|npmrc|pypirc|hosts|env|key|pem|p12|pfx)",
+		"\\.[^/]*[*?\\[]",
+		"(?:^|\\/)[*?\\[][^/.]*$",
+	].join("|"),
+	"i",
+);
+
+function parseAnalysisShellWordsDetailed(input) {
 	const words = [];
 	let current = "";
+	let hasUnquotedGlob = false;
 	let quote;
 	let escaped = false;
 	for (const character of String(input ?? "").trim()) {
@@ -125,15 +148,82 @@ function parseAnalysisShellWords(input) {
 			continue;
 		}
 		if (/\s/.test(character)) {
-			if (current) words.push(current);
+			if (current) words.push({ value: current, hasUnquotedGlob });
 			current = "";
+			hasUnquotedGlob = false;
+			continue;
+		}
+		if (character === "*" || character === "?" || character === "[") hasUnquotedGlob = true;
+		current += character;
+	}
+	if (escaped || quote) return null;
+	if (current) words.push({ value: current, hasUnquotedGlob });
+	return words;
+}
+
+function parseAnalysisShellWords(input) {
+	const detailed = parseAnalysisShellWordsDetailed(input);
+	return detailed ? detailed.map((word) => word.value) : null;
+}
+
+function extractAnalysisUnquotedWords(input) {
+	const words = [];
+	let current = "";
+	let quote;
+	let escaped = false;
+	const flush = () => {
+		if (current) words.push(current);
+		current = "";
+	};
+	for (const character of String(input ?? "")) {
+		if (escaped) {
+			current += character;
+			escaped = false;
+			continue;
+		}
+		if (character === "\\" && quote !== "'") {
+			escaped = true;
+			continue;
+		}
+		if (quote) {
+			if (character === quote) quote = undefined;
+			else current += character;
+			continue;
+		}
+		if (character === "'" || character === '"') {
+			quote = character;
+			continue;
+		}
+		if (/[\s|;&<>()$`\r\n]/.test(character)) {
+			flush();
 			continue;
 		}
 		current += character;
 	}
-	if (escaped || quote) return null;
-	if (current) words.push(current);
+	flush();
 	return words;
+}
+
+function analysisUniqReadOnly(words) {
+	let operands = 0;
+	let endOfOptions = false;
+	for (let index = 1; index < words.length; index += 1) {
+		const word = words[index];
+		if (!endOfOptions && word === "--") {
+			endOfOptions = true;
+			continue;
+		}
+		if (!endOfOptions && word.startsWith("-") && word !== "-") {
+			if (["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"].includes(word)) {
+				index += 1;
+				if (index >= words.length || !/^\d+$/.test(words[index])) return false;
+			}
+			continue;
+		}
+		operands += 1;
+		if (operands > 1) return false;
+	}
+	return true;
 }
 
 function splitAnalysisPipeline(input) {
@@ -215,8 +305,12 @@ function isAnalysisReadOnlySshGrammar(command) {
 	const pipeline = splitAnalysisPipeline(text);
 	if (!pipeline?.length) return false;
 	return pipeline.every((part) => {
-		const words = parseAnalysisShellWords(part);
-		if (!words?.length) return false;
+		const parsed = parseAnalysisShellWordsDetailed(part);
+		if (!parsed?.length) return false;
+		const words = parsed.map((word) => word.value);
+		if (parsed.some((word) => word.hasUnquotedGlob && CREDENTIAL_ADJACENT_GLOB_PATTERN.test(word.value))) {
+			return false;
+		}
 		// Auto-approval applies to the remote system command, not an arbitrary
 		// project-local executable that happens to share an allow-listed basename.
 		if (words[0].includes("/") || words[0].includes("\\")) return false;
@@ -226,9 +320,13 @@ function isAnalysisReadOnlySshGrammar(command) {
 		if (commandName === "systemctl") return ["status", "show", "is-active", "is-enabled"].includes(words[1]);
 		if (commandName === "journalctl" && words.some((word) => word === "--rotate" || word === "--flush" || word === "--sync" || word === "--relinquish-var" || word.startsWith("--vacuum-"))) return false;
 		if (!ANALYSIS_REMOTE_READ_COMMANDS.has(commandName)) return false;
-		if (commandName === "find" && words.some((word) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"].includes(word))) return false;
+		if (commandName === "find" && words.some((word) => ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].includes(word))) return false;
 		if (commandName === "rg" && words.some((word) => word === "--pre" || word.startsWith("--pre=") || word.startsWith("--pre-glob"))) return false;
-		if (commandName === "sort" && words.some((word) => word === "-o" || word === "--output" || word.startsWith("--output="))) return false;
+		if (
+			commandName === "sort"
+			&& words.slice(1).some((word) => /^-[^-]*o/.test(word) || word === "--output" || word.startsWith("--output=") || word === "--compress-program" || word.startsWith("--compress-program="))
+		) return false;
+		if (commandName === "uniq" && !analysisUniqReadOnly(words)) return false;
 		return true;
 	});
 }
@@ -237,6 +335,9 @@ export function analysisSshCommandPolicy(command) {
 	const text = String(command ?? "").trim();
 	if (!text || text.length > 32_768 || text.includes("\0")) return "denied";
 	if (REMOTE_CREDENTIAL_PATH_PATTERN.test(text)) return "denied";
+	for (const word of extractAnalysisUnquotedWords(text)) {
+		if (REMOTE_CREDENTIAL_PATH_PATTERN.test(word)) return "denied";
+	}
 	return isAnalysisReadOnlySshGrammar(text) ? "safe" : "approval_required";
 }
 
@@ -276,10 +377,18 @@ async function resolveThroughExistingAncestor(path) {
 	}
 }
 
-export async function resolveBoundaryPath(root, input) {
-	const canonicalRoot = await realpath(resolve(root));
+function isCaseInsensitivePlatform(platform = process.platform) {
+	return platform === "darwin" || platform === "win32";
+}
+
+export async function resolveBoundaryPath(root, input, options = {}) {
+	const canonicalRoot = options.rootIsCanonical ? root : await realpath(resolve(root));
+	const baseCwdInput = options.baseCwd;
+	const resolvedBase = !baseCwdInput || baseCwdInput === root || baseCwdInput === canonicalRoot
+		? canonicalRoot
+		: await resolveThroughExistingAncestor(resolve(baseCwdInput));
 	const cleaned = stripAtPrefix(String(input ?? "").trim());
-	const lexicalPath = resolve(canonicalRoot, expandHome(cleaned || "."));
+	const lexicalPath = resolve(resolvedBase, expandHome(cleaned || "."));
 	const resolvedPath = await resolveThroughExistingAncestor(lexicalPath);
 	return {
 		input: String(input ?? ""),
@@ -287,26 +396,31 @@ export async function resolveBoundaryPath(root, input) {
 		lexicalPath,
 		resolvedPath,
 		inside: isWithinRoot(canonicalRoot, resolvedPath),
-		sensitive: isSensitiveProjectPath(canonicalRoot, resolvedPath),
+		sensitive: isSensitiveProjectPath(canonicalRoot, resolvedPath, options),
 	};
 }
 
-export function isSensitiveProjectPath(root, candidate) {
+export function isSensitiveProjectPath(root, candidate, options = {}) {
 	if (!isWithinRoot(root, candidate)) return false;
+	const caseInsensitive = isCaseInsensitivePlatform(options.platform);
 	const rel = relative(root, candidate).split(sep).join("/");
+	const normalizedRel = caseInsensitive ? rel.toLowerCase() : rel;
 	const name = basename(candidate);
+	const normalizedName = caseInsensitive ? name.toLowerCase() : name;
 	return (
-		name === ".env"
-		|| name.startsWith(".env.")
+		normalizedName === ".env"
+		|| normalizedName.startsWith(".env.")
 		|| CREDENTIAL_BASENAMES.includes(name.toLowerCase())
-		|| CREDENTIAL_RELATIVE_PATHS.includes(rel)
+		|| CREDENTIAL_RELATIVE_PATHS.includes(normalizedRel)
 	);
 }
 
-export function isProtectedProjectMutation(root, candidate) {
+export function isProtectedProjectMutation(root, candidate, options = {}) {
 	if (!isWithinRoot(root, candidate)) return false;
+	const caseInsensitive = isCaseInsensitivePlatform(options.platform);
 	const rel = relative(root, candidate).split(sep).join("/");
-	return rel === ".git/hooks" || rel.startsWith(".git/hooks/");
+	const normalizedRel = caseInsensitive ? rel.toLowerCase() : rel;
+	return normalizedRel === ".git/hooks" || normalizedRel.startsWith(".git/hooks/");
 }
 
 export function directToolPath(toolName, input) {
@@ -697,8 +811,11 @@ function macOSXcrunCachePaths() {
 	return [...paths];
 }
 
+const SENSITIVE_SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".pi", "data", "datasets"]);
+
 function discoverSensitiveProjectPaths(root, maxDepth = 4) {
 	const found = new Set();
+	const caseInsensitive = isCaseInsensitivePlatform();
 	const visit = (directory, depth) => {
 		if (depth > maxDepth) return;
 		let entries;
@@ -711,7 +828,8 @@ function discoverSensitiveProjectPaths(root, maxDepth = 4) {
 			const path = join(directory, entry.name);
 			if (entry.isFile() && isSensitiveProjectPath(root, path)) found.add(path);
 			if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-			if ([".git", "node_modules", ".pi/sessions", "data", "datasets"].includes(entry.name)) continue;
+			const dirKey = caseInsensitive ? entry.name.toLowerCase() : entry.name;
+			if (SENSITIVE_SCAN_SKIP_DIRS.has(dirKey)) continue;
 			visit(path, depth + 1);
 		}
 	};
@@ -811,37 +929,41 @@ export function likelySandboxDenial(output) {
 export async function ensureProjectLocalStateExcluded(root, options = {}) {
 	const cwd = resolve(root);
 	const environment = sanitizeBoundaryEnvironment(options.environment ?? process.env);
-	try {
-		await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
+	const probes = [[".pi/research/experiments.jsonl", "/.pi/"], ["tmp/pi/output.log", "/tmp/pi/"]];
+	const [revParseResult, checkIgnoreResult] = await Promise.allSettled([
+		execFileAsync("git", ["rev-parse", "--is-inside-work-tree", "--git-path", "info/exclude"], {
 			cwd,
 			env: environment,
 			timeout: 5000,
 			maxBuffer: 4096,
-		});
-	} catch {
+		}),
+		execFileAsync("git", ["check-ignore", "--no-index", ...probes.map(([probe]) => probe)], {
+			cwd,
+			env: environment,
+			timeout: 5000,
+			maxBuffer: 4096,
+		}),
+	]);
+	if (revParseResult.status === "rejected") {
 		return { status: "not-git", changed: false, path: null };
 	}
-
-	const missing = [];
-	for (const [probe, rule] of [[".pi/research/experiments.jsonl", "/.pi/"], ["tmp/pi/output.log", "/tmp/pi/"]]) {
-		try {
-			await execFileAsync("git", ["check-ignore", "-q", "--no-index", probe], {
-				cwd, env: environment, timeout: 5000, maxBuffer: 4096,
-			});
-		} catch (error) {
-			if (error?.code !== 1) throw error;
-			missing.push(rule);
-		}
+	const revLines = revParseResult.value.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	if (revLines[0] !== "true") {
+		return { status: "not-git", changed: false, path: null };
 	}
+	const ignored = new Set();
+	if (checkIgnoreResult.status === "fulfilled") {
+		for (const line of checkIgnoreResult.value.stdout.split(/\r?\n/)) {
+			const trimmed = line.trim();
+			if (trimmed) ignored.add(trimmed);
+		}
+	} else if (checkIgnoreResult.reason?.code !== 1) {
+		throw checkIgnoreResult.reason;
+	}
+	const missing = probes.filter(([probe]) => !ignored.has(probe)).map(([, rule]) => rule);
 	if (!missing.length) return { status: "already-ignored", changed: false, path: null };
 
-	const { stdout } = await execFileAsync("git", ["rev-parse", "--git-path", "info/exclude"], {
-		cwd,
-		env: environment,
-		timeout: 5000,
-		maxBuffer: 4096,
-	});
-	const reportedPath = stdout.trim();
+	const reportedPath = revLines[1];
 	if (!reportedPath) throw new Error("Git did not report an info/exclude path");
 	const excludePath = isAbsolute(reportedPath) ? reportedPath : resolve(cwd, reportedPath);
 	await mkdir(dirname(excludePath), { recursive: true, mode: 0o700 });

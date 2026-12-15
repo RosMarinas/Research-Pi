@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, appendFile, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSubagentSystemPrompt } from "./research-prompts.mjs";
@@ -9,7 +9,13 @@ import { capabilityGrantSummary, listCapabilityGrants, resolveCapabilityContext 
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import { researchPiStateRoot } from "./runtime-paths.mjs";
 import { validateServiceTier } from "./model-settings.mjs";
-import { heldCodexResources, listCodexExternalRuns, normalizeResourceClaims, releaseCodexResources, reserveCodexResources } from "./codex-resources.mjs";
+import {
+	normalizeResourceClaims,
+	pruneArchivedCodexResources,
+	readJobResourceState,
+	releaseCodexResources,
+	reserveCodexResources,
+} from "./codex-resources.mjs";
 import { normalizeWorkstreamId } from "./research-workstreams.mjs";
 import {
 	codexPermissionProfile,
@@ -148,15 +154,75 @@ function missionKey(mission) {
 	return identityKey("mission", mission.toLocaleLowerCase("en-US"));
 }
 
-function runGit(cwd, args) {
+const RUN_GIT_TIMEOUT_MS = 5_000;
+const GIT_CACHE_TTL_MS = 5_000;
+const LIST_SCAN_CONCURRENCY = 16;
+const workspaceIdentityCache = new Map();
+const gitSnapshotCache = new Map();
+
+async function mapBounded(items, concurrency, mapper) {
+	if (!items.length) return [];
+	const results = new Array(items.length);
+	let cursor = 0;
+	const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+		while (cursor < items.length) {
+			const index = cursor++;
+			results[index] = await mapper(items[index], index);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
+function setBoundedCache(cache, key, value, maxSize) {
+	cache.delete(key);
+	cache.set(key, value);
+	while (cache.size > maxSize) cache.delete(cache.keys().next().value);
+}
+
+async function statSignature(path) {
+	try {
+		const info = await stat(path, { bigint: true });
+		return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+		return null;
+	}
+}
+
+export function clearCodexGitCache() {
+	workspaceIdentityCache.clear();
+	gitSnapshotCache.clear();
+}
+
+function runGit(cwd, args, timeoutMs = RUN_GIT_TIMEOUT_MS) {
 	return new Promise((resolveRun) => {
+		let settled = false;
+		let timedOut = false;
+		let killTimer;
 		const child = spawn("git", args, { cwd, shell: false, stdio: ["ignore", "pipe", "ignore"] });
+		const finish = (result) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timeoutTimer);
+			if (killTimer) clearTimeout(killTimer);
+			resolveRun(result);
+		};
+		const timeoutTimer = setTimeout(() => {
+			timedOut = true;
+			try { child.kill("SIGTERM"); } catch { /* already exited */ }
+			killTimer = setTimeout(() => {
+				try { child.kill("SIGKILL"); } catch { /* already exited */ }
+			}, 500);
+			killTimer.unref?.();
+		}, timeoutMs);
+		timeoutTimer.unref?.();
 		let stdout = "";
 		child.stdout.on("data", (chunk) => {
 			stdout += chunk.toString();
 		});
-		child.on("error", () => resolveRun({ code: 1, stdout: "" }));
-		child.on("close", (code) => resolveRun({ code: code ?? 1, stdout: stdout.trim() }));
+		child.on("error", () => finish({ code: 1, stdout: "" }));
+		child.on("close", (code) => finish({ code: timedOut ? 1 : (code ?? 1), stdout: timedOut ? "" : stdout.trim() }));
 	});
 }
 
@@ -168,24 +234,51 @@ export async function resolveCodexWorkspaceBoundary(inputCwd) {
 
 export async function resolveCodexWorkspaceIdentity(inputCwd, options = {}) {
 	const { cwd, workspaceRoot, workspaceKey } = await resolveCodexWorkspaceBoundary(inputCwd);
-	let projectAnchor = workspaceRoot;
-	let commonDir = await runGit(workspaceRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-	if (commonDir.code !== 0 || !commonDir.stdout) {
-		commonDir = await runGit(workspaceRoot, ["rev-parse", "--git-common-dir"]);
-	}
-	if (commonDir.code === 0 && commonDir.stdout) {
-		projectAnchor = await realpath(resolve(workspaceRoot, commonDir.stdout)).catch(() => resolve(workspaceRoot, commonDir.stdout));
-		// git init must not strand an existing directory-based Runtime. Use the
-		// common directory's parent so linked worktrees resolve the same identity.
+	const runtimeRoot = options.runtimeRoot ?? process.env.RESEARCH_PI_RUNTIME_DIR ?? join(RESEARCH_PI_STATE_ROOT, "runtime", "projects");
+	const cacheKey = `${workspaceRoot}\0${runtimeRoot}`;
+	const gitMarkerSig = await statSignature(join(workspaceRoot, ".git"));
+	const cached = options.fresh === true ? null : workspaceIdentityCache.get(cacheKey);
+	if (cached && Date.now() - cached.at < GIT_CACHE_TTL_MS && cached.gitMarkerSig === gitMarkerSig) {
+		let projectAnchor = cached.gitProjectAnchor;
 		if (basename(projectAnchor) === ".git") {
 			const directoryAnchor = dirname(projectAnchor);
-			const runtimeRoot = options.runtimeRoot ?? process.env.RESEARCH_PI_RUNTIME_DIR ?? join(RESEARCH_PI_STATE_ROOT, "runtime", "projects");
 			try {
 				await access(join(runtimeRoot, identityKey("project", directoryAnchor), "events.jsonl"));
 				projectAnchor = directoryAnchor;
 			} catch (error) {
 				if (error.code !== "ENOENT") throw error;
 			}
+		}
+		return {
+			cwd,
+			workspaceRoot,
+			workspaceKey,
+			projectKey: identityKey("project", projectAnchor),
+		};
+	}
+	let gitProjectAnchor = workspaceRoot;
+	let commonDir = await runGit(workspaceRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+	if (commonDir.code !== 0 || !commonDir.stdout) {
+		commonDir = await runGit(workspaceRoot, ["rev-parse", "--git-common-dir"]);
+	}
+	if (commonDir.code === 0 && commonDir.stdout) {
+		gitProjectAnchor = await realpath(resolve(workspaceRoot, commonDir.stdout)).catch(() => resolve(workspaceRoot, commonDir.stdout));
+	}
+	setBoundedCache(workspaceIdentityCache, cacheKey, {
+		at: Date.now(),
+		gitMarkerSig,
+		gitProjectAnchor,
+	}, 128);
+	let projectAnchor = gitProjectAnchor;
+	// git init must not strand an existing directory-based Runtime. Use the
+	// common directory's parent so linked worktrees resolve the same identity.
+	if (basename(projectAnchor) === ".git") {
+		const directoryAnchor = dirname(projectAnchor);
+		try {
+			await access(join(runtimeRoot, identityKey("project", directoryAnchor), "events.jsonl"));
+			projectAnchor = directoryAnchor;
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
 		}
 	}
 	return {
@@ -357,7 +450,27 @@ async function readCodexJobArchive(jobRoot) {
 }
 
 async function readArchivedCodexJob(jobRoot, jobId) {
-	return (await readCodexJobArchive(jobRoot)).get(jobId) ?? null;
+	const path = codexJobArchivePath(jobRoot);
+	let raw;
+	try {
+		raw = await readFile(path, "utf8");
+	} catch (error) {
+		if (error?.code === "ENOENT") return null;
+		throw error;
+	}
+	const compactNeedle = `"id":"${jobId}"`;
+	const spacedNeedle = `"id": "${jobId}"`;
+	let matched = null;
+	for (const line of raw.split("\n")) {
+		if (!line || (!line.includes(compactNeedle) && !line.includes(spacedNeedle))) continue;
+		try {
+			const job = JSON.parse(line);
+			if (job?.id === jobId) matched = job;
+		} catch {
+			// One malformed historical row must not hide the remaining archive.
+		}
+	}
+	return matched;
 }
 
 export async function maintainCodexJobRetention(options = {}) {
@@ -386,18 +499,21 @@ export async function maintainCodexJobRetention(options = {}) {
 		} catch (error) {
 			if (error?.code !== "ENOENT") throw error;
 		}
-		const terminalJobs = [];
-		for (const entry of entries) {
-			if (!entry.isDirectory() || !JOB_ID_PATTERN.test(entry.name)) continue;
+		const jobDirs = entries.filter((entry) => entry.isDirectory() && JOB_ID_PATTERN.test(entry.name));
+		const scannedJobs = await mapBounded(jobDirs, LIST_SCAN_CONCURRENCY, async (entry) => {
 			try {
-				const job = await readCodexJob(entry.name, { jobRoot, reconcile: false });
+				const job = await readCodexJob(entry.name, { jobRoot, reconcile: false, includeResult: false });
 				if (["completed", "failed", "cancelled"].includes(job.status)
 					&& !job.heldResources?.length
-					&& !(job.externalRuns ?? []).some((run) => !["completed", "failed", "cancelled"].includes(run.status))) terminalJobs.push(job);
+					&& !(job.externalRuns ?? []).some((run) => !["completed", "failed", "cancelled"].includes(run.status))) {
+					return job;
+				}
 			} catch {
 				// Damaged and nonterminal jobs remain untouched for explicit recovery.
 			}
-		}
+			return null;
+		});
+		const terminalJobs = scannedJobs.filter(Boolean);
 		terminalJobs.sort((left, right) => Date.parse(right.finishedAt ?? right.createdAt) - Date.parse(left.finishedAt ?? left.createdAt));
 		const protectedIds = new Set(terminalJobs.slice(0, keepTerminalJobs).map((job) => job.id));
 		const cutoff = nowMs - terminalDays * 24 * 60 * 60 * 1000;
@@ -406,13 +522,27 @@ export async function maintainCodexJobRetention(options = {}) {
 			return !protectedIds.has(job.id) && Number.isFinite(settledAt) && settledAt < cutoff;
 		});
 		const archivedJobs = await readCodexJobArchive(jobRoot);
-		const additions = candidates
-			.filter((job) => !archivedJobs.has(job.id))
-			.map((job) => ({ ...job, archived: true, archivedAt: new Date(nowMs).toISOString() }));
+		const additions = (await mapBounded(
+			candidates.filter((job) => !archivedJobs.has(job.id)),
+			LIST_SCAN_CONCURRENCY,
+			async (job) => {
+				let result = job.result ?? null;
+				if (job.resultPath) {
+					try { result = await readJson(job.resultPath); } catch { result = null; }
+				}
+				return { ...job, ...(job.resultPath ? { result } : {}), archived: true, archivedAt: new Date(nowMs).toISOString() };
+			},
+		));
 		if (additions.length) {
 			await appendFile(archivePath, additions.map((job) => JSON.stringify(job)).join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
 		}
 		for (const job of candidates) await rm(join(jobRoot, job.id), { recursive: true, force: true });
+		const removedIds = new Set(candidates.map((job) => job.id));
+		const remainingActiveIds = new Set(jobDirs.map((entry) => entry.name).filter((id) => !removedIds.has(id)));
+		const pruneIds = new Set();
+		for (const id of archivedJobs.keys()) if (!remainingActiveIds.has(id)) pruneIds.add(id);
+		for (const id of removedIds) pruneIds.add(id);
+		await pruneArchivedCodexResources(jobRoot, pruneIds).catch(() => undefined);
 		await writeJsonAtomic(stampPath, {
 			version: 1,
 			lastRunAt: new Date(nowMs).toISOString(),
@@ -440,6 +570,18 @@ function workspaceHash(cwd) {
 
 function writerLockPath(jobRoot, cwd) {
 	return join(dirname(jobRoot), "locks", `${workspaceHash(cwd)}.json`);
+}
+
+function writerClaimPath(jobRoot, cwd, jobId) {
+	return join(dirname(jobRoot), "locks", workspaceHash(cwd), `${jobId}.json`);
+}
+
+async function releaseAllWriterLocks(jobRoot, cwd, jobId) {
+	if (!cwd || !jobId) return;
+	await Promise.all([
+		releaseWriterLock(writerClaimPath(jobRoot, cwd, jobId), jobId).catch(() => undefined),
+		releaseWriterLock(writerLockPath(jobRoot, cwd), jobId).catch(() => undefined),
+	]);
 }
 
 function processIsAlive(pid) {
@@ -541,20 +683,32 @@ async function assertNoUnknownWriterOutcome(jobRoot, writerRoot, writeScope) {
 		if (error?.code === "ENOENT") return;
 		throw error;
 	}
-	for (const entry of entries) {
-		if (!entry.isDirectory() || !JOB_ID_PATTERN.test(entry.name)) continue;
+	const resolvedWriterRoot = resolve(writerRoot);
+	const jobDirs = entries.filter((entry) => entry.isDirectory() && JOB_ID_PATTERN.test(entry.name));
+	const conflicts = await mapBounded(jobDirs, LIST_SCAN_CONCURRENCY, async (entry) => {
+		let raw;
+		try {
+			raw = await readFile(join(jobRoot, entry.name, "job.json"), "utf8");
+		} catch {
+			return null;
+		}
+		if (!raw.includes('"outcome_unknown"')) return null;
 		let job;
 		try {
-			job = await readJson(join(jobRoot, entry.name, "job.json"));
+			job = JSON.parse(raw);
 		} catch {
-			continue;
+			return null;
 		}
-		if (job.status !== "outcome_unknown") continue;
+		if (job.status !== "outcome_unknown") return null;
 		const candidateRoot = resolve(job.writerRoot ?? job.workspaceRoot ?? job.cwd);
-		if (candidateRoot !== resolve(writerRoot)) continue;
-		if (!codexWriteScopesOverlap(writeScope, job.writeScope)) continue;
+		if (candidateRoot !== resolvedWriterRoot) return null;
+		if (!codexWriteScopesOverlap(writeScope, job.writeScope)) return null;
+		return job;
+	});
+	const conflict = conflicts.find(Boolean);
+	if (conflict) {
 		throw new Error(
-			`Codex executor ${job.id} may have changed an overlapping scope in ${writerRoot}, but its outcome is unknown. Inspect Git and external run state, then use subagent action=reconcile with an evidence note before reusing that scope.`,
+			`Codex executor ${conflict.id} may have changed an overlapping scope in ${writerRoot}, but its outcome is unknown. Inspect Git and external run state, then use subagent action=reconcile with an evidence note before reusing that scope.`,
 		);
 	}
 }
@@ -569,9 +723,18 @@ export async function releaseWriterLock(lockPath, jobId) {
 	}
 }
 
-async function updateWriterLock(lockPath, jobId, pid, workerInstanceId) {
+async function updateWriterLock(lockPath, jobId, pid, workerInstanceId, jobRoot = null) {
 	if (!lockPath) return;
-	const current = await readJson(lockPath);
+	let current;
+	try {
+		current = await readJson(lockPath);
+	} catch (error) {
+		if (error?.code === "ENOENT" && jobRoot) {
+			const job = await readJson(join(jobRoot, jobId, "job.json")).catch(() => null);
+			if (job && isTerminalStatus(job.status)) return;
+		}
+		throw error;
+	}
 	if (current.jobId !== jobId) throw new Error(`Writer lock ownership changed for ${jobId}`);
 	await writeJsonAtomic(lockPath, { ...current, pid, workerInstanceId, updatedAt: now() });
 }
@@ -600,8 +763,16 @@ export async function workerLeaseIsFresh(jobRoot, jobId, workerInstanceId, maxAg
 // Heartbeat freshness is not proof of process exit: laptop sleep pauses timers.
 export async function observeCodexWorker(jobRoot, job) {
 	const lease = job.workerInstanceId ? await readCodexWorkerLease(jobRoot, job.id, job.workerInstanceId) : null;
-	const responsive = lease ? Date.now() - Date.parse(lease.heartbeatAt) <= 15_000 : !job.workerInstanceId && processIsAlive(job.workerPid);
-	return { alive: responsive || processIsAlive(job.workerPid), responsive, heartbeatAt: lease?.heartbeatAt ?? null };
+	const pidAlive = processIsAlive(job.workerPid);
+	const createdAtMs = Date.parse(job.createdAt);
+	const withinStartupGrace = Number.isFinite(createdAtMs) && Date.now() - createdAtMs <= 15_000;
+	const responsive = lease
+		? Date.now() - Date.parse(lease.heartbeatAt) <= 15_000
+		: !job.workerInstanceId && pidAlive;
+	// Require a matching lease (or startup grace) before trusting PID liveness on
+	// workerInstanceId-bearing jobs, preventing OS PID reuse from keeping dead jobs alive.
+	const pidTrusted = !job.workerInstanceId || Boolean(lease) || withinStartupGrace;
+	return { alive: responsive || (pidTrusted && pidAlive), responsive, heartbeatAt: lease?.heartbeatAt ?? null };
 }
 
 function lostWorkerOutcome(job) {
@@ -611,21 +782,46 @@ function lostWorkerOutcome(job) {
 		"Codex job worker disappeared before recording completion"].includes(job.error);
 }
 
-export async function getGitSnapshot(cwd) {
+export async function getGitSnapshot(cwd, options = {}) {
+	const key = resolve(cwd);
+	const cached = options.fresh === true ? null : gitSnapshotCache.get(key);
+	if (cached && Date.now() - cached.at < GIT_CACHE_TTL_MS) {
+		const valid = cached.gitDir
+			? (
+				(await statSignature(join(cached.gitDir, "HEAD"))) === cached.headSig
+				&& (await statSignature(join(cached.gitDir, "index"))) === cached.indexSig
+			)
+			: (await statSignature(join(key, ".git"))) === cached.gitMarkerSig;
+		if (valid) return { ...cached.snapshot };
+	}
 	const root = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
-	if (root.code !== 0) return {};
-	const [head, branch, statusResult] = await Promise.all([
+	if (root.code !== 0) {
+		const gitMarkerSig = await statSignature(join(key, ".git"));
+		setBoundedCache(gitSnapshotCache, key, { at: Date.now(), gitDir: null, gitMarkerSig, snapshot: {} }, 64);
+		return {};
+	}
+	const [head, branch, statusResult, gitDirResult] = await Promise.all([
 		runGit(cwd, ["rev-parse", "--verify", "HEAD"]),
 		runGit(cwd, ["branch", "--show-current"]),
 		runGit(cwd, ["status", "--porcelain=v1", "--untracked-files=normal"]),
+		runGit(cwd, ["rev-parse", "--git-dir"]),
 	]);
-	return {
+	const snapshot = {
 		root: root.stdout,
 		commit: head.code === 0 ? head.stdout : undefined,
 		branch: branch.code === 0 ? branch.stdout : undefined,
 		dirty: statusResult.code === 0 ? statusResult.stdout.length > 0 : undefined,
 		status: statusResult.code === 0 ? statusResult.stdout.slice(0, 20000) : undefined,
 	};
+	const gitDir = gitDirResult.code === 0 && gitDirResult.stdout ? resolve(cwd, gitDirResult.stdout) : null;
+	if (gitDir) {
+		const [headSig, indexSig] = await Promise.all([
+			statSignature(join(gitDir, "HEAD")),
+			statSignature(join(gitDir, "index")),
+		]);
+		setBoundedCache(gitSnapshotCache, key, { at: Date.now(), gitDir, headSig, indexSig, snapshot }, 64);
+	}
+	return { ...snapshot };
 }
 
 function gitSnapshotFingerprint(snapshot) {
@@ -867,7 +1063,7 @@ export async function startCodexJob(options) {
 			activeActivityCount: 0,
 			lastActivity: null,
 			lastActivityAt: createdAt,
-			gitBefore: await getGitSnapshot(cwd),
+			gitBefore: options.gitBefore ?? await getGitSnapshot(cwd),
 			gitAfter: null,
 			resultPath: null,
 			error: null,
@@ -887,7 +1083,7 @@ export async function startCodexJob(options) {
 			env: sanitizeCodexEnvironment(process.env),
 		});
 		if (!worker.pid) throw new Error("Codex job worker did not start");
-		await updateWriterLock(lockPath, jobId, worker.pid, workerInstanceId);
+		await updateWriterLock(lockPath, jobId, worker.pid, workerInstanceId, jobRoot);
 		worker.unref();
 		return await readCodexJob(jobId, { jobRoot, reconcile: false });
 	} catch (error) {
@@ -905,13 +1101,23 @@ export async function startCodexJob(options) {
 	}
 }
 
-async function jobWorkspaceKey(job) {
-	const actual = await resolveCodexWorkspaceBoundary(job.cwd);
+async function jobWorkspaceKey(job, boundaryCache = null) {
+	const resolvedCwdKey = resolve(job.cwd);
+	let actual = boundaryCache?.get(resolvedCwdKey);
+	if (!actual) {
+		actual = await resolveCodexWorkspaceBoundary(job.cwd);
+		boundaryCache?.set(resolvedCwdKey, actual);
+	}
 	if (job.workspaceKey && job.workspaceKey !== actual.workspaceKey) {
 		throw new Error(`Codex job ${job.id} has inconsistent workspace metadata`);
 	}
 	if (job.workspaceRoot) {
-		const storedRoot = await realpath(resolve(job.workspaceRoot)).catch(() => resolve(job.workspaceRoot));
+		const rootCacheKey = `root:${resolve(job.workspaceRoot)}`;
+		let storedRoot = boundaryCache?.get(rootCacheKey);
+		if (!storedRoot) {
+			storedRoot = await realpath(resolve(job.workspaceRoot)).catch(() => resolve(job.workspaceRoot));
+			boundaryCache?.set(rootCacheKey, storedRoot);
+		}
 		if (storedRoot !== actual.workspaceRoot) throw new Error(`Codex job ${job.id} has inconsistent workspace root`);
 	}
 	return actual.workspaceKey;
@@ -964,9 +1170,72 @@ export function assertCodexJobLeader(job, options = {}) {
 	return job;
 }
 
+async function reconcileObservedCodexJob(jobRoot, jobDir, job) {
+	const needsObserve = !isTerminalStatus(job.status) || lostWorkerOutcome(job);
+	if (!needsObserve) {
+		job.workerAlive = false;
+		job.workerResponsive = false;
+		job.workerHeartbeatAt = null;
+		return job;
+	}
+	let observation = await observeCodexWorker(jobRoot, job);
+	if (lostWorkerOutcome(job) && observation.responsive && Date.parse(observation.heartbeatAt) > Date.parse(job.finishedAt)) {
+		job = await updateJobFile(jobDir, async (current) => {
+			const live = await observeCodexWorker(jobRoot, current);
+			observation = live;
+			if (!lostWorkerOutcome(current) || !live.responsive || Date.parse(live.heartbeatAt) <= Date.parse(current.finishedAt)) return current;
+			return { ...current, status: current.pendingRequest ? "input_required" : "running", finishedAt: null,
+				error: null, progress: "same worker heartbeat recovered; continuing existing turn",
+				workerLoss: null, sideEffect: current.sideEffect?.state === "unknown"
+					? { ...current.sideEffect, state: "started", unknownAt: null } : current.sideEffect };
+		});
+	} else if (!isTerminalStatus(job.status) && !observation.alive && Date.now() - Date.parse(job.createdAt) > 15_000) {
+		let transitionedTerminalStatus = null;
+		job = await updateJobFile(jobDir, async (current) => {
+			const live = await observeCodexWorker(jobRoot, current);
+			observation = live;
+			if (isTerminalStatus(current.status) || live.alive) return current;
+			const unknown = current.mode === "executor" && current.sideEffect?.state === "started";
+			const nextStatus = unknown ? "outcome_unknown" : current.status === "cancelling" ? "cancelled" : "failed";
+			transitionedTerminalStatus = nextStatus;
+			return { ...current, status: nextStatus,
+				finishedAt: now(), currentActivity: null, activeActivities: [], activeActivityCount: 0,
+				pendingRequest: null,
+				workerLoss: { instanceId: current.workerInstanceId, priorStatus: current.status },
+				progress: "worker exited without a terminal record",
+				error: unknown ? "Codex worker disappeared after the execution turn was durably marked started; external effects must be reconciled"
+					: "Codex job worker disappeared before recording completion",
+				sideEffect: unknown ? { ...current.sideEffect, state: "unknown", unknownAt: now() } : current.sideEffect };
+		});
+		if (transitionedTerminalStatus) {
+			await supersedePendingCodexRequests(job.id, { jobRoot, terminalStatus: transitionedTerminalStatus }).catch(() => undefined);
+		}
+	}
+	job.workerAlive = observation.alive;
+	job.workerResponsive = observation.responsive;
+	job.workerHeartbeatAt = observation.heartbeatAt;
+	return job;
+}
+
+async function hydrateCodexJobDetails(jobRoot, job, { archived = false, includeResult = true } = {}) {
+	if (!archived && includeResult && job.resultPath) {
+		try {
+			job.result = await readJson(job.resultPath);
+		} catch {
+			job.result = null;
+		}
+	}
+	if (job.dynamicToolProtocolVersion >= 2) {
+		const { runs, claims } = await readJobResourceState(jobRoot, job.id);
+		job.externalRuns = runs;
+		job.heldResources = claims;
+	}
+	return job;
+}
+
 export async function listCodexJobs(options = {}) {
 	const jobRoot = resolve(options.jobRoot ?? DEFAULT_CODEX_JOB_ROOT);
-	const filterIdentity = options.cwd ? await resolveCodexWorkspaceIdentity(options.cwd) : null;
+	const filterBoundary = options.cwd ? await resolveCodexWorkspaceBoundary(options.cwd) : null;
 	let entries;
 	try {
 		entries = await readdir(jobRoot, { withFileTypes: true });
@@ -974,40 +1243,78 @@ export async function listCodexJobs(options = {}) {
 		if (error?.code === "ENOENT") return [];
 		throw error;
 	}
-	const jobs = [];
-	for (const entry of entries) {
-		if (!entry.isDirectory() || !JOB_ID_PATTERN.test(entry.name)) continue;
+	const jobDirs = entries.filter((entry) => entry.isDirectory() && JOB_ID_PATTERN.test(entry.name));
+	const boundaryCache = new Map();
+	if (filterBoundary) boundaryCache.set(resolve(options.cwd), filterBoundary);
+	const normalizedWorkstream = options.workstreamId ? normalizeWorkstreamId(options.workstreamId) : null;
+	const hasBranchFilter = Object.hasOwn(options, "branchId");
+	const expectedBranchId = options.branchId ?? null;
+	const includeLegacy = options.includeLegacySession ?? null;
+	const includeResult = options.includeResult !== false;
+	const shouldReconcile = options.reconcile !== false;
+
+	const matched = await mapBounded(jobDirs, LIST_SCAN_CONCURRENCY, async (entry) => {
+		const jobDir = join(jobRoot, entry.name);
 		try {
-			const job = await readCodexJob(entry.name, { jobRoot, reconcile: false });
-			if (options.legacyOnly && job.leaderActorId) continue;
-			if (options.projectKey && job.projectKey !== options.projectKey) continue;
-			if (Object.hasOwn(options, "branchId") && (job.branchId ?? null) !== (options.branchId ?? null)) continue;
-			if (options.leaderActorId && job.leaderActorId !== options.leaderActorId) continue;
-			if (options.actorId && job.actorId !== options.actorId) continue;
-			if (options.leaderSessionId && job.leaderSessionId !== options.leaderSessionId) continue;
-			if (options.branchEntryIds) {
-				try {
-					assertCodexJobLeader(job, {
-						expectedLeaderSessionId: options.leaderSessionId,
-						expectedBranchEntryIds: options.branchEntryIds,
-						allowLegacyLeaderJob: options.allowLegacyLeaderJobs === true,
-					});
-				} catch (error) {
-					if (isCodexJobOwnerError(error)) continue;
-					throw error;
+			let job = await readJson(join(jobDir, "job.json"));
+			if (includeLegacy) {
+				const matchesProject = Boolean(job.leaderActorId)
+					&& (!options.projectKey || job.projectKey === options.projectKey)
+					&& (!hasBranchFilter || (job.branchId ?? null) === expectedBranchId)
+					&& (!options.leaderActorId || job.leaderActorId === options.leaderActorId);
+				let matchesLegacy = false;
+				if (!matchesProject && !job.leaderActorId) {
+					if (!includeLegacy.leaderSessionId || job.leaderSessionId === includeLegacy.leaderSessionId) {
+						if (includeLegacy.branchEntryIds) {
+							try {
+								assertCodexJobLeader(job, {
+									expectedLeaderSessionId: includeLegacy.leaderSessionId,
+									expectedBranchEntryIds: includeLegacy.branchEntryIds,
+									allowLegacyLeaderJob: includeLegacy.allowLegacyLeaderJobs === true,
+								});
+								matchesLegacy = true;
+							} catch (error) {
+								if (!isCodexJobOwnerError(error)) throw error;
+							}
+						} else {
+							matchesLegacy = true;
+						}
+					}
+				}
+				if (!matchesProject && !matchesLegacy) return null;
+			} else {
+				if (options.legacyOnly && job.leaderActorId) return null;
+				if (options.projectKey && job.projectKey !== options.projectKey) return null;
+				if (hasBranchFilter && (job.branchId ?? null) !== expectedBranchId) return null;
+				if (options.leaderActorId && job.leaderActorId !== options.leaderActorId) return null;
+				if (options.leaderSessionId && job.leaderSessionId !== options.leaderSessionId) return null;
+				if (options.branchEntryIds) {
+					try {
+						assertCodexJobLeader(job, {
+							expectedLeaderSessionId: options.leaderSessionId,
+							expectedBranchEntryIds: options.branchEntryIds,
+							allowLegacyLeaderJob: options.allowLegacyLeaderJobs === true,
+						});
+					} catch (error) {
+						if (isCodexJobOwnerError(error)) return null;
+						throw error;
+					}
 				}
 			}
-			if (filterIdentity && (await jobWorkspaceKey(job)) !== filterIdentity.workspaceKey) continue;
-			if (options.missionKey && job.missionKey !== options.missionKey) continue;
-			if (options.mode && job.mode !== options.mode) continue;
-			if (options.researchTrackRef && (job.researchTrackRef ?? "project:initial") !== options.researchTrackRef) continue;
-			if (options.workstreamId && (job.workstreamId ?? "default") !== normalizeWorkstreamId(options.workstreamId)) continue;
-			jobs.push(options.reconcile === false ? job : await readCodexJob(entry.name, { jobRoot }));
+			if (options.actorId && job.actorId !== options.actorId) return null;
+			if (options.missionKey && job.missionKey !== options.missionKey) return null;
+			if (options.mode && job.mode !== options.mode) return null;
+			if (options.researchTrackRef && (job.researchTrackRef ?? "project:initial") !== options.researchTrackRef) return null;
+			if (normalizedWorkstream && (job.workstreamId ?? "default") !== normalizedWorkstream) return null;
+			if (filterBoundary && (await jobWorkspaceKey(job, boundaryCache)) !== filterBoundary.workspaceKey) return null;
+			if (shouldReconcile) job = await reconcileObservedCodexJob(jobRoot, jobDir, job);
+			return await hydrateCodexJobDetails(jobRoot, job, { archived: false, includeResult });
 		} catch {
 			// One damaged job must not prevent the remaining session jobs from reattaching.
+			return null;
 		}
-	}
-	return jobs.sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
+	});
+	return matched.filter(Boolean).sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
 }
 
 export async function listCodexMissions(options) {
@@ -1020,6 +1327,8 @@ export async function listCodexMissions(options) {
 		leaderActorId: options.leaderActorId,
 		legacyOnly: options.legacyOnly,
 		branchEntryIds: options.branchEntryIds,
+		...(options.includeLegacySession ? { includeLegacySession: options.includeLegacySession } : {}),
+		includeResult: false,
 	});
 	const groups = new Map();
 	for (const job of jobs) {
@@ -1156,47 +1465,9 @@ export async function readCodexJob(jobId, options = {}) {
 	await assertCodexJobWorkspace(job, options.expectedCwd);
 	assertCodexJobLeader(job, options);
 	if (!archived && options.reconcile !== false) {
-		let observation = await observeCodexWorker(jobRoot, job);
-		if (lostWorkerOutcome(job) && observation.responsive && Date.parse(observation.heartbeatAt) > Date.parse(job.finishedAt)) {
-			job = await updateJobFile(jobDir, async (current) => {
-				const live = await observeCodexWorker(jobRoot, current);
-				if (!lostWorkerOutcome(current) || !live.responsive || Date.parse(live.heartbeatAt) <= Date.parse(current.finishedAt)) return current;
-				return { ...current, status: current.pendingRequest ? "input_required" : "running", finishedAt: null,
-					error: null, progress: "same worker heartbeat recovered; continuing existing turn",
-					workerLoss: null, sideEffect: current.sideEffect?.state === "unknown"
-						? { ...current.sideEffect, state: "started", unknownAt: null } : current.sideEffect };
-			});
-		} else if (!isTerminalStatus(job.status) && !observation.alive && Date.now() - Date.parse(job.createdAt) > 15_000) {
-			job = await updateJobFile(jobDir, async (current) => {
-				const live = await observeCodexWorker(jobRoot, current);
-				if (isTerminalStatus(current.status) || live.alive) return current;
-				const unknown = current.mode === "executor" && current.sideEffect?.state === "started";
-				return { ...current, status: unknown ? "outcome_unknown" : current.status === "cancelling" ? "cancelled" : "failed",
-					finishedAt: now(), currentActivity: null, activeActivities: [], activeActivityCount: 0,
-					workerLoss: { instanceId: current.workerInstanceId, priorStatus: current.status },
-					progress: "worker exited without a terminal record",
-					error: unknown ? "Codex worker disappeared after the execution turn was durably marked started; external effects must be reconciled"
-						: "Codex job worker disappeared before recording completion",
-					sideEffect: unknown ? { ...current.sideEffect, state: "unknown", unknownAt: now() } : current.sideEffect };
-			});
-		}
-		observation = await observeCodexWorker(jobRoot, job);
-		job.workerAlive = observation.alive;
-		job.workerResponsive = observation.responsive;
-		job.workerHeartbeatAt = observation.heartbeatAt;
+		job = await reconcileObservedCodexJob(jobRoot, jobDir, job);
 	}
-	if (!archived && job.resultPath) {
-		try {
-			job.result = await readJson(job.resultPath);
-		} catch {
-			job.result = null;
-		}
-	}
-	if (job.dynamicToolProtocolVersion >= 2) {
-		job.externalRuns = await listCodexExternalRuns(jobRoot, jobId);
-		job.heldResources = await heldCodexResources(jobRoot, jobId);
-	}
-	return job;
+	return await hydrateCodexJobDetails(jobRoot, job, { archived, includeResult: options.includeResult !== false });
 }
 
 export async function reconcileCodexJobOutcome(jobId, options = {}) {
@@ -1208,7 +1479,7 @@ export async function reconcileCodexJobOutcome(jobId, options = {}) {
 	if (note.length > 8000) throw new Error("Reconciliation note must be at most 8000 characters");
 	const jobRoot = resolve(options.jobRoot ?? DEFAULT_CODEX_JOB_ROOT);
 	const jobDir = join(jobRoot, jobId);
-	const current = await readCodexJob(jobId, { ...options, jobRoot, reconcile: false });
+	const current = await readCodexJob(jobId, { ...options, jobRoot, reconcile: false, includeResult: false });
 	if (current.status !== "outcome_unknown") throw new Error(`Codex job ${jobId} is ${current.status}, not outcome_unknown`);
 	const reconciled = await updateJobFile(jobDir, (job) => ({
 		...job,
@@ -1217,6 +1488,7 @@ export async function reconcileCodexJobOutcome(jobId, options = {}) {
 		currentActivity: null,
 		activeActivities: [],
 		activeActivityCount: 0,
+		pendingRequest: null,
 		progress: `outcome reconciled as ${outcome}`,
 		error: outcome === "completed" ? null : job.error,
 		sideEffect: {
@@ -1229,7 +1501,8 @@ export async function reconcileCodexJobOutcome(jobId, options = {}) {
 		},
 		lastActivityAt: now(),
 	}));
-	await releaseWriterLock(writerLockPath(jobRoot, current.writerRoot ?? current.cwd), jobId).catch(() => undefined);
+	await supersedePendingCodexRequests(jobId, { jobRoot, terminalStatus: outcome }).catch(() => undefined);
+	await releaseAllWriterLocks(jobRoot, current.writerRoot ?? current.cwd, jobId);
 	await releaseCodexResources(jobRoot, jobId);
 	return reconciled;
 }
@@ -1316,19 +1589,22 @@ export async function cancelCodexJob(jobId, options = {}) {
 	// unrelated process. A fresh worker keeps ownership and may still settle.
 	if (job.workerInstanceId && await workerLeaseIsFresh(jobRoot, job.id, job.workerInstanceId)) return job;
 	const unknownOutcome = job.mode === "executor" && job.sideEffect?.state === "started";
+	const finalStatus = unknownOutcome ? "outcome_unknown" : "cancelled";
 	job = await updateJobFile(jobDir, (current) => ({
 		...current,
-		status: unknownOutcome ? "outcome_unknown" : "cancelled",
+		status: finalStatus,
 		finishedAt: now(),
 		currentActivity: null,
 		activeActivities: [],
 		activeActivityCount: 0,
+		pendingRequest: null,
 		progress: unknownOutcome ? "forced stop after side effects may have started" : "cancelled",
 		error: unknownOutcome ? "Codex was force-stopped after execution began; inspect external state before continuing" : current.error,
 		sideEffect: unknownOutcome ? { ...current.sideEffect, state: "unknown", unknownAt: now() } : current.sideEffect,
 		lastActivityAt: now(),
 	}));
-	await releaseWriterLock(writerLockPath(jobRoot, job.writerRoot ?? job.cwd), jobId).catch(() => undefined);
+	await supersedePendingCodexRequests(jobId, { jobRoot, terminalStatus: finalStatus }).catch(() => undefined);
+	await releaseAllWriterLocks(jobRoot, job.writerRoot ?? job.cwd, jobId);
 	return job;
 }
 
@@ -1360,6 +1636,7 @@ export async function resumeCodexJob(jobId, options) {
 	};
 	return await startCodexJob({
 		...options,
+		gitBefore: currentGit,
 		cwd: previous.cwd,
 		projectKey: previous.projectKey,
 		branchId: previous.branchId ?? null,

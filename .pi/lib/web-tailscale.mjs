@@ -27,18 +27,60 @@ export async function inspectWebTailnet({ httpsPort = 8443, chooseAvailable = fa
 export function startWebTailnet({ httpsPort, localPort, spawnProcess = spawn, onError = () => {} }) {
 	const child = spawnProcess("tailscale", ["serve", "--https=" + httpsPort, "http://127.0.0.1:" + localPort], { stdio: ["ignore", "pipe", "pipe"] });
 	let output = "";
+	let stopping = false;
 	let readyResolve, readyReject;
 	const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
-	const timer = setTimeout(() => readyReject(new Error("Tailscale Serve did not become ready within 15 seconds")), 15_000);
+	const killChild = () => {
+		if (!child.pid || child.exitCode !== null || child.signalCode) return;
+		try { child.kill("SIGTERM"); } catch {}
+		const hardKill = setTimeout(() => {
+			if (child.exitCode === null && !child.signalCode) {
+				try { child.kill("SIGKILL"); } catch {}
+			}
+		}, 3000);
+		hardKill.unref?.();
+	};
+	const timer = setTimeout(() => {
+		stopping = true;
+		killChild();
+		readyReject(new Error("Tailscale Serve did not become ready within 15 seconds"));
+	}, 15_000);
 	ready.finally(() => clearTimeout(timer)).catch(() => {});
 	child.stdout.on("data", (data) => { output = (output + data).slice(-4000); });
 	child.stderr.on("data", (data) => { output = (output + data).slice(-4000); });
 	const inspectOutput = () => { if (/https:\/\/[^\s]+/.test(output) && /available|ctrl\+c/i.test(output)) readyResolve(); };
 	child.stdout.on("data", inspectOutput); child.stderr.on("data", inspectOutput);
-	child.on("error", (error) => { readyReject(error); onError(error); });
-	child.on("exit", (code) => { const error = new Error("Tailscale Serve exited: " + output.trim()); readyReject(error); if (code) onError(error); });
+	child.on("error", (error) => { readyReject(error); if (!stopping) onError(error); });
+	child.on("exit", (code, signal) => {
+		const reason = signal ? ` (${signal})` : "";
+		const error = new Error("Tailscale Serve exited" + reason + ": " + output.trim());
+		readyReject(error);
+		if (!stopping && (code || signal)) onError(error);
+	});
 	return { ready, async stop() {
+		stopping = true;
 		if (!child.pid || child.exitCode !== null || child.signalCode) return;
-		await new Promise((resolve) => { child.once("exit", resolve); child.kill("SIGTERM"); });
+		await new Promise((resolve) => {
+			let settled = false;
+			let hardTimer = null;
+			let graceTimer = null;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				if (hardTimer) clearTimeout(hardTimer);
+				if (graceTimer) clearTimeout(graceTimer);
+				resolve();
+			};
+			child.once("exit", finish);
+			hardTimer = setTimeout(() => {
+				if (child.exitCode === null && !child.signalCode) {
+					try { child.kill("SIGKILL"); } catch {}
+				}
+				graceTimer = setTimeout(finish, 500);
+				graceTimer.unref?.();
+			}, 3000);
+			hardTimer.unref?.();
+			try { child.kill("SIGTERM"); } catch { finish(); }
+		});
 	} };
 }

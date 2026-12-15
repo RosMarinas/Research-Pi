@@ -108,7 +108,14 @@ async function fetchFileInfo(projectId, path, mode) {
     const request = fetch(localFileURL(projectId, path, "hover=1"), {
       credentials: "same-origin",
     })
-      .then((response) => (response.ok ? response.json() : null))
+      .then((response) => {
+        if (!response.ok) {
+          if (hoverDetails.get(key)?.request === request)
+            hoverDetails.delete(key);
+          return null;
+        }
+        return response.json();
+      })
       .catch(() => {
         if (hoverDetails.get(key)?.request === request)
           hoverDetails.delete(key);
@@ -301,12 +308,19 @@ export function mountFileLinks(root, getProject) {
   const content = documentRoot.createElement("pre");
   popover.append(title, meta, content);
   root.append(popover);
+  let showTimer;
   let hideTimer;
+  let pendingLink = null;
   const listeners = new AbortController();
   const { signal } = listeners;
   function candidate(target) {
     const link = target.closest?.("a[data-project-file]");
     return link && link.closest(".pi-image-lightbox") ? null : link;
+  }
+  function cancelShow() {
+    clearTimeout(showTimer);
+    showTimer = 0;
+    pendingLink = null;
   }
   root.addEventListener(
     "pointerover",
@@ -314,7 +328,16 @@ export function mountFileLinks(root, getProject) {
       const link = candidate(event.target);
       if (!link) return;
       clearTimeout(hideTimer);
-      showHover(root, link, getProject()?.id);
+      if (!popover.hidden && popover.dataset.path === link.dataset.projectFile)
+        return;
+      if (pendingLink === link && showTimer) return;
+      cancelShow();
+      pendingLink = link;
+      showTimer = setTimeout(() => {
+        showTimer = 0;
+        if (pendingLink === link && link.isConnected)
+          showHover(root, link, getProject()?.id);
+      }, 180);
     },
     { signal },
   );
@@ -323,6 +346,8 @@ export function mountFileLinks(root, getProject) {
     (event) => {
       const link = candidate(event.target);
       if (!link || link.contains(event.relatedTarget)) return;
+      if (pendingLink === link) cancelShow();
+      clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
         popover.hidden = true;
       }, 180);
@@ -333,22 +358,30 @@ export function mountFileLinks(root, getProject) {
     "focusin",
     (event) => {
       const link = candidate(event.target);
-      if (link) showHover(root, link, getProject()?.id);
+      if (link) {
+        cancelShow();
+        clearTimeout(hideTimer);
+        showHover(root, link, getProject()?.id);
+      }
     },
     { signal },
   );
   root.addEventListener(
     "focusout",
     (event) => {
-      if (candidate(event.target))
+      if (candidate(event.target)) {
+        cancelShow();
+        clearTimeout(hideTimer);
         hideTimer = setTimeout(() => {
           popover.hidden = true;
         }, 180);
+      }
     },
     { signal },
   );
 
   return () => {
+    cancelShow();
     clearTimeout(hideTimer);
 
     listeners.abort();

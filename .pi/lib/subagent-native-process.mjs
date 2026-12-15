@@ -18,11 +18,13 @@ import { SYSTEM_TMPDIR } from "./project-boundary.mjs";
 delete process.env.RESEARCH_PI_WEB_SOCKET;
 process.umask(0o077);
 const options = JSON.parse(process.env.RESEARCH_PI_SUBAGENT);
+process.stdout.on("error", () => { /* owning leader pipe closed */ });
 const output = event => {
+ if (process.stdout.destroyed || !process.stdout.writable) return;
  const line = JSON.stringify(event) + "\n";
  runtimePerformance.count("ownerEvents");
  if (runtimePerformance.enabled) runtimePerformance.count("ownerBytes", Buffer.byteLength(line));
- process.stdout.write(line);
+ try { process.stdout.write(line); } catch { /* owning leader pipe closed */ }
 };
 const ownerEvents = createOwnerEventWriter(output);
 const approvals = new Map();
@@ -37,7 +39,18 @@ registerHostCapabilityRequestAdapter({ preferLocalUi: () => host?.observed === t
   const abort = () => { output({ type: "extension_ui_cancel", id }); finish(undefined, new Error("Capability request cancelled")); };
   approvals.set(id, { finish, abort });
   signal?.addEventListener("abort", abort, { once: true });
-  output({ type: "extension_ui_request", id, method: "host_capability", pendingRequest: { ...pendingRequest, id } });
+  if (pendingRequest?.kind === "boundary_confirm") {
+   output({
+    type: "extension_ui_request",
+    id,
+    method: "confirm",
+    title: pendingRequest.title ?? "Confirm boundary access",
+    message: pendingRequest.message ?? "",
+    pendingRequest: { ...pendingRequest, id },
+   });
+  } else {
+   output({ type: "extension_ui_request", id, method: "host_capability", pendingRequest: { ...pendingRequest, id } });
+  }
  });
 } });
 let host, runtime, directory, unsubscribe, closing = false, turnSource = null, preparedSleep, pendingPrompt;
@@ -50,7 +63,15 @@ async function close() {
  for (const request of approvals.values()) request.finish(undefined, new Error("Owning Leader disconnected"));
  unsubscribe?.(); ownerEvents.flush(); await host?.close();
  if (directory) await rm(directory, { recursive: true, force: true });
- await new Promise(resolve => process.stdout.write("", () => resolve()));
+ if (!process.stdout.destroyed && process.stdout.writable) {
+  await new Promise((resolveFlush) => {
+   let done = false;
+   const finish = () => { if (done) return; done = true; clearTimeout(timer); resolveFlush(); };
+   const timer = setTimeout(finish, 500);
+   timer.unref?.();
+   try { process.stdout.write("", finish); } catch { finish(); }
+  });
+ }
  process.exit(0);
 }
 function sessionState(session) {
@@ -63,7 +84,17 @@ async function dispatch(line) {
   const session = runtime.session;
   let data;
   switch (command.type) {
-   case "extension_ui_response": approvals.get(command.id)?.finish(command.decision, command.error ? new Error(command.error) : undefined); return;
+   case "extension_ui_response": {
+    const decision = command.decision !== undefined
+     ? command.decision
+     : {
+      ...(command.confirmed !== undefined ? { confirmed: Boolean(command.confirmed), status: command.confirmed ? "approved" : "denied" } : {}),
+      ...(command.value !== undefined ? { value: command.value } : {}),
+      ...(command.cancelled ? { cancelled: true, confirmed: false, status: "denied" } : {}),
+     };
+    approvals.get(command.id)?.finish(decision, command.error ? new Error(command.error) : undefined);
+    return;
+   }
    case "performance": runtimePerformance.setEnabled(command.enabled); output({ type: "performance_sample", sample: runtimePerformance.snapshot() }); return;
    case "prompt": {
     preparedSleep = null;

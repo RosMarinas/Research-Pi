@@ -159,12 +159,20 @@ export function mountResearchCards(root, getProject, signal) {
     const plot = metricChart(rows);
     if (plot) card.append(plot);
     try {
-      if (!cache || cache.id !== p.id || Date.now() - cache.at > 15000)
-        cache = {
+      if (!cache || cache.id !== p.id || Date.now() - cache.at > 15000) {
+        const entry = {
           id: p.id,
           at: Date.now(),
-          read: api("/api/worktrees/" + p.id + "/experiments"),
+          read: null,
         };
+        entry.read = api("/api/worktrees/" + p.id + "/experiments").catch(
+          (err) => {
+            if (cache === entry) cache = null;
+            throw err;
+          },
+        );
+        cache = entry;
+      }
       const [records, watch] = await Promise.all([
         cache.read,
         kind === "job"

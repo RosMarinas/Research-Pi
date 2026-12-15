@@ -1,13 +1,60 @@
+import { statSync } from "node:fs";
 import { defaultResearchPiConfig, readResearchPiConfig } from "./research-config.mjs";
 import { RESEARCH_SOFT_COMPACT_TOKENS, RESEARCH_HARD_COMPACT_TOKENS } from "./research-compact.mjs";
 import { resolveResearchPiPaths } from "./runtime-paths.mjs";
 import { compactionLimits } from "./compaction-limits.mjs";
 
+let cachedConfig = null;
+let cachedDefaultConfig = null;
+
+function compactionConfigPath() {
+	if (process.env.RESEARCH_PI_CONFIG_FILE) return process.env.RESEARCH_PI_CONFIG_FILE;
+	if (process.env.RESEARCH_PI_HARNESS_ROOT) {
+		return resolveResearchPiPaths({ harnessRoot: process.env.RESEARCH_PI_HARNESS_ROOT }).configPath;
+	}
+	return null;
+}
+
 export function readResearchCompactionConfig() {
-	if (process.env.RESEARCH_PI_CONFIG_FILE) return readResearchPiConfig(process.env.RESEARCH_PI_CONFIG_FILE).research.compaction;
-	return process.env.RESEARCH_PI_HARNESS_ROOT
-		? readResearchPiConfig(resolveResearchPiPaths({ harnessRoot: process.env.RESEARCH_PI_HARNESS_ROOT }).configPath).research.compaction
-		: { ...defaultResearchPiConfig().research.compaction, softTokens: RESEARCH_SOFT_COMPACT_TOKENS, hardTokens: RESEARCH_HARD_COMPACT_TOKENS };
+	const configPath = compactionConfigPath();
+	if (!configPath) {
+		if (!cachedDefaultConfig) {
+			cachedDefaultConfig = {
+				...defaultResearchPiConfig().research.compaction,
+				softTokens: RESEARCH_SOFT_COMPACT_TOKENS,
+				hardTokens: RESEARCH_HARD_COMPACT_TOKENS,
+			};
+		}
+		return cachedDefaultConfig;
+	}
+	let info;
+	try {
+		info = statSync(configPath, { bigint: true });
+	} catch {
+		cachedConfig = null;
+		return readResearchPiConfig(configPath).research.compaction;
+	}
+	if (
+		cachedConfig
+		&& cachedConfig.path === configPath
+		&& cachedConfig.mtimeNs === info.mtimeNs
+		&& cachedConfig.ctimeNs === info.ctimeNs
+		&& cachedConfig.size === info.size
+		&& cachedConfig.ino === info.ino
+	) {
+		return cachedConfig.value;
+	}
+	cachedConfig = null;
+	const value = readResearchPiConfig(configPath).research.compaction;
+	cachedConfig = {
+		path: configPath,
+		mtimeNs: info.mtimeNs,
+		ctimeNs: info.ctimeNs,
+		size: info.size,
+		ino: info.ino,
+		value,
+	};
+	return value;
 }
 
 export function modelCompactionPolicy(model, config = readResearchCompactionConfig()) {

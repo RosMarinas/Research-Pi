@@ -1,21 +1,49 @@
 import { createHash } from "node:crypto";
 
-const hash = (value) => createHash("sha256").update(JSON.stringify(value) ?? "undefined").digest("hex");
+const messageDigestCache = new WeakMap();
+
+const digestValue = (value) => {
+	const serialized = JSON.stringify(value) ?? "undefined";
+	return {
+		hash: createHash("sha256").update(serialized).digest("hex"),
+		bytes: Buffer.byteLength(serialized),
+	};
+};
+
+const digestMessage = (message) => {
+	if (message && typeof message === "object") {
+		const cached = messageDigestCache.get(message);
+		if (cached) return cached;
+		const info = digestValue(message);
+		messageDigestCache.set(message, info);
+		return info;
+	}
+	return digestValue(message);
+};
 
 // Keep only fingerprints in memory. Neither prompt text nor credentials leave
 // this function; persisted reports contain counts and change locations only.
-export function fingerprintProviderPayload(payload, model = {}) {
+export function fingerprintProviderPayload(payload, model = {}, options = {}) {
 	if (!payload || typeof payload !== "object") return undefined;
 	const { messages, input, system, instructions, tools, ...settings } = payload;
 	const history = Array.isArray(messages) ? messages : Array.isArray(input) ? input : undefined;
 	if (!history) return undefined;
+	const messageInfos = history.map(digestMessage);
+	const systemInfo = digestValue([system, instructions]);
+	const toolsInfo = digestValue(tools);
+	const settingsInfo = digestValue(settings);
+	const bytes = typeof options.rawBytes === "number"
+		? options.rawBytes
+		: typeof options.rawBody === "string"
+			? Buffer.byteLength(options.rawBody)
+			: messageInfos.reduce((sum, item) => sum + item.bytes, 0) + systemInfo.bytes + toolsInfo.bytes + settingsInfo.bytes;
 	return {
-		route: hash([model.provider, model.id, model.api, model.baseUrl]),
-		messages: history.map(hash),
-		system: hash([system, instructions]),
-		tools: hash(tools),
-		settings: hash(settings),
-		bytes: Buffer.byteLength(JSON.stringify(payload)),
+		route: digestValue([model.provider, model.id, model.api, model.baseUrl]).hash,
+		messages: messageInfos.map((item) => item.hash),
+		system: systemInfo.hash,
+		tools: toolsInfo.hash,
+		settings: settingsInfo.hash,
+		bytes,
 	};
 }
 

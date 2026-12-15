@@ -146,12 +146,13 @@ function stateRootForProject(projectRoot, explicitStateRoot) {
 
 export async function resolveCapabilityContext(cwd, sessionId, options = {}) {
 	if (!SESSION_ID_PATTERN.test(String(sessionId ?? ""))) throw new Error("Invalid Pi session id for capability ledger");
-	const projectRoot = await resolveProjectRoot(cwd);
+	const projectRoot = options.projectRoot ?? await resolveProjectRoot(cwd);
 	const projectHash = createHash("sha256").update(projectRoot).digest("hex").slice(0, 24);
 	const stateRoot = stateRootForProject(projectRoot, options.stateRoot);
 	return {
 		version: LEDGER_VERSION,
 		projectRoot,
+		projectRootCanonical: true,
 		sessionId,
 		ledgerPath: join(stateRoot, projectHash, "sessions", `${sessionId}.json`),
 		legacyLedgerPath: join(stateRoot, projectHash, `${sessionId}.json`),
@@ -230,17 +231,28 @@ function extension(path) {
 	return index >= 0 ? name.slice(index) : "";
 }
 
-export function isForbiddenCredentialRead(path) {
+export function isForbiddenCredentialRead(path, options = {}) {
+	const platform = options.platform ?? process.platform;
+	const caseInsensitive = platform === "darwin" || platform === "win32";
 	const candidate = resolve(path);
 	const name = candidate.slice(candidate.lastIndexOf(sep) + 1);
 	const lower = name.toLowerCase();
 	const normalized = candidate.split(sep).join("/").toLowerCase();
 	if (lower === ".env" || lower.startsWith(".env.")) return true;
 	if (CREDENTIAL_BASENAMES.includes(lower)) return true;
-	if (CREDENTIAL_RELATIVE_PATHS.some((path) => normalized.endsWith(`/${path}`))) return true;
+	if (CREDENTIAL_RELATIVE_PATHS.some((item) => normalized.endsWith(`/${item}`))) return true;
 	if (FORBIDDEN_SECRET_EXTENSIONS.has(extension(candidate))) return true;
 	const home = resolve(homedir());
-	const rel = relative(home, candidate).split(sep).join("/");
+	let rel;
+	if (caseInsensitive) {
+		const homeNorm = home.split(sep).join("/").toLowerCase();
+		const candNorm = candidate.split(sep).join("/").toLowerCase();
+		if (candNorm === homeNorm) rel = "";
+		else if (candNorm.startsWith(`${homeNorm}/`)) rel = candNorm.slice(homeNorm.length + 1);
+		else rel = relative(home, candidate).split(sep).join("/").toLowerCase();
+	} else {
+		rel = relative(home, candidate).split(sep).join("/");
+	}
 	if (rel === ".ssh" || rel.startsWith(".ssh/")) {
 		return !(
 			rel === ".ssh/config" ||
@@ -251,10 +263,14 @@ export function isForbiddenCredentialRead(path) {
 	}
 	return (
 		CREDENTIAL_RELATIVE_PATHS.includes(rel) ||
+		rel === ".gnupg" ||
 		rel.startsWith(".gnupg/") ||
+		rel === ".config/gcloud" ||
 		rel.startsWith(".config/gcloud/") ||
 		rel === ".kube/config" ||
-		rel.startsWith("Library/Keychains/")
+		(caseInsensitive
+			? rel === "library/keychains" || rel.startsWith("library/keychains/")
+			: rel === "Library/Keychains" || rel.startsWith("Library/Keychains/"))
 	);
 }
 
@@ -300,9 +316,13 @@ export async function prepareCapabilityRequest(context, input) {
 	if (!context?.projectRoot || !context?.sessionId || !context?.ledgerPath || !context?.projectLedgerPath) {
 		throw new Error("Capability context is unavailable");
 	}
+	const rootOptions = {
+		rootIsCanonical: Boolean(context.projectRootCanonical),
+		...(input?.baseCwd ? { baseCwd: input.baseCwd } : {}),
+	};
 	const kind = input?.kind;
 	if (kind === "external-read") {
-		const info = await resolveBoundaryPath(context.projectRoot, input.path);
+		const info = await resolveBoundaryPath(context.projectRoot, input.path, rootOptions);
 		if (info.inside) throw new Error("Project files do not need an external-read capability");
 		if (isForbiddenCredentialRead(info.lexicalPath) || isForbiddenCredentialRead(info.resolvedPath)) {
 			throw new Error("Credential material cannot be made model-readable; use an opaque SSH or project-script capability instead");
@@ -337,7 +357,7 @@ export async function prepareCapabilityRequest(context, input) {
 		if (argv.length === 0 || !argv[0].trim() || argv[0].startsWith("-")) {
 			throw new Error("A host-command capability requires an executable argv[0]");
 		}
-		const workingDirectory = await resolveBoundaryPath(context.projectRoot, input.cwd ?? context.projectRoot);
+		const workingDirectory = await resolveBoundaryPath(context.projectRoot, input.cwd ?? context.projectRoot, rootOptions);
 		if (!workingDirectory.inside) throw new Error("A host-command working directory must stay inside the current project");
 		const workingDirectoryStat = await stat(workingDirectory.resolvedPath);
 		if (!workingDirectoryStat.isDirectory()) throw new Error("A host-command working directory must be a directory");
@@ -351,7 +371,7 @@ export async function prepareCapabilityRequest(context, input) {
 		};
 	}
 	if (kind === "project-script") {
-		const info = await resolveBoundaryPath(context.projectRoot, input.path);
+		const info = await resolveBoundaryPath(context.projectRoot, input.path, rootOptions);
 		if (!info.inside) throw new Error("A project-script capability must point inside the current project");
 		if (isProtectedProjectMutation(info.root, info.resolvedPath)) throw new Error("Git hooks cannot be approved as host scripts");
 		const targetStat = await stat(info.resolvedPath);
@@ -448,8 +468,9 @@ export async function inspectCapabilityAuthorization(context, input) {
 
 	let effectiveInput = input;
 	let commandCandidates = [];
+	let preliminary;
 	if (input?.kind === "host-command") {
-		const preliminary = await prepareCapabilityRequest(context, { ...input, cwd: input.cwd ?? context.projectRoot });
+		preliminary = await prepareCapabilityRequest(context, { ...input, cwd: input.cwd ?? context.projectRoot });
 		commandCandidates = grants.filter((grant) => commandGrantMatchesArgv(grant, preliminary.argv));
 		if (selectedGrant) {
 			if (!commandGrantMatchesArgv(selectedGrant, preliminary.argv)) {
@@ -470,7 +491,9 @@ export async function inspectCapabilityAuthorization(context, input) {
 		}
 	}
 
-	const request = await prepareCapabilityRequest(context, effectiveInput);
+	const request = effectiveInput === input && preliminary
+		? preliminary
+		: await prepareCapabilityRequest(context, effectiveInput);
 	if (selectedGrant && !grantMatches(selectedGrant, request)) {
 		throw new Error(
 			`Host capability ${grantId} is bound to cwd=${selectedGrant.cwd ?? "(not applicable)"} and does not authorize this invocation`,
@@ -534,7 +557,12 @@ export async function revokeCapabilityGrant(context, selector) {
 	return removed;
 }
 
-async function consumeCapabilityGrant(context, request, grantId) {
+async function consumeCapabilityGrant(context, request, grantId, matchedGrant) {
+	// Only one-shot grants mutate the session ledger; persistent project/session
+	// grants avoid lock-file churn and redundant disk reads.
+	if (matchedGrant && matchedGrant.scope !== "once") {
+		return matchedGrant;
+	}
 	const sessionGrant = await withLedgerLock(context, "session", async (ledger, path) => {
 		const index = ledger.grants.findIndex((grant) => (!grantId || grant.id === grantId) && grantMatches(grant, request));
 		if (index < 0) return undefined;
@@ -552,11 +580,13 @@ async function consumeCapabilityGrant(context, request, grantId) {
 	);
 }
 
-export async function authorizeCapabilityRequest(context, input) {
-	const inspected = await inspectCapabilityAuthorization(context, input);
+export async function authorizeCapabilityRequest(context, input, options = {}) {
+	const inspected = options.inspected ?? await inspectCapabilityAuthorization(context, input);
 	return {
 		...inspected,
-		grant: inspected.grant ? await consumeCapabilityGrant(context, inspected.request, inspected.selectedGrantId) : undefined,
+		grant: inspected.grant
+			? await consumeCapabilityGrant(context, inspected.request, inspected.selectedGrantId ?? (inspected.grant.scope === "once" ? inspected.grant.id : undefined), inspected.grant)
+			: undefined,
 	};
 }
 
@@ -580,6 +610,17 @@ export function hostBridgeEnvironment(source = process.env) {
 const terminateProcess = terminateOwnedProcess;
 
 async function runBoundedProcess(executable, args, options = {}) {
+	if (options.signal?.aborted) {
+		return {
+			exitCode: null,
+			signal: null,
+			timedOut: false,
+			aborted: true,
+			outputTruncated: false,
+			stdout: "",
+			stderr: "",
+		};
+	}
 	const timeoutSeconds = Math.min(Math.max(Number(options.timeoutSeconds ?? 3600), 1), 86400);
 	return await new Promise((resolveRun, rejectRun) => {
 		const invocation = nativeInvocation(executable, args);
@@ -654,7 +695,9 @@ async function readExternal(request) {
 }
 
 export async function executeGrantedCapability(context, input, options = {}) {
-	const { request, grant, alternatives } = await authorizeCapabilityRequest(context, input);
+	const { request, grant, alternatives } = await authorizeCapabilityRequest(context, input, {
+		inspected: options.inspected,
+	});
 	if (!grant) {
 		if (request.kind === "host-command" && alternatives.length > 0) {
 			throw new Error(
@@ -702,7 +745,9 @@ export async function executeGrantedCapability(context, input, options = {}) {
 			env: options.env,
 		});
 	} else {
-		if ((await sha256File(request.target)) !== grant.sha256) throw new Error("Approved project script changed; grant revoked by hash mismatch");
+		if (options.verifyScriptHash && (await sha256File(request.target)) !== grant.sha256) {
+			throw new Error("Approved project script changed; grant revoked by hash mismatch");
+		}
 		result = await runBoundedProcess(request.target, request.args, {
 			cwd: context.projectRoot,
 			timeoutSeconds: input.timeoutSeconds,
@@ -711,5 +756,5 @@ export async function executeGrantedCapability(context, input, options = {}) {
 			env: options.env,
 		});
 	}
-	return { grantId: grant.id, kind: request.kind, target: request.target, ...result };
+	return { grantId: grant.id, grantScope: grant.scope, kind: request.kind, target: request.target, ...result };
 }

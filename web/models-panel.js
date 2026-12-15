@@ -26,7 +26,15 @@ export async function openModelPanel({
     visibility = dlg.querySelector(".show-hidden"),
     search = dlg.querySelector("input"),
     note = dlg.querySelector(".apply-note"),
-    save = dlg.querySelector(".apply");
+    save = dlg.querySelector(".apply"),
+    closeBtn = dlg.querySelector(".close"),
+    windowBox = dlg.querySelector(".window-settings"),
+    limit = dlg.querySelector("#window-limit"),
+    hint = dlg.querySelector("#window-hint"),
+    mode = dlg.querySelector("#compact-mode"),
+    hard = dlg.querySelector("#compact-hard"),
+    soft = dlg.querySelector("#compact-soft"),
+    preview = dlg.querySelector("#compact-preview");
   if (dlg.open) return;
   const lifecycle = new AbortController(),
     signal = lifecycle.signal;
@@ -35,13 +43,22 @@ export async function openModelPanel({
     () => {
       lifecycle.abort();
       for (const parent of [list, roles, efforts]) parent.replaceChildren();
+      rows.clear();
+      headings.clear();
+      effortNodes.clear();
+      roleNodes.clear();
+      visibleModels = [];
       dlg.onclick =
         dlg.onkeydown =
         save.onclick =
+        closeBtn.onclick =
         visibility.onclick =
         search.oninput =
         limit.oninput =
         limit.onkeydown =
+        mode.onchange =
+        hard.oninput =
+        soft.oninput =
           null;
       dlg.querySelector(".reset-window").onclick = null;
       dlg.querySelector("fieldset").disabled = false;
@@ -81,14 +98,7 @@ export async function openModelPanel({
   const btn = (text, selected, onclick) =>
     h("button", { type: "button", className: selected ? "selected" : "", onclick }, text);
 
-  const windowBox = dlg.querySelector(".window-settings"),
-    limit = dlg.querySelector("#window-limit"),
-    hint = dlg.querySelector("#window-hint");
   const number = new Intl.NumberFormat("en-US");
-  const mode = dlg.querySelector("#compact-mode"),
-    hard = dlg.querySelector("#compact-hard"),
-    soft = dlg.querySelector("#compact-soft"),
-    preview = dlg.querySelector("#compact-preview");
   const policyValue = () => ({ mode: mode.value, hard: hard.valueAsNumber, softPercent: soft.valueAsNumber });
   function policyChanged(item) {
     if (windowBox.hidden || !item?.compaction) return false;
@@ -559,7 +569,7 @@ export async function openModelPanel({
     }
   };
   search.oninput = draw;
-  dlg.querySelector(".close").onclick = () => dlg.close();
+  closeBtn.onclick = () => dlg.close();
   save.onclick = async () => {
     const r = role;
     applying = true;

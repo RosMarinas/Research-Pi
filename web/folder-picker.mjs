@@ -9,12 +9,16 @@ export async function chooseFolder() {
   if (pending) throw Error("Folder picker is already open");
   pending = true;
   try {
-    const { stdout } = await run("/usr/bin/osascript", [
-      "-e",
-      "activate",
-      "-e",
-      'POSIX path of (choose folder with prompt "Choose Research Pi project folder")',
-    ]);
+    const { stdout } = await run(
+      "/usr/bin/osascript",
+      [
+        "-e",
+        "activate",
+        "-e",
+        'POSIX path of (choose folder with prompt "Choose Research Pi project folder")',
+      ],
+      { timeout: 120_000, maxBuffer: 64 * 1024 },
+    );
     return {
       available: true,
       path: await realpath(stdout.replace(/\r?\n$/, "")),

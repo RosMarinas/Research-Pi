@@ -5,7 +5,7 @@ import { createSubagentSessionManager } from "./subagent-sessions.mjs";
 import { createSubagentActivityWriter } from "./subagent-activity.mjs";
 import { subagentTaskText, subagentBelongsToWorkspace } from "./runtime-subagents.mjs";
 import { getHostCapabilityUiAdapter, getRuntimeUiAdapter, getSubagentRuntimeAdapter, registerLeaderAttachmentListener, registerSubagentRuntimeAdapter } from "./research-runtime-adapters.mjs";
-import { readRuntimeSnapshot, recordSubagentRuntimeEvent, registerSubagentRuntimeJob, resolveResearchRuntime, runtimeMessageText, subagentActorId, runtimeActorAttachment, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
+import { readRuntimeSnapshot, reconcileSubagentRuntimeAsks, recordSubagentRuntimeEvent, registerSubagentRuntimeJob, resolveResearchRuntime, runtimeMessageText, settleRuntimeMessages, subagentActorId, runtimeActorAttachment, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
 import { createSubagentOwners } from "./subagent-owners.mjs";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "input_required"]);
@@ -21,6 +21,7 @@ function createSubagentRegistry(options = {}) {
 	const writers = new Map();
 	const fingerprints = new Map();
 	const deliveredTurns = new Map();
+	const openJobRequests = new Map();
 	const adapters = new Map();
 	const unregisterAdapters = [];
 	const sessionUiControllers = new Map();
@@ -85,6 +86,8 @@ function createSubagentRegistry(options = {}) {
 							...ctx.ui,
 							select: (title, choices, selectOptions) =>
 								ctx.ui.select(`${job.backend}/${job.role} · ${job.mission ?? job.id}\n${title}`, choices, selectOptions),
+							confirm: (title, message, confirmOptions) =>
+								ctx.ui.confirm(`${job.backend}/${job.role} · ${job.mission ?? job.id}\n${title}`, message, confirmOptions),
 						},
 					};
 					return { decision: await adapter.review({ job, pendingRequest: request.pendingRequest, ctx: reviewCtx, signal: attemptSignal }) };
@@ -169,29 +172,94 @@ function createSubagentRegistry(options = {}) {
 			}
 			return unavailable();
 		},
+		onDelta: async (job, event) => {
+			const runtime = runtimes.get(job.id);
+			if (!runtime) return;
+			let writer = writers.get(job.id);
+			const residency = job.residency ?? (job.closed ? "closed" : "warm");
+			if (!writer && residency === "warm") {
+				writer = createSubagentActivityWriter(join(stateRoot, "subagents", job.id, "events.jsonl"));
+				writers.set(job.id, writer);
+			}
+			await writer?.append(job, event);
+		},
 		onUpdate: async (job, event) => {
 			const ownership = owners.token(job.id);
 			const ctx = owners.context(job.id);
 			const runtime = runtimes.get(job.id);
 			if (!runtime) return;
+			const shutdownCancel = disposed || job.cancelledByShutdown === true;
 			let writer = writers.get(job.id);
 			if (!writer && job.residency === "warm") {
 				writer = createSubagentActivityWriter(join(stateRoot, "subagents", job.id, "events.jsonl"));
 				writers.set(job.id, writer);
 			}
 			await writer?.append(job, event);
+			if (
+				event
+				&& !job.stalled
+				&& (event.type === "assistant_delta" || event.type === "thinking_delta" || event.raw?.step_type === "agent_response")
+			) {
+				return;
+			}
 			const fingerprint = JSON.stringify([job.status, job.stalled, job.turn, job.residency, job.model, job.thinking, job.backendSessionId, job.nativeTerminal, job.contextUsage?.tokens, job.contextUsage?.contextWindow, job.pendingRequest?.id]);
 			const changed = fingerprint !== fingerprints.get(job.id);
 			if (changed) {
 				fingerprints.set(job.id, fingerprint);
 				await registerSubagentRuntimeJob(runtime, job);
 			}
+			const hadOpenRequest = openJobRequests.has(job.id);
+			const previousRequestKey = openJobRequests.get(job.id) ?? null;
+			const currentIsMailboxRequest = job.status === "input_required" && job.pendingRequest?.route !== "leader";
+			const currentRequestKey = currentIsMailboxRequest
+				? (job.pendingRequest?.id ?? "__input_required__")
+				: null;
+			const shouldReconcileAsks = (hadOpenRequest && (!currentIsMailboxRequest || currentRequestKey !== previousRequestKey))
+				|| (shutdownCancel && TERMINAL.has(job.status));
+			if (shouldReconcileAsks) {
+				const snapshot = await readRuntimeSnapshot(runtime);
+				const reconciledIds = await reconcileSubagentRuntimeAsks(runtime, job, {
+					snapshot,
+					...(shutdownCancel ? { reason: "session_closed" } : {}),
+				});
+				if (!currentIsMailboxRequest) {
+					const settled = new Set(reconciledIds ?? []);
+					const staleNativeNotifies = snapshot.messages.filter((message) =>
+						!settled.has(message.id)
+						&& (message.status === "queued" || message.status === "delivered")
+						&& message.type === "notify"
+						&& message.metadata?.jobId === job.id
+						&& (
+							message.metadata?.kind === "native_blocked"
+							|| message.metadata?.requestKind === "native_blocked"
+							|| message.metadata?.respondable === false
+						),
+					);
+					if (staleNativeNotifies.length) {
+						await settleRuntimeMessages(
+							runtime,
+							staleNativeNotifies.map((message) => ({
+								messageId: message.id,
+								status: "superseded",
+								details: {
+									jobId: job.id,
+									reason: shutdownCancel ? "session_closed" : `subagent_job_${String(job.status ?? "not_waiting")}`,
+								},
+							})),
+						);
+					}
+					openJobRequests.delete(job.id);
+				}
+			}
+			if (currentIsMailboxRequest) {
+				openJobRequests.set(job.id, currentRequestKey);
+			}
 			// Text deltas stay in the batched display journal. The Leader Dock only
 			// refreshes for lifecycle changes or completed/started tools, not each token.
-			if (ctx && (changed || (event?.type === "tool" && (event.phase === "completed" || event.args)))) {
-				await getRuntimeUiAdapter()?.refresh(ctx, { backend: job.backend, jobs: manager.list(job.backend) });
+			if (!shutdownCancel && ctx && (changed || (event?.type === "tool" && (event.phase === "completed" || event.args)))) {
+				await getRuntimeUiAdapter()?.refresh(ctx, { backend: job.backend, jobs: manager.list(job.backend, { activeOnly: true }) });
 			}
-			if (event?.type === "stall" && job.stalled && job.status === "running") {
+			if (!shutdownCancel && event?.type === "stall" && job.stalled && job.status === "running") {
 				await writer?.flush();
 				const stallKey = `${job.id}:${job.turn}:stall`;
 				if (deliveredTurns.get(job.id) !== stallKey) {
@@ -209,11 +277,19 @@ function createSubagentRegistry(options = {}) {
 			try {
 				if (deliveredTurns.get(job.id) === turnKey) return;
 				deliveredTurns.set(job.id, turnKey);
+				if (shutdownCancel) {
+					await recordSubagentRuntimeEvent(runtime, job, { suppressMailboxResult: true });
+					return;
+				}
 				const message = await recordSubagentRuntimeEvent(runtime, job);
 				if (ctx && message) await getRuntimeUiAdapter()?.deliver(ctx, { messageId: message.id });
 			} finally {
-				if (["cold", "closed"].includes(job.residency)) { writers.delete(job.id); owners.release(job.id, ownership); }
-				if (job.residency === "closed") { runtimes.delete(job.id); fingerprints.delete(job.id); }
+				if (["cold", "closed"].includes(job.residency)) {
+					writers.delete(job.id);
+					owners.release(job.id, ownership);
+					deliveredTurns.delete(job.id);
+				}
+				if (job.residency === "closed") { runtimes.delete(job.id); fingerprints.delete(job.id); openJobRequests.delete(job.id); }
 			}
 		},
 	});
@@ -227,16 +303,26 @@ function createSubagentRegistry(options = {}) {
 		runtimes.set(id, runtime);
 		const activityPath = join(stateRoot, "subagents", id, "events.jsonl");
 		writers.set(id, createSubagentActivityWriter(activityPath));
-		return await manager.start({
-			...input,
-			id,
-			actorId,
-			activityPath,
-			workspaceKey: runtime.workspaceKey,
-			projectKey: runtime.projectKey,
-			branchId: runtime.branchId,
-			task: subagentTaskText(input),
-		});
+		try {
+			return await manager.start({
+				...input,
+				id,
+				actorId,
+				activityPath,
+				workspaceKey: runtime.workspaceKey,
+				projectKey: runtime.projectKey,
+				branchId: runtime.branchId,
+				task: subagentTaskText(input),
+			});
+		} catch (error) {
+			owners.release(id);
+			runtimes.delete(id);
+			writers.delete(id);
+			fingerprints.delete(id);
+			deliveredTurns.delete(id);
+			openJobRequests.delete(id);
+			throw error;
+		}
 	};
 
 	for (const backend of BACKENDS) {
@@ -251,7 +337,8 @@ function createSubagentRegistry(options = {}) {
 				writers.delete(jobId);
 				fingerprints.delete(jobId);
 				deliveredTurns.delete(jobId);
-				if (ctx) await getRuntimeUiAdapter()?.refresh(ctx, { backend, jobs: manager.list(backend) });
+				openJobRequests.delete(jobId);
+				if (ctx) await getRuntimeUiAdapter()?.refresh(ctx, { backend, jobs: manager.list(backend, { activeOnly: true }) });
 			},
 			resume: async (input) => {
 				return await manager.resume(input.jobId, {
@@ -271,15 +358,26 @@ function createSubagentRegistry(options = {}) {
 			wait: async ({ jobId, signal }) => await manager.wait(jobId, signal),
 			cancel: async ({ jobId, actionId }) => await manager.cancel(jobId, actionId),
 			list: () => manager.list(backend),
-			dispatch: async ({ runtime, actor, message, jobId, ctx }) => {
-				let job = jobId ? manager.list(backend).find((item) => item.id === jobId) : manager.getByActor(actor.id);
+			dispatch: async ({ runtime, actor, message, jobId, ctx, snapshot }) => {
+				let job = null;
+				if (jobId) {
+					try {
+						const candidate = manager.get(jobId);
+						if (candidate.backend === backend && candidate.residency !== "retired") job = candidate;
+					} catch {
+						job = null;
+					}
+				} else {
+					job = manager.getByActor(actor.id);
+				}
 				if (!job && jobId && message.metadata?.watchId) {
 					const restored = await manager.rehydrate({ ...runtime, jobId });
 					job = restored.find(item => item.id === jobId && item.actorId === actor.id);
 				}
 				if (!job) return { status: "queued", detail: "The owning Pi process is not connected" };
 				if (!subagentBelongsToWorkspace(job, runtime)) throw new Error("This subagent belongs to another workspace");
-				const body = runtimeMessageText(message, (await readRuntimeSnapshot(runtime)).actors);
+				const currentSnapshot = snapshot ?? await readRuntimeSnapshot(runtime);
+				const body = runtimeMessageText(message, currentSnapshot.actors);
 				let images;
 				if (backend === "pi" && message.metadata?.imagePaths?.length) {
 					try { images = await uploadedImages(runtime.cwd, message.metadata.imagePaths); }
@@ -347,6 +445,9 @@ function createSubagentRegistry(options = {}) {
 		);
 		for (const job of workspaceJobs) {
 			if (!runtimes.has(job.id)) runtimes.set(job.id, runtime);
+			if (job.status === "input_required" && job.pendingRequest?.route !== "leader") {
+				openJobRequests.set(job.id, job.pendingRequest?.id ?? "__input_required__");
+			}
 		}
 		owners.rebindWorkspaceJobs(workspaceJobs.map((job) => job.id), ctx);
 		wakePendingUiWaiters();
@@ -380,6 +481,7 @@ function createSubagentRegistry(options = {}) {
 			writers.clear();
 			fingerprints.clear();
 			deliveredTurns.clear();
+			openJobRequests.clear();
 			for (const unregister of unregisterAdapters.splice(0)) unregister();
 		}
 	};
