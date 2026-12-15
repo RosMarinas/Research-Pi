@@ -125,7 +125,18 @@ export function createFeedRenderer({
     img.alt = "Message image";
     if (block.sessionImage) img.dataset.sessionImage = block.sessionImage;
     img.loading = "lazy";
-    setImageData(img, block.data, block.mimeType);
+    if (block.data) {
+      setImageData(img, block.data, block.mimeType);
+    } else if (block.blobRef) {
+      const p = getProject?.();
+      if (p?.id) {
+        img.src =
+          "/api/projects/" +
+          encodeURIComponent(p.id) +
+          "/media-blob/" +
+          encodeURIComponent(block.blobRef);
+      }
+    }
     return img;
   }
   function messageText(text, opts, user) {

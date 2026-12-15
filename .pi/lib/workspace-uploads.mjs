@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { compressImageForSession } from "./session-media-blobs.mjs";
 
 const UPLOAD_PATH_PATTERN =
   /^tmp\/research-pi-uploads\/([0-9a-f-]{36})\/([^/\\\x00-\x1f]+)$/;
@@ -57,7 +58,12 @@ export async function uploadedImages(cwd, paths) {
       const {bytesRead} = await file.read(bytes, 0, bytes.length, 0);
       const mimeType = imageType(bytes);
       if (!mimeType || bytesRead !== bytes.length) throw Error("Invalid image attachment");
-      return {type:"image", mimeType, data:bytes.toString("base64")};
+      const compressed = await compressImageForSession(bytes, mimeType);
+      return {
+        type: "image",
+        mimeType: compressed.mimeType,
+        data: compressed.bytes.toString("base64"),
+      };
     } finally { await file.close(); }
   }));
 }

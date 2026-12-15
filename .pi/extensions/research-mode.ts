@@ -4,6 +4,13 @@ import { chmod, copyFile, link, mkdir, readdir, rm, stat, writeFile } from "node
 import { join } from "node:path";
 import { mapProviderSystemPrompt } from "../lib/provider-system-prompt.mjs";
 import { isWithinRoot, resolveBoundaryPath, resolveProjectRoot } from "../lib/project-boundary.mjs";
+import {
+	COMPRESS_MIN_BYTES,
+	compressImageForSession,
+	hydrateContextImages,
+	installSessionMediaBlobExternalizer,
+	resolveMediaBlobsDir,
+} from "../lib/session-media-blobs.mjs";
 
 const MAX_CODEMODE_CONTEXT_CHARS = 8_000;
 const PARTIAL_CORE_TOOLS = new Set(["bash", "powershell", "read", "grep", "find", "ls"]);
@@ -190,9 +197,57 @@ export function applyResearchIdentity(systemPrompt: string): string {
 	return `${RESEARCH_IDENTITY}${systemPrompt.slice(NATIVE_IDENTITY.length)}`;
 }
 
+async function compressLargeContentImages(content: any[]) {
+	if (!Array.isArray(content)) return { content, changed: false };
+	const needsWork = content.some(
+		(item) =>
+			item?.type === "image"
+			&& typeof item.data === "string"
+			&& item.mimeType !== "image/gif"
+			&& Math.floor((item.data.length * 3) / 4) > COMPRESS_MIN_BYTES,
+	);
+	if (!needsWork) return { content, changed: false };
+	let changed = false;
+	const next: any[] = [];
+	for (const item of content) {
+		if (
+			item?.type !== "image"
+			|| typeof item.data !== "string"
+			|| item.mimeType === "image/gif"
+			|| Math.floor((item.data.length * 3) / 4) <= COMPRESS_MIN_BYTES
+		) {
+			next.push(item);
+			continue;
+		}
+		const compressed = await compressImageForSession(Buffer.from(item.data, "base64"), item.mimeType);
+		if (!compressed.wasResized) {
+			next.push(item);
+			continue;
+		}
+		changed = true;
+		next.push({
+			type: "image",
+			mimeType: compressed.mimeType,
+			data: compressed.bytes.toString("base64"),
+		});
+		if (compressed.note) {
+			next.push({ type: "text", text: compressed.note });
+		}
+	}
+	return { content: changed ? next : content, changed };
+}
+
 export default function (pi: ExtensionAPI) {
+	installSessionMediaBlobExternalizer();
 	pi.on("session_start", (_event, ctx) => {
 		if (ctx?.cwd) void pruneContextArtifacts(ctx.cwd, ctx.sessionManager?.getSessionId?.()).catch(() => {});
+	});
+	pi.on("context", (event, ctx) => {
+		const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+		const blobsDir = resolveMediaBlobsDir(sessionFile);
+		if (!blobsDir) return;
+		const hydrated = hydrateContextImages(event.messages, blobsDir);
+		if (hydrated !== event.messages) return { messages: hydrated };
 	});
 	// An earlier extension (e.g. full-access boundary messaging) may force a
 	// complete prompt, which Core applies after context hooks. Normalize it too.
@@ -217,28 +272,34 @@ export default function (pi: ExtensionAPI) {
 			? (event.details as any).fullOutputPath
 			: null;
 			const artifact = await persistContextArtifact(event, ctx, "codemode", sourcePath, codemodeText(event));
+			const images = await compressLargeContentImages(event.content.filter((item: any) => item.type === "image"));
 			return {
 				content: [
 					{ type: "text", text: codemodeOutputReceipt(event, artifact.path, artifact.bytes) },
-					...event.content.filter((item: any) => item.type === "image"),
+					...images.content,
 				],
 				details: { ...((event.details as any) ?? {}), contextArtifactPath: artifact.path, modelOutputOmitted: true },
 			};
 		}
-		if (!partialToolResultNeedsReceipt(event)) return;
-		const sourcePath = typeof (event.details as any)?.fullOutputPath === "string"
-			? (event.details as any).fullOutputPath
-			: null;
-		const artifact = sourcePath
-			? await persistContextArtifact(event, ctx, String(event.toolName), sourcePath, "")
-			: null;
-		return {
-			content: [{ type: "text", text: partialToolResultReceipt(event, artifact?.path) }],
-			details: {
-				...((event.details as any) ?? {}),
-				...(artifact ? { contextArtifactPath: artifact.path } : {}),
-				modelOutputOmitted: true,
-			},
-		};
+		if (partialToolResultNeedsReceipt(event)) {
+			const sourcePath = typeof (event.details as any)?.fullOutputPath === "string"
+				? (event.details as any).fullOutputPath
+				: null;
+			const artifact = sourcePath
+				? await persistContextArtifact(event, ctx, String(event.toolName), sourcePath, "")
+				: null;
+			return {
+				content: [{ type: "text", text: partialToolResultReceipt(event, artifact?.path) }],
+				details: {
+					...((event.details as any) ?? {}),
+					...(artifact ? { contextArtifactPath: artifact.path } : {}),
+					modelOutputOmitted: true,
+				},
+			};
+		}
+		const compressed = await compressLargeContentImages(event.content);
+		if (compressed.changed) {
+			return { content: compressed.content };
+		}
 	});
 }

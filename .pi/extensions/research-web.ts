@@ -14,15 +14,25 @@ import { createSubagentWatchClient, subagentWatchTranscript } from "../lib/subag
 import { subagentBelongsToWorkspace } from "../lib/runtime-subagents.mjs";
 import { getRuntimeUiAdapter, getSubagentRuntimeAdapter } from "../lib/research-runtime-adapters.mjs";
 import { readRuntimeSnapshot, RESEARCH_LEADER_ACTOR_ID, runtimeActorAttachment, runtimeActorBackend, assertRuntimeActorAttachment } from "../lib/research-runtime.mjs";
+import { externalizeSessionEntrySync, resolveMediaBlobsDir } from "../lib/session-media-blobs.mjs";
 
 const text = (value: any) => String(value ?? "").replace(/\x1b\[[0-9;]*m/g, "");
 const modelView = (model: any) => model ? { id: model.id, name: model.name, provider: model.provider, contextWindow: model.contextWindow } : null;
 
-export function publicWebEntries(entries: any[]) {
-	return entries.filter((entry) =>
+export function publicWebEntries(entries: any[], options?: { blobsDir?: string | null }) {
+	const filtered = entries.filter((entry) =>
 		entry.type === "custom_message" ? entry.display !== false :
 		entry.type === "message" && ["user", "assistant", "toolResult", "bashExecution"].includes(entry.message?.role),
 	).slice(-160);
+	const blobsDir = options?.blobsDir;
+	if (!blobsDir) return filtered;
+	return filtered.map((entry) => {
+		try {
+			return externalizeSessionEntrySync(entry, blobsDir);
+		} catch {
+			return entry;
+		}
+	});
 }
 
 const MAX_STREAM_BACKPRESSURE_BYTES = 512 * 1024;
@@ -148,14 +158,17 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		if (!ctx) return { ready: false };
 		const leafId = ctx.sessionManager.getLeafId();
 		if (statsLeaf !== leafId || !tokens) {
-			tokens = webTree()?.stats()?.tokens;
-			statsLeaf = leafId;
+			try {
+				tokens = webTree()?.stats()?.tokens;
+				statsLeaf = leafId;
+			} catch {}
 		}
+		const blobsDir = resolveMediaBlobsDir(ctx.sessionManager?.getSessionFile?.());
 		return {
 			ready: true, sessionId: ctx.sessionManager.getSessionId(), name: pi.getSessionName() ?? "Research Pi",
 			cwd: ctx.cwd, idle: ctx.isIdle(), model: modelView(ctx.model), thinking: pi.getThinkingLevel(),
 			leafId, tokens, webCatalogId, preferences:webTree()?.preferences(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
-			turn: webTree()?.turnState(), usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch()),
+			turn: webTree()?.turnState(), usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch(), { blobsDir }),
 			dialogs: dialogs?.list() ?? [], nativePrompt, statuses: Object.fromEntries(statuses),
 		};
 	};
@@ -169,7 +182,11 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		snapshotTimer = setTimeout(() => {
 			snapshotTimer = undefined;
 			snapshotDueAt = 0;
-			if (generation === current && context && connected) publish({ type: "state", state: state() });
+			if (generation === current && context && connected) {
+				try {
+					publish({ type: "state", state: state() });
+				} catch {}
+			}
 		}, delayMs);
 	};
 	const handle = async (request: any) => {

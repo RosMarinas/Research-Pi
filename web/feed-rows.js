@@ -1,6 +1,6 @@
 // @ts-check
 import { toolArgs, memoryHits, researchReceipt } from "./tool-activity.js";
-/** @typedef {{type?:string,text?:string,data?:string,mimeType?:string,id?:string,name?:string,arguments?:{command?:string}}} Block */
+/** @typedef {{type?:string,text?:string,data?:string,blobRef?:string,bytes?:number,mimeType?:string,id?:string,name?:string,arguments?:{command?:string}}} Block */
 /** @typedef {{id?:string, role?:string, type?:string, content?:string|Block[], command?:string, output?:string, durationMs?:number, exitCode?:number, timestamp?:string|number, stopReason?:string, errorMessage?:string, isError?:boolean, toolName?:string, toolCallId?:string, customType?:string, details?:{messageId?:string,id?:string,diff?:string,exitCode?:number,durationMs?:number}}} Message */
 /** @param {(Message & {message?:Message,rowVersion?:string})[]} entries */
 export function messages(entries, running = false) {
@@ -42,7 +42,7 @@ export function messages(entries, running = false) {
         if (block.type === "text") blocks.push(block);
         else if (
           block.type === "image" &&
-          typeof block.data === "string" &&
+          (typeof block.data === "string" || typeof block.blobRef === "string") &&
           /^image\/(png|jpeg|gif|webp)$/.test(block.mimeType)
         )
           blocks.push({ ...block, sessionImage: e.id + "." + index });
