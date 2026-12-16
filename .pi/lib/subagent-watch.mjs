@@ -9,6 +9,7 @@ import { indexSessionHistory } from "./lazy-session-history.mjs";
 import { directedMessageText, publicSubagentText } from "./subagent-activity.mjs";
 import { readCodexJob, publicJobView } from "./codex-jobs.mjs";
 import { queueSubagentMessage, subagentBelongsToWorkspace } from "./runtime-subagents.mjs";
+import { readResearchBranchBinding, researchBranchContext } from "./research-branches.mjs";
 import { runtimeActorRetired, readRuntimeSnapshot, resolveResearchRuntime, resolveRuntimeActor, runtimeActorBackend, runtimeActorTarget, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
 
 const runFile = promisify(execFile);
@@ -47,15 +48,31 @@ async function recoverPiReplies(stateRoot, runtime, actor, job, events) {
 
 export async function createSubagentWatchClient({ cwd, stateRoot }) {
 	stateRoot = resolve(stateRoot);
-	const runtime = await resolveResearchRuntime(cwd, { runtimeRoot: join(stateRoot, "runtime", "projects") });
+	const runtimeRoot = join(stateRoot, "runtime", "projects");
+	let runtime = await resolveResearchRuntime(cwd, { runtimeRoot });
 	let stamp, snapshot;
 	const openQuestions = new Map();
 	const cursors = new Map(), jobs = new Map();
+	// Web can start watching a new worktree before the Leader publishes its
+	// immutable branch binding. The old project ledger need never change.
+	const followBinding = async () => {
+		if (runtime.branchId || runtime.legacySealed) return;
+		const binding = await readResearchBranchBinding(runtime, runtimeRoot);
+		if (!binding || runtime.branchId) return;
+		runtime = researchBranchContext(runtime, runtimeRoot, binding);
+		snapshot = undefined;
+		cursors.clear();
+		jobs.clear();
+	};
 	const refresh = async () => {
-		const info = await stat(runtime.ledgerPath).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
+		await followBinding();
+		const scope = runtime;
+		const info = await stat(scope.ledgerPath).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
 		const nextStamp = info ? `${info.ino}:${info.size}:${info.mtimeMs}` : "missing";
 		if (!snapshot || stamp !== nextStamp) {
-			snapshot = await readRuntimeSnapshot(runtime);
+			const next = await readRuntimeSnapshot(scope);
+			if (scope !== runtime) return refresh();
+			snapshot = next;
 			stamp = nextStamp;
 			openQuestions.clear();
 			for (const m of snapshot.messages) {
@@ -125,9 +142,10 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 	};
 	const send = async (actor, body, type = "notify", behavior, imagePaths) => {
 		if (!["notify", "reply", "ask", "steer"].includes(type)) throw new Error("Unsupported Actor message kind");
+		await followBinding();
 		return await queueSubagentMessage(runtime, { actorId: actor.id, body, type, behavior, imagePaths });
 	};
-	return { runtime, stateRoot, list, read, send };
+	return { get runtime() { return runtime; }, stateRoot, list, read, send };
 }
 
 export function subagentWatchTranscript(view) {

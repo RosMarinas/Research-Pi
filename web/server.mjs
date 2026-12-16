@@ -11,6 +11,7 @@ import { actorToolOutput, toolArgs, memoryHits, researchReceipt } from "./tool-a
 import { listSessions, resumeSession } from "./resume.mjs";
 import { createHostBridgePool } from "./host-bridge.mjs";
 import { residentRequest } from "../.pi/lib/web-terminal.mjs";
+import { createSubagentWatchClient, subagentWatchTranscript } from "../.pi/lib/subagent-watch.mjs";
 import { stopNativeRuntime } from "../.pi/lib/native-runtime-launcher.mjs";
 import { chooseFolder, droppedFolder } from "./folder-picker.mjs";
 import {
@@ -74,6 +75,20 @@ const install = await resolveInstallRoot(here);
 const root = process.env.RESEARCH_PI_STATE_DIR || join(install, ".pi");
 const highlightCode = createShikiService(install);
 const bridges = createHostBridgePool({ stateRoot: root });
+
+// A Host started before its worktree was bound can keep reporting an empty
+// roster until it exits. Let it finish its jobs. Only recover reads here.
+const branchWatches = new WeakMap();
+async function branchWatch({ record }) {
+  let watch = branchWatches.get(record);
+  if (!watch) {
+    watch = await createSubagentWatchClient({ cwd: record.cwd, stateRoot: root });
+    if (!watch.runtime.branchId) return null;
+    branchWatches.set(record, watch);
+  }
+  return watch;
+}
+
 function runHostCommand(args) {
   return run(process.execPath, [join(install, "bin", "pi.mjs"), ...args], {
     cwd: install,
@@ -1398,6 +1413,13 @@ const server = http.createServer(async (req, res) => {
       try {
         return await bridge.command(input);
       } catch (error) {
+        if (input.method === "actor.read" && error.message === "No subagent is registered in this workspace") {
+          const watch = await branchWatch(bridge);
+          if (!watch) throw error;
+          const view = await watch.read(input.params?.actorId);
+          const { actor, job, messages, queue } = view;
+          return { actor, job, messages, queue, rows: subagentWatchTranscript(view), readOnly: true };
+        }
         if (input.method === "turn.stop" && error.message === "Unsupported Web operation") {
           if (input.params?.actorId === "leader") return bridge.command({...input, method:"abort"});
           throw Error("Restart this worktree’s Host to enable stopping individual subagents");
@@ -1418,6 +1440,10 @@ const server = http.createServer(async (req, res) => {
         owner: leader.sessionSuffix, freshness: project.freshness,
         active: counts.active, waiting: counts.waiting, unknown: counts.unknown, open: counts.openMessages,
       } });
+    }
+    if (sidebar && !data.result.length) {
+      const watch = await branchWatch(bridge);
+      if (watch) data.result = await watch.list();
     }
     if (sidebar && data.ok)
       data.result = data.result.map(({ id, label, role, action, needsUser }) => ({
@@ -1446,10 +1472,11 @@ const server = http.createServer(async (req, res) => {
           {
             actor: { id, label, role, model, thinking, backend: backend || provider },
             needsUser: view.needsUser,
+            readOnly: view.readOnly,
             deliveryModes: view.deliveryModes,
             visionAttachments: view.visionAttachments,
             queue: view.queue,
-            stopTarget: view.actor.action?.id && view.actor.action.externalId === view.job.id && ["starting","running","input_required"].includes(status)
+            stopTarget: !view.readOnly && view.actor.action?.id && view.actor.action.externalId === view.job.id && ["starting","running","input_required"].includes(status)
               ? {actorId:id, jobId:view.job.id, actionId:view.actor.action.id} : null,
             job: {
               status,

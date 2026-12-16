@@ -341,13 +341,16 @@ async function readRuntime(p, force = false) {
     return;
   }
   runtimeCache.set(p.id, { ...data, signature, checked: Date.now() });
+  const badge = document.querySelector(".runtime-entry[data-tree='" + p.id + "']");
+  if (badge) runtimeBadge(badge, p);
   if (project === p) {
+    const statuses = new Map(actors.map(a => [a.id, a.status]));
+    if (data.rows?.some(row => statuses.get(row.id) !== (row.group === "user" ? "user" : row.status))) {
+      actorListState(p.id).checked = 0;
+      void refreshActors();
+    }
     for (const panel of canvas.querySelectorAll(".runtime-pane"))
       paintRuntime(panel);
-    const badge = document.querySelector(
-      ".runtime-entry[data-tree='" + p.id + "']",
-    );
-    if (badge) runtimeBadge(badge, p);
     for (const frame of frames.values()) {
       const summary = frame.shadowRoot?.querySelector("#runtime-count");
       if (summary) runtimeBadge(summary, p);
@@ -1161,24 +1164,30 @@ const nav = createSidebar({
   runtimeBadge,
   openTile,
   runtimePane,
-  readRoster,
+  refreshRoster(p) {
+    actorListState(p.id).checked = 0;
+    void readRuntime(p, true);
+    return p === project ? refreshActors() : readRoster(p);
+  },
 });
 async function readRoster(p) {
   const cached = actorListState(p.id);
   if (cached.instance === p.instance && Date.now() - cached.checked < 4500)
     return cached.rows;
-  const key = p.id + "\0" + (p.instance || "");
+  const instance = p.instance;
+  const key = p.id + "\0" + (instance || "");
   const inFlight = rosterReads.get(key);
   if (inFlight) return inFlight;
   const request = api("/api/projects/" + p.id + "/command", {
     id: crypto.randomUUID(),
-    instance: p.instance,
+    instance,
     method: "actors",
     params: { view: "sidebar" },
   })
     .then(({ result }) => {
+      if (p.instance !== instance) return cached.rows;
       cached.rows = result || [];
-      cached.instance = p.instance;
+      cached.instance = instance;
       cached.checked = Date.now();
       return cached.rows;
     })
@@ -1191,11 +1200,12 @@ async function readRoster(p) {
 async function refreshActors() {
   if (!project?.connected || restarts.has(project.id)) return;
   const p = project,
+    instance = p.instance,
     seq = revision;
   try {
     const roster = await readRoster(p);
     if (
-      seq === revision &&
+      seq === revision && p.instance === instance &&
       (actorListState(p.id).error ||
         JSON.stringify(actors) !== JSON.stringify(roster))
     ) {
@@ -1206,7 +1216,7 @@ async function refreshActors() {
       draw();
     }
   } catch (err) {
-    if (seq === revision && !restarts.has(p.id)) {
+    if (seq === revision && p.instance === instance && !restarts.has(p.id)) {
       const items = actorListState(p.id);
       items.error = bridgeStarting(err) ? "Connecting…" : err.message;
       if (items.open) nav();
@@ -1224,7 +1234,8 @@ function switchProject(p) {
   browsingOffline = false;
   project = p;
   expandedRepos.add(p.projectKey || p.id);
-  actors = [];
+  const roster = actorListState(p.id);
+  actors = roster.instance === p.instance ? roster.rows : [];
   document.body.classList.remove("open");
   // Changing worktrees disposes the previous subscriptions and pane instances.
   frames.forEach(removePane);
