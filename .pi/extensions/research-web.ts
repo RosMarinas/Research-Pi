@@ -370,11 +370,11 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			}
 			case "actor.send": {
 				if (!watch) throw new Error("Runtime is not ready");
+				const actor = (await watch.list()).find((item: any) => item.id === params.actorId);
 				const snapshot = await readRuntimeSnapshot(watch.runtime);
 				if (!runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, ctx.sessionManager.getSessionId())) {
 					throw new Error("This is not the owning Leader session");
 				}
-				const actor = (await watch.list()).find((item: any) => item.id === params.actorId);
 				if (!actor) throw new Error("Select an Actor in this workspace");
 				if (params.imagePaths !== undefined && (!["pi","codex"].includes(runtimeActorBackend(actor)) || !Array.isArray(params.imagePaths) || params.imagePaths.length > 4 ||
 					params.imagePaths.some(path => !isUploadPath(path)))) throw Error("Invalid image attachment references");

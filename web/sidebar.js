@@ -22,7 +22,7 @@ export function createSidebar({
   runtimeBadge,
   openTile,
   runtimePane,
-  readRoster,
+  refreshRoster,
 }) {
   const groupHeaders = new Map();
   const treeViews = new WeakMap();
@@ -114,7 +114,7 @@ export function createSidebar({
     toggle.onclick = async () => {
       const items = actorListState(p.id);
       items.open = !items.open;
-      if (!items.open || p === getWorkspace().project) {
+      if (!items.open) {
         nav();
         return;
       }
@@ -122,7 +122,7 @@ export function createSidebar({
       items.error = "";
       nav();
       try {
-        items.rows = await readRoster(p);
+        await refreshRoster(p);
       } catch (e) {
         items.error = bridgeStarting(e) ? "Connecting…" : e.message;
       } finally {

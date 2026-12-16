@@ -699,7 +699,8 @@ export function mountConversation(
         if (turn !== epoch || actor !== "leader" || !session) return;
         const t = JSON.parse(e.data);
         if (!t.id) return;
-        if (t.tool === "watch_run" && t.phase === "completed") notifyShell("refresh-runtime");
+        if (t.phase === "completed" && (t.tool === "watch_run" || t.tool === "subagent"))
+          notifyShell("refresh-runtime");
         const earlier = liveTools.get(t.id);
         const liveSeq = (earlier?._liveSeq || 0) + 1;
         liveTools.set(t.id, {
@@ -1535,7 +1536,7 @@ export function mountConversation(
           label: name(),
         });
       }
-      input.disabled = false;
+      input.disabled = !!view?.readOnly;
       sessionMenuBtn.hidden = actor !== "leader" || !project?.connected;
       const prompt = actor === "leader" && takeStarter(project.id, paneId);
       if (prompt) {
@@ -1544,7 +1545,7 @@ export function mountConversation(
         input.focus();
       }
 
-      $("#attach").disabled = false;
+      $("#attach").disabled = input.disabled;
       $(".send").disabled = busy || !canSend();
       const fullName = name();
       const shortName = actor === "leader" ? fullName : fullName.replace(/^(pi|codex|antigravity) · /i, "");
@@ -1634,7 +1635,11 @@ export function mountConversation(
       else commit();
       if (turn !== epoch) return;
       const banner = $("#notice");
-      if (
+      if (view?.readOnly) {
+        notice("Read-only · Restart this Host after its tasks finish to enable messages.");
+        banner.dataset.source = "actor-read-only";
+      } else if (
+        banner.dataset.source === "actor-read-only" ||
         banner.dataset.source === "connection" ||
         (banner.dataset.source === "model" &&
           rows?.some((r) => r.error === banner.textContent))
@@ -1833,6 +1838,7 @@ export function mountConversation(
   const uploads = new Map();
   function canSend() {
     return (
+      !input.disabled &&
       !!currentKey &&
       !uploads.get(currentKey) &&
       (!!input.value.trim() || draft().citations?.some(c => c.comment.trim()) || !!draft().files?.length)
