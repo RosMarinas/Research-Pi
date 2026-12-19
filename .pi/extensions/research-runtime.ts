@@ -71,6 +71,7 @@ import {
 	clearRuntimeMailbox,
 	detachRuntimeActor,
 	ensureRuntimeActor,
+	excerptRuntimeBlock,
 	initializeResearchRuntime,
 	listResearchBranches,
 	resolveResearchRuntime,
@@ -1980,22 +1981,44 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			if (!isAnalysisSession() && projectWorkThisRun) {
 				const summary = latestAssistantText(event.messages);
 				if (summary) {
-					await recordRuntimeHandoff(runtime, {
-						id: activationId,
-						kind: handoffKind(projectToolsThisRun),
-						task: lastUserPrompt,
-						summary,
-						sessionId: ctx.sessionManager.getSessionId(),
-						actorId: RESEARCH_LEADER_ACTOR_ID,
-						toolNames: [...projectToolsThisRun],
-						git: await getGitSnapshot(ctx.cwd),
-						workstreamId: activeWorkstreamId,
-					});
-					projectViewDirty = true;
+					const sessionId = ctx.sessionManager.getSessionId();
+					const kind = handoffKind(projectToolsThisRun);
+					const sourceRef = {
+						sessionId,
+						leafId: ctx.sessionManager.getLeafId?.() ?? null,
+					};
+					try {
+						await recordRuntimeHandoff(runtime, {
+							id: activationId,
+							kind,
+							task: lastUserPrompt,
+							summary,
+							sessionId,
+							actorId: RESEARCH_LEADER_ACTOR_ID,
+							toolNames: [...projectToolsThisRun],
+							git: await getGitSnapshot(ctx.cwd),
+							workstreamId: activeWorkstreamId,
+							sourceRef,
+						}, { excerpt: true });
+						projectViewDirty = true;
+					} catch {
+						await recordRuntimeHandoff(runtime, {
+							id: activationId,
+							kind,
+							task: excerptRuntimeBlock(lastUserPrompt, 400, { block: false }).text,
+							summary: excerptRuntimeBlock(summary, 800).text,
+							sessionId,
+							actorId: RESEARCH_LEADER_ACTOR_ID,
+							toolNames: [],
+							git: null,
+							workstreamId: activeWorkstreamId,
+						}, { excerpt: true });
+						projectViewDirty = true;
+					}
 				}
 			}
 		} catch (error) {
-			if (ctx.hasUI) ctx.ui.notify(`Could not record ProjectView task handoff: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			if (ctx.hasUI) ctx.ui.notify(`Could not record ProjectView task handoff (retry failed): ${error instanceof Error ? error.message : String(error)}`, "warning");
 		} finally {
 			await settleRuntimeActorActivation(runtime, activationId, { reason: "agent end" });
 			activeActivationId = undefined;
