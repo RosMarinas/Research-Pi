@@ -1607,6 +1607,68 @@ function boundedRuntimeBlock(value, max) {
 	return text;
 }
 
+export const HANDOFF_SUMMARY_EXCERPT_CHARS = 2400; // ProjectView consumers compact to <=1400 anyway
+export const HANDOFF_TASK_EXCERPT_CHARS = 1600;
+
+export function excerptRuntimeBlock(value, max, { block = true, note = "" } = {}) {
+	const raw = String(value ?? "");
+	const text = block
+		? raw.replace(/\r\n/g, "\n").replace(/[\t ]+/g, " ").replace(/\n{3,}/g, "\n\n").trim()
+		: raw.replace(/\s+/g, " ").trim();
+	const fullLength = text.length;
+	const limit = Math.max(0, Number.isFinite(max) ? Math.floor(max) : 0);
+	if (fullLength <= limit) {
+		return { text, truncated: false, fullLength };
+	}
+	const buildMarker = (omitted) => (
+		block
+			? `\n…[truncated ${omitted} of ${fullLength} chars${note ? `; ${note}` : ""}]…\n`
+			: ` …[truncated ${omitted} of ${fullLength} chars${note ? `; ${note}` : ""}]… `
+	);
+	const worstMarker = buildMarker(fullLength);
+	if (limit <= worstMarker.length) {
+		return { text: text.slice(0, limit), truncated: true, fullLength };
+	}
+	const contentBudget = limit - worstMarker.length;
+	const headBudget = Math.floor(contentBudget * 0.6);
+	const tailBudget = contentBudget - headBudget;
+
+	let headEnd = headBudget;
+	if (headBudget > 0) {
+		const headFloor = Math.floor(headBudget * 0.8);
+		const headWindow = text.slice(headFloor, headBudget);
+		let bestOffset = -1;
+		if (block) {
+			const nlIdx = headWindow.lastIndexOf("\n");
+			if (nlIdx !== -1) bestOffset = nlIdx;
+		}
+		if (bestOffset === -1) {
+			for (const punct of ["。", ". ", "！", "？"]) {
+				const idx = headWindow.lastIndexOf(punct);
+				if (idx !== -1) {
+					const candidate = idx + (punct === ". " ? 1 : punct.length);
+					if (candidate > bestOffset) bestOffset = candidate;
+				}
+			}
+		}
+		if (bestOffset !== -1) headEnd = headFloor + bestOffset;
+	}
+
+	let tailStartIdx = fullLength - tailBudget;
+	if (block && tailBudget > 0) {
+		const tailWindowLen = Math.floor(tailBudget * 0.2);
+		const tailWindow = text.slice(tailStartIdx, tailStartIdx + tailWindowLen);
+		const nlIdx = tailWindow.indexOf("\n");
+		if (nlIdx !== -1) tailStartIdx += nlIdx + 1;
+	}
+
+	const head = text.slice(0, headEnd).trimEnd();
+	const tail = text.slice(tailStartIdx).trimStart();
+	const omitted = Math.max(0, fullLength - head.length - tail.length);
+	const marker = buildMarker(omitted);
+	return { text: `${head}${marker}${tail}`, truncated: true, fullLength };
+}
+
 function conciseRuntimeField(value, max) {
 	const text = String(value ?? "").replace(/\s+/g, " ").trim();
 	return text && text.length <= max ? text : null;
@@ -1680,24 +1742,49 @@ export async function recordRuntimeEvidence(runtime, record, options = {}) {
 	return await appendRuntimeEvent(runtime, "evidence.recorded", data, { id: `evidence:${data.id}` });
 }
 
-export async function recordRuntimeHandoff(runtime, input) {
+export async function recordRuntimeHandoff(runtime, input, options = {}) {
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const resolvedTrack = resolveRuntimeResearchTrack(snapshot, input.trackRef);
 	const id = validateMessageId(input.id ?? createEventId("handoff"));
 	const workstreamId = input.workstreamId ? normalizeWorkstreamId(input.workstreamId, null) : null;
+	const excerpt = Boolean(options?.excerpt);
+	const fitText = (value, max) => (
+		excerpt ? excerptRuntimeBlock(value, max, { block: false }).text : boundedRuntimeText(value, max)
+	);
+	const sessionId = fitText(input.sessionId, 200) || null;
+	const taskResult = excerpt
+		? excerptRuntimeBlock(input.task, HANDOFF_TASK_EXCERPT_CHARS, { block: false })
+		: { text: boundedRuntimeText(input.task, 1600), truncated: false, fullLength: 0 };
+	const summaryNote = sessionId ? `full reply in session ${sessionId}` : "";
+	const summaryResult = excerpt
+		? excerptRuntimeBlock(input.summary, HANDOFF_SUMMARY_EXCERPT_CHARS, { block: true, note: summaryNote })
+		: { text: boundedRuntimeBlock(input.summary, 6000), truncated: false, fullLength: 0 };
+	let sourceRef = null;
+	if (input.sourceRef && typeof input.sourceRef === "object") {
+		const cleaned = {};
+		for (const [key, rawVal] of Object.entries(input.sourceRef)) {
+			if (rawVal === null || rawVal === undefined) continue;
+			const val = fitText(rawVal, 200);
+			if (val) cleaned[key] = val;
+		}
+		if (Object.keys(cleaned).length > 0) sourceRef = cleaned;
+	}
 	const data = {
 		id,
-		kind: boundedRuntimeText(input.kind, 80) || "leader-task",
-		task: boundedRuntimeText(input.task, 1600),
-		summary: boundedRuntimeBlock(input.summary, 6000),
-		sessionId: boundedRuntimeText(input.sessionId, 200) || null,
-		actorId: boundedRuntimeText(input.actorId, 200) || RESEARCH_LEADER_ACTOR_ID,
+		kind: fitText(input.kind, 80) || "leader-task",
+		task: taskResult.text,
+		summary: summaryResult.text,
+		...(taskResult.truncated ? { taskTruncated: true, taskFullLength: taskResult.fullLength } : {}),
+		...(summaryResult.truncated ? { summaryTruncated: true, summaryFullLength: summaryResult.fullLength } : {}),
+		...(sourceRef ? { sourceRef } : {}),
+		sessionId,
+		actorId: fitText(input.actorId, 200) || RESEARCH_LEADER_ACTOR_ID,
 		toolNames: Array.isArray(input.toolNames)
-			? input.toolNames.map((item) => boundedRuntimeText(item, 120)).filter(Boolean).slice(0, 24)
+			? input.toolNames.map((item) => fitText(item, 120)).filter(Boolean).slice(0, 24)
 			: [],
 		git: input.git ? {
-			branch: boundedRuntimeText(input.git.branch, 300) || null,
-			commit: boundedRuntimeText(input.git.commit, 160) || null,
+			branch: fitText(input.git.branch, 300) || null,
+			commit: fitText(input.git.commit, 160) || null,
 			dirty: input.git.dirty ?? null,
 		} : null,
 		trackRef: resolvedTrack.trackRef,
