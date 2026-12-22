@@ -51,7 +51,7 @@ const TERMINAL_ASK_ACTION_STATES = new Set(["completed", "failed", "cancelled", 
 const ROTATION_STATES = new Set(["completed", "cancelled"]);
 const SESSION_INHERITANCE_POLICIES = new Set(["project", "clean", "analysis"]);
 const SESSION_INHERITANCE_STATES = new Set(["applied", "cancelled"]);
-const MAX_MESSAGE_LENGTH = 16_000;
+export const RUNTIME_MESSAGE_MAX_CHARS = 16_000;
 const LEDGER_LOCK_STALE_MS = 30_000;
 const LEDGER_LOCK_WAIT_MS = 10;
 const LEDGER_LOCK_ATTEMPTS = 500;
@@ -2082,7 +2082,7 @@ export async function createRuntimeMessage(runtime, input) {
 	const to = validateActorId(input.to);
 	const body = String(input.body ?? "").trim();
 	if (!body) throw new Error("Runtime message body is required");
-	if (body.length > MAX_MESSAGE_LENGTH) throw new Error(`Runtime message body must be at most ${MAX_MESSAGE_LENGTH} characters`);
+	if (body.length > RUNTIME_MESSAGE_MAX_CHARS) throw new Error(`Runtime message body must be at most ${RUNTIME_MESSAGE_MAX_CHARS} characters`);
 	const snapshot = await readRuntimeSnapshot(runtime);
 	if (runtimeActorRetired(findCollectionItem(snapshot.actors, "id", to))) throw new Error("Actor is retired; start a new Actor");
 	const rawWorkstreamId = input.workstreamId ?? input.metadata?.workstreamId ?? null;

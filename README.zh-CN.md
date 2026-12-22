@@ -103,7 +103,7 @@ flowchart LR
 | `/models` · `/config` | 配置 Leader 与各角色 subagent 的模型与思考强度 |
 | `/actors` · `/watch @actor` | 实时查看 subagent 活动与输出，或发送 `/steer` 调整方向 |
 | `/memory <query>` | 检索项目历史 Session 与实验记录 |
-| `pi --analysis` · `/analysis send` | 开启独立只读讨论窗口，向主线投递简短综合 |
+| `pi --analysis` · `/analysis send` | 开启独立只读讨论窗口，向主线投递分析与建议 |
 | `/boundary doctor` | 检查项目、Git、Python、沙箱与 Codex 环境 |
 
 ## 文档导航

@@ -39,7 +39,7 @@ import {
 	runtimeDockVisible,
 } from "../lib/runtime-dock-ui.mjs";
 import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
-import { normalizeCodexAnalysisHandoff } from "../lib/research-analysis-bridge.mjs";
+import { CODEX_ANALYSIS_HANDOFF_MAX_CHARS, normalizeCodexAnalysisHandoff } from "../lib/research-analysis-bridge.mjs";
 import { runtimeCompactionReserved } from "../lib/runtime-compaction-gate.mjs";
 import { createRuntimeMailboxWatcher } from "../lib/runtime-mailbox-watch.mjs";
 import { deriveLeaderAttachmentReason, planLeaderMailboxBatch } from "../lib/runtime-mailbox-delivery.mjs";
@@ -1640,7 +1640,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			: (details.messageId ?? "unknown");
 		card.addChild(new Text(theme.fg("customMessageLabel", theme.bold(` RUNTIME / ${String(details.type ?? "message").toUpperCase()} `)), 0, 0));
 		card.addChild(new Text(`${theme.fg("accent", compact(details.from ?? "unknown", 54))} ${theme.fg("dim", `· ${labelSuffix}`)}`, 0, 0));
-		card.addChild(new Text(compact(content, options.expanded ? 4000 : 280), 0, 0));
+		card.addChild(new Text(options.expanded ? content : compact(content, 280), 0, 0));
 		if (!options.expanded) card.addChild(new Text(theme.fg("dim", "Ctrl+O expands Runtime details"), 0, 0));
 		return card;
 	});
@@ -2331,8 +2331,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "analysis_send_to_leader",
 		label: "Send Analysis to Leader",
-		description: "Send a concise discussion synthesis or recommendation from this read-only Analysis Session to the durable mailbox of the current Leader Session. This does not update Project State or count as evidence.",
-		promptSnippet: "Send a concise candidate analysis to the working Leader without changing Project State",
+		description: "Send an analysis or recommendation from this read-only Analysis Session to the durable mailbox of the current Leader Session. This does not update Project State or count as evidence.",
+		promptSnippet: "Send an analysis to the working Leader without changing Project State",
 		promptGuidelines: [
 			"Use only when the user wants the working Leader to receive a useful synthesis, competing explanation, question, or recommendation.",
 			"Separate observations already present in ProjectView from your new interpretation. The message is a proposal, not experimental evidence.",
@@ -2340,8 +2340,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		parameters: Type.Object({
 			message: Type.String({
 				minLength: 1,
-				maxLength: 1_200,
-				description: "Decision-ready analysis. State the judgment, strongest basis, material uncertainty, and next action. Do not copy the discussion transcript.",
+				maxLength: CODEX_ANALYSIS_HANDOFF_MAX_CHARS,
+				description: "Lead with the judgment. Include the evidence, reasoning, uncertainties and next steps in as much detail as the decision needs. Do not copy the discussion transcript.",
 			}),
 		}),
 		executionMode: "sequential",
