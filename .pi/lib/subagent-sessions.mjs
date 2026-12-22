@@ -255,6 +255,8 @@ export function buildPiRunnerArgs(input) {
 		args.splice(index, 2, "--session", input.resumeSessionFile);
 	}
 	if (input.boundaryExtension) args.push("--extension", input.boundaryExtension);
+	// Workers do not load research-runtime's session-aware codemode.
+	args.push("--extension", "builtin:codemode");
 	args.push("--extension", fileURLToPath(new URL("../extensions/research-mode.ts", import.meta.url)));
 	for (const extension of input.providerExtensions ?? []) args.push("--extension", extension);
 	if (input.model && input.model !== "inherit") args.push("--model", input.model);

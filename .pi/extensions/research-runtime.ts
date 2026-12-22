@@ -1,5 +1,5 @@
 import { leaderDelegationSystemPrompt, researchRolePrompt } from "../lib/research-prompts.mjs";
-import { getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createCodemodeExtension, getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -152,6 +152,7 @@ const UI_RUNTIME_STRIP = ["auto", "always", "off"].includes(process.env.RESEARCH
 	? process.env.RESEARCH_PI_UI_RUNTIME_STRIP as "auto" | "always" | "off"
 	: "auto";
 const ANALYSIS_SAFE_TOOLS = new Set([
+	"codemode",
 	"bash",
 	"read",
 	"grep",
@@ -819,6 +820,28 @@ function projectViewReceipt(view: Awaited<ReturnType<typeof buildProjectView>>, 
 	};
 }
 
+// Nested tools already run through tool_call. The separate models.* globals
+// bypass that hook, so choose the native sandbox at execution time, including
+// after /runtime analysis or /runtime promote in the same session.
+function registerSessionCodemode(pi: ExtensionAPI, isAnalysis: () => boolean) {
+	let analysis!: ToolDefinition;
+	createCodemodeExtension({ models: false })({
+		...pi,
+		registerTool(tool) { analysis = tool; },
+		on: () => () => {}, // Share the normal extension's discovery/prompt hook.
+	});
+	createCodemodeExtension()({
+		...pi,
+		registerTool(tool) {
+			pi.registerTool({
+				...tool,
+				description: tool.description + "\nAnalysis sessions have no models API. Nested calls follow the current session permissions.",
+				execute: (...args) => isAnalysis() ? analysis.execute(...args) : tool.execute(...args),
+			});
+		},
+	});
+}
+
 export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	let runtime: RuntimeContext | undefined;
 	let runtimeInputCwd: string | undefined;
@@ -894,6 +917,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	};
 
 	const isAnalysisSession = () => sessionInheritancePolicy === "analysis";
+	registerSessionCodemode(pi, isAnalysisSession);
 	const isProjectAwareSession = () => projectContextMode === "project";
 	let lastNotifiedAttachedKey = "";
 	const emitLeaderAttachmentChanged = async (

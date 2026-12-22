@@ -16,6 +16,8 @@ Research Pi 有两个直观的项目角色：
 - **Leader Session**：默认入口 `pi`。可以修改项目、运行实验、调度 subagent、更新 Project State，并独占 durable Leader mailbox。
 - **Analysis Session**：入口 `pi --analysis`。读取同一 ProjectView 并讨论问题，但不抢占 Leader、不接收 Codex ASK/result，也不能修改代码、启动实验或更新 Project State。可以在 OS 强制的项目只读沙箱中运行本地 shell；只有项目内 Runtime 临时目录可写。
 
+Analysis 默认可以使用 `codemode` 编写 JavaScript，批量读取实验记录、计算统计量、对比结果。可以用 `store()` 和 `load()` 在当前会话分支中保存和复用中间结果。脚本里的每次工具调用都遵守 Analysis 的权限限制，不能通过 `models.*` 调用其他模型。
+
 Analysis Session 可以使用项目内只读工具和本地只读 shell，也可以通过 `host_capability` 读取已批准的外部文件或执行 SSH 检查。`cat/head/tail/grep/rg/find/ls/stat`、只读 Git、调度器和 `nvidia-smi` 查询等保守语法可在受信 SSH target 上直接执行；其他远端命令会向用户展示完整命令并申请一次性或当前 Session 的精确授权，不会把该授权泛化成整个 SSH target 的信任。凭据路径始终禁止进入模型上下文。
 
 讨论形成可操作结论后，有两条路：
