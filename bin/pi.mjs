@@ -214,7 +214,8 @@ async function configCommand(argv) {
 
 async function readStandardInput() {
 	let text = "";
-	for await (const chunk of process.stdin) text += chunk.toString();
+	process.stdin.setEncoding("utf8");
+	for await (const chunk of process.stdin) text += chunk;
 	return text;
 }
 

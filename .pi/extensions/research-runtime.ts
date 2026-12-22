@@ -1,5 +1,5 @@
 import { leaderDelegationSystemPrompt, researchRolePrompt } from "../lib/research-prompts.mjs";
-import { getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createCodemodeExtension, getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -39,7 +39,7 @@ import {
 	runtimeDockVisible,
 } from "../lib/runtime-dock-ui.mjs";
 import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
-import { normalizeCodexAnalysisHandoff } from "../lib/research-analysis-bridge.mjs";
+import { CODEX_ANALYSIS_HANDOFF_MAX_CHARS, normalizeCodexAnalysisHandoff } from "../lib/research-analysis-bridge.mjs";
 import { runtimeCompactionReserved } from "../lib/runtime-compaction-gate.mjs";
 import { createRuntimeMailboxWatcher } from "../lib/runtime-mailbox-watch.mjs";
 import { deriveLeaderAttachmentReason, planLeaderMailboxBatch } from "../lib/runtime-mailbox-delivery.mjs";
@@ -152,6 +152,7 @@ const UI_RUNTIME_STRIP = ["auto", "always", "off"].includes(process.env.RESEARCH
 	? process.env.RESEARCH_PI_UI_RUNTIME_STRIP as "auto" | "always" | "off"
 	: "auto";
 const ANALYSIS_SAFE_TOOLS = new Set([
+	"codemode",
 	"bash",
 	"read",
 	"grep",
@@ -819,6 +820,28 @@ function projectViewReceipt(view: Awaited<ReturnType<typeof buildProjectView>>, 
 	};
 }
 
+// Nested tools already run through tool_call. The separate models.* globals
+// bypass that hook, so choose the native sandbox at execution time, including
+// after /runtime analysis or /runtime promote in the same session.
+function registerSessionCodemode(pi: ExtensionAPI, isAnalysis: () => boolean) {
+	let analysis!: ToolDefinition;
+	createCodemodeExtension({ models: false })({
+		...pi,
+		registerTool(tool) { analysis = tool; },
+		on: () => () => {}, // Share the normal extension's discovery/prompt hook.
+	});
+	createCodemodeExtension()({
+		...pi,
+		registerTool(tool) {
+			pi.registerTool({
+				...tool,
+				description: tool.description + "\nAnalysis sessions have no models API. Nested calls follow the current session permissions.",
+				execute: (...args) => isAnalysis() ? analysis.execute(...args) : tool.execute(...args),
+			});
+		},
+	});
+}
+
 export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	let runtime: RuntimeContext | undefined;
 	let runtimeInputCwd: string | undefined;
@@ -894,6 +917,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	};
 
 	const isAnalysisSession = () => sessionInheritancePolicy === "analysis";
+	registerSessionCodemode(pi, isAnalysisSession);
 	const isProjectAwareSession = () => projectContextMode === "project";
 	let lastNotifiedAttachedKey = "";
 	const emitLeaderAttachmentChanged = async (
@@ -1616,7 +1640,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			: (details.messageId ?? "unknown");
 		card.addChild(new Text(theme.fg("customMessageLabel", theme.bold(` RUNTIME / ${String(details.type ?? "message").toUpperCase()} `)), 0, 0));
 		card.addChild(new Text(`${theme.fg("accent", compact(details.from ?? "unknown", 54))} ${theme.fg("dim", `· ${labelSuffix}`)}`, 0, 0));
-		card.addChild(new Text(compact(content, options.expanded ? 4000 : 280), 0, 0));
+		card.addChild(new Text(options.expanded ? content : compact(content, 280), 0, 0));
 		if (!options.expanded) card.addChild(new Text(theme.fg("dim", "Ctrl+O expands Runtime details"), 0, 0));
 		return card;
 	});
@@ -2307,8 +2331,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "analysis_send_to_leader",
 		label: "Send Analysis to Leader",
-		description: "Send a concise discussion synthesis or recommendation from this read-only Analysis Session to the durable mailbox of the current Leader Session. This does not update Project State or count as evidence.",
-		promptSnippet: "Send a concise candidate analysis to the working Leader without changing Project State",
+		description: "Send an analysis or recommendation from this read-only Analysis Session to the durable mailbox of the current Leader Session. This does not update Project State or count as evidence.",
+		promptSnippet: "Send an analysis to the working Leader without changing Project State",
 		promptGuidelines: [
 			"Use only when the user wants the working Leader to receive a useful synthesis, competing explanation, question, or recommendation.",
 			"Separate observations already present in ProjectView from your new interpretation. The message is a proposal, not experimental evidence.",
@@ -2316,8 +2340,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		parameters: Type.Object({
 			message: Type.String({
 				minLength: 1,
-				maxLength: 1_200,
-				description: "Decision-ready analysis. State the judgment, strongest basis, material uncertainty, and next action. Do not copy the discussion transcript.",
+				maxLength: CODEX_ANALYSIS_HANDOFF_MAX_CHARS,
+				description: "Lead with the judgment. Include the evidence, reasoning, uncertainties and next steps in as much detail as the decision needs. Do not copy the discussion transcript.",
 			}),
 		}),
 		executionMode: "sequential",

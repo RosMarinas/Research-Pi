@@ -18,7 +18,7 @@ export function researchPiExtensions(root, { search = false, anchor = false, tra
 	if (anchor) extensions.push("deepseek-v4-pro-anchor");
 	return [
 		...(web ? [join(root, ".pi", "extensions", "research-web.ts")] : []),
-		"builtin:codemode", "builtin:tool-search", "builtin:mcp",
+		"builtin:tool-search", "builtin:mcp",
 		...extensions.map((name) => join(root, ".pi", "extensions", `${name}.ts`)),
 		...(trace ? [join(root, ".pi", "vendor", "pi-trace-extension-0.1.14", "trace", "index.ts")] : []),
 	];
