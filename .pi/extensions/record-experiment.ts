@@ -1,14 +1,18 @@
 import { appendFile, mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { CONFIG_DIR_NAME, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { captureTwinEvent, resolveAutoCaptureTwinRoot, shouldCaptureExperiment } from "../lib/companion-twin.mjs";
 import {
 	readRuntimeSnapshot,
 	recordRuntimeEvidence,
 	resolveResearchRuntime,
 	resolveRuntimeResearchTrack,
 } from "../lib/research-runtime.mjs";
+
+const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 interface GitIdentity {
 	root?: string;
@@ -267,7 +271,28 @@ export default function (pi: ExtensionAPI) {
 				const event = await recordRuntimeEvidence(runtime, {
 					...record, source: { workspaceRoot: runtime.workspaceRoot, ledgerPath, sessionId },
 				});
-				if (!event.duplicate) pi.appendEntry<ExperimentRecord>("research-experiment", record);
+				if (!event.duplicate) {
+					pi.appendEntry<ExperimentRecord>("research-experiment", record);
+					try {
+						if (shouldCaptureExperiment(record)) {
+							const twinRoot = resolveAutoCaptureTwinRoot(HARNESS_ROOT, { cwd: runtime.workspaceRoot || ctx.cwd });
+							if (twinRoot) {
+								captureTwinEvent(twinRoot, {
+									kind: "experiment",
+									proposer: "experiment",
+									source: "record_experiment",
+									projectKey: runtime.projectKey,
+									projectName: basename(runtime.workspaceRoot || ctx.cwd),
+									branchName: runtime.branchName ?? undefined,
+									refs: [`exp:${runtime.projectKey}:${record.id}`],
+									text: [record.question, record.observation, record.conclusion].filter(Boolean).join("\n"),
+								});
+							}
+						}
+					} catch {
+						// Twin capture must never affect experiment recording.
+					}
+				}
 				return {
 					content: [{ type: "text", text: `Recorded ${id} in research branch ${runtime.branchName}.` }],
 					details: { ...record, branchId: runtime.branchId, duplicateSkipped: event.duplicate === true },
@@ -284,6 +309,25 @@ export default function (pi: ExtensionAPI) {
 				});
 			} catch (error) {
 				runtimeWarning = error instanceof Error ? error.message : String(error);
+			}
+			try {
+				if (shouldCaptureExperiment(record)) {
+					const twinRoot = resolveAutoCaptureTwinRoot(HARNESS_ROOT, { cwd: runtime?.workspaceRoot || ctx.cwd });
+					if (twinRoot) {
+						captureTwinEvent(twinRoot, {
+							kind: "experiment",
+							proposer: "experiment",
+							source: "record_experiment",
+							projectKey: runtime.projectKey,
+							projectName: basename(runtime.workspaceRoot || ctx.cwd),
+							branchName: runtime.branchName ?? undefined,
+							refs: [`exp:${runtime.projectKey}:${record.id}`],
+							text: [record.question, record.observation, record.conclusion].filter(Boolean).join("\n"),
+						});
+					}
+				}
+			} catch {
+				// Twin capture must never affect experiment recording.
 			}
 
 			return {

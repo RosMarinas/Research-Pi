@@ -890,6 +890,7 @@ async function usableRuntimeCandidate(root, candidate) {
 
 export async function resolveProjectRoot(root) {
 	let canonicalRoot = await realpath(resolve(root));
+	if (existsSync(join(canonicalRoot, ".companion-root"))) return canonicalRoot;
 	let cursor = canonicalRoot;
 	while (true) {
 		try {

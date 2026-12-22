@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { basename, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { getGitSnapshot } from "../lib/codex-jobs.mjs";
+import { captureTwinEvent, resolveAutoCaptureTwinRoot } from "../lib/companion-twin.mjs";
 import {
 	RESEARCH_LEADER_ACTOR_ID,
 	readRuntimeSnapshot,
@@ -9,6 +12,8 @@ import {
 	resolveResearchRuntime,
 	runtimeActorAttachment,
 } from "../lib/research-runtime.mjs";
+
+const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 export default function researchTransitionExtension(pi: ExtensionAPI) {
 	pi.registerTool({
@@ -61,6 +66,23 @@ export default function researchTransitionExtension(pi: ExtensionAPI) {
 				git: { root: git.root, branch: git.branch, commit: git.commit, dirty: git.dirty },
 			});
 			pi.appendEntry("research-transition", transition);
+			try {
+				const twinRoot = resolveAutoCaptureTwinRoot(HARNESS_ROOT, { cwd: runtime.workspaceRoot || ctx.cwd });
+				if (twinRoot) {
+					captureTwinEvent(twinRoot, {
+						kind: "transition",
+						proposer: "leader",
+						source: "record_research_transition",
+						projectKey: runtime.projectKey,
+						projectName: basename(runtime.workspaceRoot || ctx.cwd),
+						branchName: runtime.branchName ?? undefined,
+						refs: [`transition:${runtime.projectKey}:${transition.id}`],
+						text: `${transition.from ?? "previous route"} -> ${transition.to} (${transition.oldDisposition}): ${transition.reason}`,
+					});
+				}
+			} catch {
+				// Twin capture must never affect transition recording.
+			}
 			return {
 				content: [{
 					type: "text",

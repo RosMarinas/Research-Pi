@@ -103,6 +103,7 @@ flowchart LR
 | `/models` · `/config` | Configure Leader and per-role subagent models and thinking levels |
 | `/actors` · `/watch @actor` | Inspect live subagent transcripts, tool activity, or send `/steer` |
 | `/memory <query>` | Search project history and experiment ledger records |
+| `pi companion` | [Personal research companion](docs/pi-basic-guide.md#个人科研助理本地记忆层--dots-接入) with local Markdown twin memory (`PROFILE.md`, `THREADS.md`, `CASEBOOK/`), a Web Hub split-pane Companion Host & Inspector, read-only shadow Leader consultation, and a Dots stdio MCP plugin |
 | `pi --analysis` · `/analysis send` | Open an isolated read-only discussion session alongside main work |
 | `/boundary doctor` | Verify Git, Python, sandbox, and Codex environment health |
 
