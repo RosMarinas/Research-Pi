@@ -363,7 +363,7 @@ export function runtimeDirectedMessageCard(message, actors = []) {
 			: "No acknowledgement or status lookup is required. Act only on information relevant to the current task.",
 		message?.payloadRef ? `Payload: ${line(message.payloadRef)}.` : undefined,
 		"Content:",
-		block(message?.body),
+		metadata.kind === "analysis_handoff" ? redactSensitiveText(message.body).trim() : block(message?.body),
 	].filter(Boolean).join("\n");
 }
 
@@ -462,7 +462,7 @@ export function formatLeaderMailboxDigest(messages = [], options = {}) {
 		].filter(Boolean);
 		const provenanceSuffix = provenance.length ? ` [${provenance.join(", ")}]` : "";
 		lines.push(`${index + 1}. [${tags.join(" | ")}] ${actorName}${provenanceSuffix}`);
-		if (type === "ask" || status === "outcome_unknown") {
+		if (type === "ask" || status === "outcome_unknown" || kind === "analysis_handoff") {
 			if ((type === "ask" && metadata.respondable !== false) || status === "outcome_unknown") {
 				hasBlockingOrReconcile = true;
 			}

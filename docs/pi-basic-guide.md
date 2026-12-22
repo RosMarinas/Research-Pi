@@ -16,6 +16,8 @@ Research Pi 有两个直观的项目角色：
 - **Leader Session**：默认入口 `pi`。可以修改项目、运行实验、调度 subagent、更新 Project State，并独占 durable Leader mailbox。
 - **Analysis Session**：入口 `pi --analysis`。读取同一 ProjectView 并讨论问题，但不抢占 Leader、不接收 Codex ASK/result，也不能修改代码、启动实验或更新 Project State。可以在 OS 强制的项目只读沙箱中运行本地 shell；只有项目内 Runtime 临时目录可写。
 
+Analysis 默认可以使用 `codemode` 编写 JavaScript，批量读取实验记录、计算统计量、对比结果。可以用 `store()` 和 `load()` 在当前会话分支中保存和复用中间结果。脚本里的每次工具调用都遵守 Analysis 的权限限制，不能通过 `models.*` 调用其他模型。
+
 Analysis Session 可以使用项目内只读工具和本地只读 shell，也可以通过 `host_capability` 读取已批准的外部文件或执行 SSH 检查。`cat/head/tail/grep/rg/find/ls/stat`、只读 Git、调度器和 `nvidia-smi` 查询等保守语法可在受信 SSH target 上直接执行；其他远端命令会向用户展示完整命令并申请一次性或当前 Session 的精确授权，不会把该授权泛化成整个 SSH target 的信任。凭据路径始终禁止进入模型上下文。
 
 讨论形成可操作结论后，有两条路：
@@ -25,23 +27,25 @@ Analysis Session 可以使用项目内只读工具和本地只读 shell，也可
 /runtime promote 因为用户决定由本 Session 执行已讨论的诊断
 ```
 
-前者只把“候选分析”放进 Leader mailbox，不会自动成为科研事实；当前 attached Leader 空闲时会由 Runtime 自动唤醒处理，正在运行时则等该轮 settled 后安全投递，不需要用户再发一条消息来刷新 inbox。后者显式接管 Leader 角色并恢复执行工具。需要同时保留原 Leader 并行工作时，应从另一个终端运行 `pi --analysis`；同一 TUI 内的 `/runtime analysis` 适合把当前 Session 原地降为只读讨论。
+Analysis 消息与其他 Runtime 消息共用每条 16,000 字符的上限。建议把结论放在开头，按需要附上推导、证据、反例和不确定性。多条消息合并投递时，Leader 仍能读到每条分析的完整内容。终端里按 Ctrl+O 可展开预览。
+
+`/analysis send` 只把“候选分析”放进 Leader mailbox，不会自动成为科研事实；当前 attached Leader 空闲时会由 Runtime 自动唤醒处理，正在运行时则等该轮 settled 后安全投递，不需要用户再发一条消息来刷新 inbox。`/runtime promote` 显式接管 Leader 角色并恢复执行工具。需要同时保留原 Leader 并行工作时，应从另一个终端运行 `pi --analysis`；同一 TUI 内的 `/runtime analysis` 适合把当前 Session 原地降为只读讨论。
 
 也可以把第二个终端留给原生 Codex Session，不把它纳入 `subagent` job。先在同一个科研项目目录启动 `codex`，给它一次明确约定：
 
 ```text
-先运行 pi analysis context 读取 Research Pi 的当前 ProjectView；只和我讨论，不接管 Leader。只有我明确说“投递”时，才把判断、最强依据和建议下一步压缩后交给 Research Pi。
+先运行 pi analysis context 读取 Research Pi 的当前 ProjectView；只和我讨论，不接管 Leader。只有我明确说“投递”时，才把判断、相关依据和建议下一步交给 Research Pi。
 ```
 
 Codex 投递时调用：
 
 ```sh
 pi analysis send '判断：...；依据：...；建议：...'
-# 长一点的内容也可通过 stdin，但上限仍是 1200 字符：
+# 多行分析可以通过 stdin 发送
 printf '%s\n' '判断：...' '依据：...' '建议：...' | pi analysis send
 ```
 
-这个入口直接复用 Analysis Session 的 durable Leader mailbox。它只保存最终 handoff，不复制 Codex transcript，不写 Project State，也不创建 Codex executor Action；超过 1200 字符会要求 Codex 先压缩，而不是截断后投递。
+这个入口直接复用 Analysis Session 的 durable Leader mailbox。它只保存最终 handoff，不复制 Codex transcript，不写 Project State，也不创建 Codex executor Action；超出单条上限时会拒绝入队，可以按主题分条投递。
 
 第一次交互式启动若出现 project trust 提示，确认信任本项目的 `.pi` 配置。进入界面后直接输入自然语言任务并按 Enter。
 

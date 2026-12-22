@@ -33,10 +33,10 @@ Inspect primary state instead of relying on second-hand summaries:
 - **Primary (Pi native tools):**
   - Use `subagent` (`action=status` or `action=result`, requesting only the needed `resultSection` such as `evidence`, `checks`, `changes`, or `uncertainties`).
   - Use `research_memory_search` + `research_memory_read` to verify historical experiments or prior user decisions when something smells like drift or repetition.
-  - Use `research_branch_history` (`branch="*"`) when cross-worktree status matters, and `analysis_send_to_leader` from an Analysis Session when sending a concise synthesis.
+  - Use `research_branch_history` (`branch="*"`) when cross-worktree status matters, and `analysis_send_to_leader` from an Analysis Session when sending an analysis.
 - **Secondary (external MCP audit client):**
   - When auditing Research Pi externally over MCP, call `research_analysis_context` and `research_leader_session_tail` to inspect branch state and recent trajectory.
-  - Keep `research_analysis_send` handoffs under 1200 characters and **never** call it without explicit user approval (draft first if unsure).
+  - Lead with the conclusion and include the evidence and uncertainty the Leader needs. **Never** call `research_analysis_send` without explicit user approval (draft first if unsure).
 
 ### 2. Separate Gold from Bureaucracy
 

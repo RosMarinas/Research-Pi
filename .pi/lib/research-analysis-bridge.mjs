@@ -3,6 +3,7 @@ import { getGitSnapshot } from "./codex-jobs.mjs";
 import { buildProjectView, readRecentExperiments, renderProjectView } from "./project-view.mjs";
 import {
 	RESEARCH_LEADER_ACTOR_ID,
+	RUNTIME_MESSAGE_MAX_CHARS,
 	createRuntimeMessage,
 	ensureRuntimeActor,
 	readRuntimeSnapshot,
@@ -10,19 +11,14 @@ import {
 } from "./research-runtime.mjs";
 
 export const CODEX_ANALYSIS_ACTOR_ID = "analysis:codex";
-export const CODEX_ANALYSIS_HANDOFF_MAX_CHARS = 1_200;
+export const CODEX_ANALYSIS_HANDOFF_MAX_CHARS = RUNTIME_MESSAGE_MAX_CHARS;
 
 export function normalizeCodexAnalysisHandoff(value) {
-	const text = String(value ?? "")
-		.replace(/\r\n/g, "\n")
-		.replace(/[\t ]+/g, " ")
-		.replace(/ *\n */g, "\n")
-		.replace(/\n{3,}/g, "\n\n")
-		.trim();
-	if (!text) throw new Error("A concise Codex discussion handoff is required");
+	const text = String(value ?? "").replace(/\r\n/g, "\n").trim();
+	if (!text) throw new Error("An Analysis message is required");
 	if (text.length > CODEX_ANALYSIS_HANDOFF_MAX_CHARS) {
 		throw new Error(
-			`Codex discussion handoff is ${text.length} characters; condense it to at most ${CODEX_ANALYSIS_HANDOFF_MAX_CHARS} characters. Send only the judgment, its strongest basis, and the suggested next step—not the transcript.`,
+			`Analysis message has ${text.length} characters. Split it into messages of at most ${CODEX_ANALYSIS_HANDOFF_MAX_CHARS} characters each. Nothing was queued.`,
 		);
 	}
 	return text;
@@ -50,7 +46,7 @@ export async function readCodexAnalysisContext(cwd, options = {}) {
 	return [
 		"<research_pi_codex_analysis>",
 		"Independent discussion context. Discuss and inspect without taking over the Research Pi Leader or treating new interpretations as evidence.",
-		"Do not send anything automatically. Only when the user explicitly asks to deliver it, send one synthesis of at most 1200 characters with judgment, strongest basis, and suggested next step via `pi analysis send`.",
+		"Only when the user explicitly asks for delivery, use `pi analysis send`. Lead with the judgment and include the supporting evidence, uncertainty and next step in as much detail as needed.",
 		renderProjectView(view, { includeDirectedMessages: false }),
 		"</research_pi_codex_analysis>",
 	].join("\n\n");

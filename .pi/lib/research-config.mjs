@@ -320,6 +320,8 @@ export function researchPiDeepSeekSearchEnabled(config, environment = process.en
 
 export function researchPiCoreSettings(config, coreVersion, existing = {}) {
 	const settings = merge(plainObject(existing) ? existing : {}, config.pi.settings);
+	// research-runtime registers Pi's codemode with the current session's model policy.
+	settings.extensions = [...(settings.extensions ?? []).filter(entry => entry !== "-builtin:codemode"), "-builtin:codemode"];
 	if (config.legacyModelDefault) {
 		settings.defaultProvider ??= config.legacyModelDefault.provider;
 		settings.defaultModel ??= config.legacyModelDefault.model;
