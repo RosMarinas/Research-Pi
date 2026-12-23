@@ -27,6 +27,10 @@ export function mountConversation(
   { workspace, actorId, paneId, notifyShell, poller, actorLabel, canReveal = true },
 ) {
   const analysis = workspace.id.endsWith("-analysis");
+  const companion = workspace.companion === true;
+  const secondary = analysis || companion;
+  const secondaryLabel = companion ? "Companion" : "Analysis";
+  let analysisDisconnectedAt = 0;
   const root = host.attachShadow({ mode: "open" });
   adoptPaneStyles(root);
   root.append(
@@ -40,7 +44,7 @@ export function mountConversation(
     host.dataset.role = role;
     agentIcon($(".agent-mark"), role);
   }
-  showRole(analysis ? "analysis" : actorId === "leader" ? "leader" : "general");
+  showRole(companion ? "researcher" : analysis ? "analysis" : actorId === "leader" ? "leader" : "general");
   const abort = new AbortController(),
     signal = abort.signal;
   const getSelection = () => root.getSelection?.() || window.getSelection();
@@ -86,10 +90,16 @@ export function mountConversation(
   root.addEventListener("pointerdown", () => notifyShell("focus"), true);
   root.addEventListener("focusin", () => notifyShell("focus"), true);
   $("#runtime-count").onclick = () => notifyShell("runtime");
-  $("#crumb").onclick = () => notifyShell("watch");
+  if (companion) {
+    $("#crumb").dataset.static = "true";
+    $("#crumb").removeAttribute("aria-haspopup");
+  }
+  if (!secondary) {
+    $("#crumb").onclick = () => notifyShell("watch");
+  }
   const analysisButton = $("#open-analysis");
   icon(analysisButton.querySelector(".analysis-icon"), "layers");
-  analysisButton.hidden = analysis || actorId !== "leader" || !workspace.connected;
+  analysisButton.hidden = secondary || actorId !== "leader" || !workspace.connected;
   analysisButton.onclick = async () => {
     analysisButton.disabled = true;
     analysisButton.setAttribute("aria-busy", "true");
@@ -102,6 +112,12 @@ export function mountConversation(
       analysisButton.title = "Analysis";
     }
   };
+  if (companion) {
+    const splitBtn = $("#split");
+    splitBtn.dataset.companion = "true";
+    iconLabel(splitBtn, "◫", "Inspector");
+    splitBtn.title = splitBtn.ariaLabel = "Toggle Companion Inspector";
+  }
   $("#split").onclick = () => notifyShell("split");
   $(".mobile").onclick = () => notifyShell("menu");
   const sessionMenuBtn = $("#session-menu");
@@ -154,10 +170,18 @@ export function mountConversation(
   }, { capture: true, signal });
   const liveEvents = new EventTarget();
   function layout(data) {
+    host.layout = data;
     surface.toggleAttribute("data-split", data.multiple);
     $("#projectName").title = data.contextName;
     $("#projectName").textContent = [data.contextName, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · ");
     $(".mobile").hidden = !data.drawer;
+    if (companion) {
+      const splitBtn = $("#split");
+      splitBtn.setAttribute("aria-pressed", String(Boolean(data.multiple)));
+      splitBtn.title = splitBtn.ariaLabel = data.multiple
+        ? "Hide Companion Inspector"
+        : "Show Companion Inspector";
+    }
   }
   const memory = JSON.parse(localStorage.getItem(storageKey) || "{}");
   memory.drafts ??= {};
@@ -318,7 +342,7 @@ export function mountConversation(
   }
   const draft = () => (memory.drafts[currentKey] ??= { text: "" });
   const name = () =>
-    analysis ? "Analysis" : actor === "leader"
+    companion ? "Companion" : analysis ? "Analysis" : actor === "leader"
       ? session?.name && !["Research Pi", "Leader"].includes(session.name)
         ? session.name
         : "Leader"
@@ -554,6 +578,7 @@ export function mountConversation(
     if (historyUI.isOpen()) historyUI.close();
     if (surface.matches(".preview-open, .files-open")) closePreview();
     const turn = ++epoch;
+    analysisDisconnectedAt = 0;
 
     clearTimeout(timer);
     timer = null;
@@ -617,7 +642,7 @@ export function mountConversation(
     commandUI?.updateContextUsage(null);
 
     if (!$("#projectName").title) $("#projectName").textContent = p.name;
-    $("#crumb").textContent = analysis ? "Analysis" : id === "leader" ? "Leader" : id;
+    $("#crumb").textContent = secondary ? secondaryLabel : id === "leader" ? "Leader" : id;
     $("#to").textContent = "";
     statusLabel($("#status"), "connecting");
     disposeCodeBlocks(feed);
@@ -628,7 +653,7 @@ export function mountConversation(
     previousStatus = null;
     notice("");
 
-    if (!p.connected) {
+    if (!p.connected && !secondary) {
       statusLabel($("#status"), "offline");
       $("footer").hidden = true;
       const start = el("button", "start-offline-chat", p.running ? "Connect to chat" : "Start chat");
@@ -788,11 +813,22 @@ export function mountConversation(
   let waitingForSelection = false,
     previousStatus,
     actorUsage;
-  const starters = starterCards((prompt) => {
-    input.setRangeText(prompt, input.selectionStart, input.selectionEnd, "end");
-    input.dispatchEvent(new Event("input"));
-    input.focus();
-  });
+  const starters = starterCards(
+    (prompt) => {
+      input.setRangeText(prompt, input.selectionStart, input.selectionEnd, "end");
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+    },
+    companion ? "Personal Research Companion" : undefined,
+    companion
+      ? [
+          ["compass", "Survey my active projects and surface shared bottlenecks or structural analogies"],
+          ["layers", "Review MIND.md, THREADS.md, and notes — what should we refine or test next?"],
+          ["refresh", "Run a Synthesis Patrol over pending signals and active projects"],
+          ["message", "Consult a project Leader about its current frontier and open confounders"],
+        ]
+      : undefined,
+  );
   starters.hidden = true;
   feed.before(starters);
   function leaderRows(s, fromToolEvent = false) {
@@ -825,7 +861,7 @@ export function mountConversation(
     rows = rows.filter(row => !["assistant", "user"].includes(row.kind) ||
       row.text?.trim() || row.error || row.isError || row.mail || row.event ||
       row.blocks?.some(block => block.type === "image" || block.text?.trim()));
-    rows = researchEventRows(rows, analysis ? "Analysis" : actor === "leader" ? "Leader" : actorInfo?.label || actor);
+    rows = researchEventRows(rows, secondary ? secondaryLabel : actor === "leader" ? "Leader" : actorInfo?.label || actor);
     starters.hidden = rows.length > 0;
     if (
       !getSelection().isCollapsed &&
@@ -1065,7 +1101,7 @@ export function mountConversation(
     const box = $("#turn-queue");
     const turnQueue = lastQueue;
     const turnCount = Number(turnQueue?.count) || 0;
-    const canManageMailbox = actor === "leader" && !analysis;
+    const canManageMailbox = actor === "leader" && !secondary;
     const mailboxItems = canManageMailbox
       ? runtimeMailbox.pendingMailbox || []
       : [];
@@ -1424,23 +1460,54 @@ export function mountConversation(
       }
     };
   }
+  function showAnalysisRecovery(turn) {
+    const banner = $("#notice");
+    if (banner.dataset.source === "analysis-recovery") return;
+    const recoveryUrl = companion ? "/api/companion/host" : "/api/projects/" + workspace.worktreeId + "/analysis";
+    notice(`${secondaryLabel} is disconnected. `);
+    banner.dataset.source = "analysis-recovery";
+    const retry = el("button", "ui-btn", `Reconnect ${secondaryLabel}`);
+    retry.type = "button";
+    retry.onclick = async () => {
+      retry.disabled = true;
+      retry.textContent = "Reconnecting…";
+      try {
+        const current = await api(recoveryUrl, {
+          reconnect: true, instance: project.instance,
+        });
+        if (turn !== epoch || !retry.isConnected) return;
+        Object.assign(project, current);
+        analysisDisconnectedAt = 0;
+        notice("");
+        void refresh(turn);
+      } catch (error) {
+        if (turn !== epoch || !retry.isConnected) return;
+        banner.firstChild.textContent = error.message + " ";
+        retry.textContent = `Reconnect ${secondaryLabel}`;
+        retry.disabled = false;
+      }
+    };
+    banner.append(retry);
+  }
   async function readSessionState(turn, observation) {
     try {
       return await command("state", observation);
     } catch (error) {
       if (error.message !== "Project connection changed, please refresh" || turn !== epoch)
         throw error;
-      const current = analysis ? await api("/api/projects/" + workspace.worktreeId + "/analysis") : (await api("/api/projects")).find(
-        (item) => item.id === project.id,
-      );
+      const current = companion
+        ? await api("/api/companion/host")
+        : analysis
+          ? await api("/api/projects/" + workspace.worktreeId + "/analysis")
+          : (await api("/api/projects")).find((item) => item.id === project.id);
       if (
-        !current?.connected ||
+        !current?.instance || (!secondary && !current.connected) ||
         current.instance === project.instance ||
         turn !== epoch
       )
         throw error;
       Object.assign(project, current);
-      if (!analysis) notifyShell("instance-changed", current);
+      if (!secondary) notifyShell("instance-changed", current);
       return command("state", observation);
     }
   }
@@ -1493,6 +1560,10 @@ export function mountConversation(
           ),
         ]);
         catalogSession = catalogId;
+      }
+      if (secondary) {
+        analysisDisconnectedAt = 0;
+        project.connected = true;
       }
       const idleChanged = session?.idle !== s.idle;
       session = s;
@@ -1550,8 +1621,13 @@ export function mountConversation(
       const fullName = name();
       const shortName = actor === "leader" ? fullName : fullName.replace(/^(pi|codex|antigravity) · /i, "");
       setText($("#crumb"), shortName);
-      $("#crumb").title = fullName + " · Switch agent";
-      $("#crumb").setAttribute("aria-label", "Switch agent · " + fullName);
+      if (secondary) {
+        $("#crumb").title = fullName;
+        $("#crumb").setAttribute("aria-label", fullName);
+      } else {
+        $("#crumb").title = fullName + " · Switch agent";
+        $("#crumb").setAttribute("aria-label", "Switch agent · " + fullName);
+      }
       setText($("#projectName"), [host.layout?.contextName || workspace.name, actorInfo?.backend, actorInfo?.role].filter(Boolean).join(" · "));
       setText($("#to"), shortName);
       if (input.dataset.destination !== "Message " + shortName) {
@@ -1640,6 +1716,7 @@ export function mountConversation(
         banner.dataset.source = "actor-read-only";
       } else if (
         banner.dataset.source === "actor-read-only" ||
+        banner.dataset.source === "analysis-recovery" ||
         banner.dataset.source === "connection" ||
         (banner.dataset.source === "model" &&
           rows?.some((r) => r.error === banner.textContent))
@@ -1654,16 +1731,26 @@ export function mountConversation(
     } catch (e) {
       if (turn === epoch && !restarting && revision === hostRevision) {
         const connecting = bridgeStarting(e);
-        if (connecting) delay = 1000;
-        notice(connecting ? "" : e.message, connecting ? "info" : "error");
-        $("#notice").dataset.source = "connection";
+        if (secondary && connecting) analysisDisconnectedAt ||= Date.now();
+        const stalled = secondary && (
+          (connecting && Date.now() - analysisDisconnectedAt >= 10000) ||
+          e.message === "Native bridge command timed out"
+        );
+        if (stalled) {
+          delay = 5000;
+          showAnalysisRecovery(turn);
+        } else {
+          if (connecting) delay = 1000;
+          notice(connecting ? "" : e.message, connecting ? "info" : "error");
+          $("#notice").dataset.source = "connection";
+        }
         stopWorkingTimer();
         $("#working").hidden = true;
         $("#delivery-mode").hidden = true;
         $("#turn-queue").hidden = true;
         statusLabel(
           $("#status"),
-          connecting ? "connecting" : "connection_error",
+          stalled ? "disconnected" : connecting ? "connecting" : "connection_error",
         );
         input.disabled = true;
         stopButton.hidden = true;
@@ -2298,7 +2385,9 @@ export function mountConversation(
           const base = "/api/projects/" + project.id;
           const sessions = api(base + "/sessions");
           if (turn !== epoch || session.sessionId !== owner) return;
-          const selected = await selectSession(root, sessions, owner);
+          const selected = await selectSession(root, sessions, owner, {
+            search: query => api(base + "/sessions", { query }),
+          });
           if (!selected) return;
           if (turn !== epoch || session.sessionId !== owner)
             throw Error("Active session changed");
@@ -2418,13 +2507,18 @@ export function mountConversation(
       syncMailboxCardStates(feed, runtimeMailbox);
       renderTurnQueue();
     },
+    getModelId() {
+      return session?.model?.provider && session?.model?.id
+        ? `${session.model.provider}/${session.model.id}`
+        : null;
+    },
     syncInstance(next) {
-      if (analysis || !project || !next?.instance || project.instance === next.instance) return;
+      if (secondary || !project || !next?.instance || project.instance === next.instance) return;
       Object.assign(project, next);
       catalogSession = null;
     },
     setRestarting(active, instance) {
-      if (analysis) return;
+      if (secondary) return;
       restarting = active;
       hostRevision++;
       $("main > header").inert = $("main > footer").inert = active;

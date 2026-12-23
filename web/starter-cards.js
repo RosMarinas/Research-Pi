@@ -10,14 +10,15 @@ export function takeStarter(project, pane) {
   pending = undefined;
   return prompt;
 }
-export function starterCards(select, heading = "Start a conversation") {
+const DEFAULT_STARTERS = [
+  ["folder", "Summarize this project's current research goals"],
+  ["layers", "Review recent experiments and conclusions"],
+  ["play", "List currently running tasks"],
+];
+export function starterCards(select, heading = "Start a conversation", items = DEFAULT_STARTERS) {
   const cards = element("section", "", "starter-cards");
   cards.append(element("h2", heading));
-  for (const [glyph, text] of [
-    ["folder", "Summarize this project's current research goals"],
-    ["layers", "Review recent experiments and conclusions"],
-    ["play", "List currently running tasks"],
-  ]) {
+  for (const [glyph, text] of items) {
     const button = element("button");
     const mark = element("span"), arrow = element("span");
     icon(mark, glyph);

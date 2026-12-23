@@ -104,7 +104,8 @@ flowchart LR
 | `pi web autostart enable` | Enable macOS LaunchAgent autostart for the Web Hub |
 | `/models` · `/config` | Configure Leader and per-role subagent models and thinking levels |
 | `/actors` · `/watch @actor` | Inspect live subagent transcripts, tool activity, or send `/steer` |
-| `/memory <query>` | Search project history and experiment ledger records |
+| `/memory <query>` · `/runtime-memory` | Search project history and experiment ledger records (`/runtime-memory` inspects Host RSS/cache stats) |
+| `pi companion` | [V4 Personal Research Digital Twin](docs/pi-basic-guide.md#个人科研数字孪生git-markdown-思维库--dots-对等接入): Git-backed YAML+Markdown Vault (`MIND.md`, `THREADS.md`, `notes/`), local SQLite trigram FTS5 index, two-stage Dreamer (3m) + Deep Synthesis Routines (10m), Action Cards, Leader ambient recall, and a 15-tool Dots stdio MCP server |
 | `pi --analysis` · `/analysis send` | Open an isolated read-only discussion session alongside main work |
 | `/boundary doctor` | Verify Git, Python, sandbox, and Codex environment health |
 

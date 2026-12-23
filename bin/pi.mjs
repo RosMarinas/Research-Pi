@@ -305,7 +305,9 @@ async function spawnCore(argv, { background = false, preparedConfig } = {}) {
 	args.push(
 		"--theme", join(packageRoot, ".pi", "themes"),
 		"--session-dir", paths.sessionDir,
-		"--append-system-prompt", join(packageRoot, ".pi", "APPEND_SYSTEM.md"),
+		...(existsSync(join(process.cwd(), ".companion-root"))
+			? []
+			: ["--append-system-prompt", join(packageRoot, ".pi", "APPEND_SYSTEM.md")]),
 	);
 	for (const extension of researchPiExtensions(packageRoot, {
 		web: web.enabled || nativeRuntime,
@@ -566,6 +568,14 @@ async function main() {
 	if (argv[0] === "open") return await openCommand(argv.slice(1));
 	if (argv[0] === "ps") return await psCommand(argv.slice(1));
 	if (argv[0] === "status") return await statusCommand(argv.slice(1));
+	if (argv[0] === "companion") {
+		// Independent of the project Host, its session history and its Leader lease.
+		loadConfigurationEnvironment();
+		applyConfigurationEnvironment(readConfigReadOnly());
+		process.env.PI_CODING_AGENT_DIR = paths.agentDir;
+		const { runCompanion } = await import("../.pi/lib/companion-cli.mjs");
+		return runCompanion(paths, argv.slice(1));
+	}
 	if (argv[0] === "mcp") {
 		const { serveResearchMcp } = await import("../.pi/lib/research-mcp-server.mjs");
 		return serveResearchMcp(packageJson.version);

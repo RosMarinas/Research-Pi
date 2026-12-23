@@ -78,7 +78,7 @@ export function runtimeMemoryExtension(pi, control) {
 			context.ui.notify(`History display: ${control.presentation.limit || "all"} entries; older entries remain in the Session. Model context is unchanged.`, "info");
 		},
 	});
-	pi.registerCommand("memory", {
+	pi.registerCommand("runtime-memory", {
 		description: "Inspect this Host's memory and cache limits without forcing GC or changing jobs",
 		handler: async (_args, context) => {
 			const memory = process.memoryUsage();

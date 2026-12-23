@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const STYLE_SOURCES = ["base.css", "material.css"];
+const STYLE_SOURCES = ["base.css", "material.css", "companion.css"];
 const EXTRA_HASH_FILES = ["index.html", "diagram.html"];
 
 async function collectSourceFiles(webDir) {

@@ -1,8 +1,17 @@
 import { leaderDelegationSystemPrompt, researchRolePrompt } from "../lib/research-prompts.mjs";
 import { createCodemodeExtension, getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Type } from "typebox";
+import { buildCompanionStartupContext, buildLeaderAmbientRecall } from "../lib/companion-recall.mjs";
+import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
+import {
+	captureFrontierChange,
+	commitTwinWorkspaceIfDirty,
+	evaluateTwinStaleness,
+	isCompanionWorkspace,
+	recordEpisodeTapWatermark,
+} from "../lib/companion-twin.mjs";
 import {
 	getGitSnapshot,
 	HARNESS_ROOT,
@@ -160,6 +169,12 @@ const ANALYSIS_SAFE_TOOLS = new Set([
 	"ls",
 	"research_memory_search",
 	"research_memory_read",
+	"ask_research_twin",
+	"twin_signal",
+	"twin_search",
+	"project_inspect",
+	"research_portfolio_pulse",
+	"consult_project_leader",
 	"research_branch_history",
 	"web_search",
 	"host_capability",
@@ -809,7 +824,10 @@ function latestProjectViewReceipt(entries: any[]): ProjectViewReceipt | undefine
 	return undefined;
 }
 
-function projectViewReceipt(view: Awaited<ReturnType<typeof buildProjectView>>, role: "analysis" | "leader"): ProjectViewReceipt {
+function projectViewReceipt(
+	view: Awaited<ReturnType<typeof buildProjectView>>,
+	role: "analysis" | "leader",
+): ProjectViewReceipt {
 	return {
 		version: view.version,
 		persistent: true,
@@ -819,6 +837,26 @@ function projectViewReceipt(view: Awaited<ReturnType<typeof buildProjectView>>, 
 		fingerprint: projectViewFingerprint(view),
 	};
 }
+
+const COMPANION_HOST_PROMPT = [
+	"<research_pi_companion_host>",
+	"You are the Research Pi Personal Companion — the researcher's cross-project Digital Twin and long-term research collaborator.",
+	"Your working directory IS the local Git-backed V4 Vault: MIND.md, THREADS.md, and notes/*.md (indexed by SQLite WAL + trigram FTS5, plus transient signals.jsonl, briefings.jsonl, routines.json, twin-settings.json).",
+	"",
+	"Tools & workflow:",
+	"- Start with twin_overview / twin_search to inspect MIND.md, THREADS.md, YAML+Markdown notes, Action Cards, routines, and settings; read full notes with twin_read_doc.",
+	"- Inspect live cross-project state with research_portfolio_pulse, verify real workspace files/evidence with project_inspect, consult shadow Leaders with consult_project_leader, and send non-preemptive proposals with propose_to_project_leader.",
+	"- Evolve THREADS.md and notes/*.md with twin_patch_doc / twin_write_doc (YAML frontmatter + distinct origin_refs required; Git auto-commit); archive/delete obsolete notes with twin_delete_note; inspect/diff/revert evolution with twin_history.",
+	"- MIND.md is guarded by approval policy: when acting autonomously, propose edits via twin_cards(action='create', kind='mind_proposal') with verbatim user quotes; edit MIND.md directly only when the researcher explicitly instructs you in chat.",
+	"- Manage routines via twin_routines, inspect/resolve Action Cards via twin_cards, adjust scope/budgets/incognito via twin_settings, and record high-tension thoughts via twin_signal.",
+	"",
+	"Thinking discipline:",
+	"- Use 5-step Gentner structure mapping when helpful: strip domain nouns -> isolate the discriminating constraint -> map to a cross-domain theory or prior experience and name at least one crucial mismatch -> instantiate a minimal discriminating check or leave as an open spark -> revise abstractions and preserve failed analogies.",
+	"- Weigh the 10 research lens tensions only when they change a question, prediction, or decision: First Principles vs heuristics; Systems vs local optimum; Bitter Lesson vs priors; Occam vs completeness; Control Theory vs open-loop; Information Theory (extrinsic info) vs semantic weighting; Dynamical Systems vs equilibrium; Optimization vs generalization; Causal Inference vs correlation; Scale Analysis vs local bounds.",
+	"- Respect the LDPC extrinsic information principle: repeated restatements share one source and never count as independent evidence.",
+	"- Reply naturally in the language the user writes in.",
+	"</research_pi_companion_host>",
+].join("\n");
 
 // Nested tools already run through tool_call. The separate models.* globals
 // bypass that hook, so choose the native sandbox at execution time, including
@@ -1074,8 +1112,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	const ensureProjectSnapshot = async (ctx: ExtensionContext) => {
 		if (!persistedProjectView) {
-			persistedProjectView = latestProjectViewReceipt(ctx.sessionManager.getBranch())
-				?? projectViewReceipt((await refreshProjectView(ctx)).view, isAnalysisSession() ? "analysis" : "leader");
+			const storedSnapshot = latestProjectViewReceipt(ctx.sessionManager.getBranch());
+			if (storedSnapshot) {
+				persistedProjectView = storedSnapshot;
+			} else {
+				const { view } = await refreshProjectView(ctx);
+				persistedProjectView = projectViewReceipt(view, isAnalysisSession() ? "analysis" : "leader");
+			}
 		}
 		return persistedProjectView;
 	};
@@ -1684,6 +1727,40 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		return card;
 	});
 
+	let ambientRecallCache: { key: string; text: string } | null = null;
+
+	const companionSystemBlock = (cwd: string) => {
+		try {
+			return `${COMPANION_HOST_PROMPT}\n\n${buildCompanionStartupContext(cwd)}`;
+		} catch {
+			return COMPANION_HOST_PROMPT;
+		}
+	};
+
+	const tapEpisodeWatermark = async (ctx: ExtensionContext, activeRt?: RuntimeContext) => {
+		try {
+			const sessionId = ctx?.sessionManager?.getSessionId?.();
+			const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+			if (!sessionId || !sessionFile) return;
+			const targetCwd = activeRt?.workspaceRoot || ctx.cwd;
+			const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: targetCwd });
+			if (!policy) return;
+			const isCompanion = Boolean(policy.isCompanion);
+			if (isCompanion ? !policy.canDream : !policy.canCapture) return;
+			await recordEpisodeTapWatermark(policy.root, {
+				sessionId,
+				sessionFile,
+				projectKey: activeRt?.projectKey,
+				projectName: basename(targetCwd),
+				branchName: activeRt?.branchName ?? undefined,
+				workspaceRoot: targetCwd,
+				isCompanion,
+			});
+		} catch {
+			// Episode watermark must never block agent lifecycle.
+		}
+	};
+
 	pi.on("session_start", async (event, ctx) => {
 		stopRuntimeMailboxWatch();
 		activeWorkstreamId = resolveSessionWorkstream(ctx.sessionManager.getBranch());
@@ -1826,6 +1903,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		runtimeDockComponent = undefined;
 		const shutdownRuntime = runtime;
 		const shutdownSessionId = localSessionId ?? ctx?.sessionManager?.getSessionId?.();
+		await tapEpisodeWatermark(ctx, shutdownRuntime);
 		if (!shutdownRuntime || !shutdownSessionId) {
 			if (shutdownSessionId) await emitLeaderAttachmentChanged({ type: "detached", runtime: shutdownRuntime, sessionId: shutdownSessionId });
 			return;
@@ -1899,15 +1977,22 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		cancelPostSettleWake();
 		activeWorkstreamId = resolveSessionWorkstream(ctx.sessionManager.getBranch());
 		persistedProjectView = isProjectAwareSession() ? latestProjectViewReceipt(ctx.sessionManager.getBranch()) : undefined;
+		ambientRecallCache = null;
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		const isCompanion = isCompanionWorkspace(ctx.cwd);
 		// Pi projects forced prompts after context_with_system. Keep delegation
-		// guidance when the project boundary supplies one for full access.
+		// guidance (or companion role prompt) when the project boundary supplies one.
 		const forced = event.systemPromptOptions.forceSystemPrompt;
-		if (typeof forced === "string" && usesLeaderDelegation()) {
-			event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${leaderDelegationPrompt(ctx)}`;
+		if (typeof forced === "string") {
+			if (isCompanion) {
+				event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${companionSystemBlock(ctx.cwd)}`;
+			} else if (usesLeaderDelegation()) {
+				event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${leaderDelegationPrompt(ctx)}`;
+			}
 		}
+		if (isCompanion) return;
 		if (!isProjectAwareSession()) return;
 		const storedSnapshot = latestProjectViewReceipt(ctx.sessionManager.getBranch());
 		if (storedSnapshot) {
@@ -2002,7 +2087,9 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		if (!runtime || !activeActivationId) return;
 		const activationId = activeActivationId;
 		try {
-			if (!isAnalysisSession() && projectWorkThisRun) {
+			if (isCompanionWorkspace(ctx.cwd)) {
+				await commitTwinWorkspaceIfDirty(ctx.cwd, "Update twin memory from Companion Host");
+			} else if (!isAnalysisSession() && projectWorkThisRun) {
 				const summary = latestAssistantText(event.messages);
 				if (summary) {
 					const sessionId = ctx.sessionManager.getSessionId();
@@ -2044,12 +2131,28 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		} catch (error) {
 			if (ctx.hasUI) ctx.ui.notify(`Could not record ProjectView task handoff (retry failed): ${error instanceof Error ? error.message : String(error)}`, "warning");
 		} finally {
+			await tapEpisodeWatermark(ctx, runtime);
 			await settleRuntimeActorActivation(runtime, activationId, { reason: "agent end" });
 			activeActivationId = undefined;
 		}
 	});
 
-	pi.on("tool_call", (event) => {
+	pi.on("tool_call", (event, ctx) => {
+		if (ctx?.cwd && isCompanionWorkspace(ctx.cwd) && (event.toolName === "write" || event.toolName === "edit")) {
+			const inputObj = (event.input ?? {}) as Record<string, unknown>;
+			const target = String(inputObj.path ?? inputObj.file_path ?? "");
+			const clean = target.replace(/^\/+/, "");
+			if (
+				/^(MIND\.md|THREADS\.md|notes\/|twin-settings\.json|routines\.json|signals\.jsonl|briefings\.jsonl)/i.test(clean) ||
+				/(?:^|\/)(MIND\.md|THREADS\.md|notes\/[^/]+\.md|twin-settings\.json|routines\.json|signals\.jsonl|briefings\.jsonl)$/i.test(target)
+			) {
+				return {
+					block: true,
+					reason: "Companion Host cannot edit Vault files via raw write/edit. Use twin_patch_doc, twin_write_doc, twin_delete_note, twin_cards, twin_routines, or twin_settings.",
+					terminate: false,
+				};
+			}
+		}
 		const reason = analysisSessionToolBlockReason(
 			sessionInheritancePolicy,
 			event.toolName,
@@ -2157,19 +2260,50 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				}
 			}
 		}
+		if (isCompanionWorkspace(ctx.cwd)) {
+			return { messages: projectResearchContextMessages(messages) };
+		}
+		let snapshotContent = (await ensureProjectSnapshot(ctx)).content;
+		try {
+			const recallKey = `${activeRuntime.projectKey}:${snapshot.revision ?? 0}:${activeWorkstreamId ?? "main"}`;
+			if (!ambientRecallCache || ambientRecallCache.key !== recallKey) {
+				const paths = resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT });
+				const recallText = await buildLeaderAmbientRecall(paths, {
+					cwd: activeRuntime.workspaceRoot || ctx.cwd,
+					projectKey: activeRuntime.projectKey,
+					projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
+					state: latestProjectView?.state,
+				});
+				ambientRecallCache = { key: recallKey, text: recallText || "" };
+			}
+			if (ambientRecallCache.text) {
+				snapshotContent = `${snapshotContent}\n\n${ambientRecallCache.text}`;
+			}
+		} catch {
+			// Ambient recall must never block context assembly.
+		}
 		return {
 			messages: materializeProjectViewContext(
 				projectResearchContextMessages(messages),
-				(await ensureProjectSnapshot(ctx)).content,
+				snapshotContent,
 			),
 		};
 	});
 
 	pi.on("context_with_system", (event, ctx) => {
-		if (!usesLeaderDelegation()) return;
+		const isCompanion = isCompanionWorkspace(ctx.cwd);
+		if (!isCompanion && !usesLeaderDelegation()) return;
 		const index = event.messages.findLastIndex((message) => message.role === "system");
 		const message = event.messages[index];
 		if (message?.role !== "system") return;
+		if (isCompanion) {
+			return {
+				messages: event.messages.with(index, {
+					...message,
+					sections: { ...message.sections, researchPiCompanionHost: companionSystemBlock(ctx.cwd) },
+				}),
+			};
+		}
 		return {
 			messages: event.messages.with(index, {
 				...message,
@@ -2192,7 +2326,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		}
 		if (sessionInheritancePolicy === "analysis") {
 			if (isProjectAwareSession()) {
-				persistedProjectView = projectViewReceipt((await refreshProjectView(ctx)).view, "analysis");
+				const { view } = await refreshProjectView(ctx);
+				persistedProjectView = projectViewReceipt(view, "analysis");
 				pi.appendEntry(PROJECT_VIEW_KIND, persistedProjectView);
 			}
 			if (ctx.hasUI) ctx.ui.notify("Analysis Session compaction remains local and did not replace Project State.", "info");
@@ -2251,6 +2386,29 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const { view } = await refreshProjectView(ctx);
 		persistedProjectView = projectViewReceipt(view, "leader");
 		pi.appendEntry(PROJECT_VIEW_KIND, persistedProjectView);
+		ambientRecallCache = null;
+		try {
+			const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: activeRuntime.workspaceRoot || ctx.cwd });
+			if (policy?.canCapture) {
+				await captureFrontierChange(policy.root, {
+					projectKey: activeRuntime.projectKey,
+					branchId: activeRuntime.branchId,
+					projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
+					branchName: activeRuntime.branchName ?? undefined,
+					workspaceRoot: activeRuntime.workspaceRoot || ctx.cwd,
+					state: view.state,
+				});
+				await evaluateTwinStaleness(policy.root, {
+					eventKind: "frontier",
+					projectKey: activeRuntime.projectKey,
+					projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
+					text: `${view.state?.researchQuestion ?? ""} ${view.state?.currentClaim ?? ""} ${(view.state?.openBottlenecks ?? []).join(" ")}`,
+					ref: `frontier:${activeRuntime.projectKey}:${activeRuntime.branchId}`,
+				});
+			}
+		} catch {
+			// Twin capture must never break session compaction.
+		}
 		await refreshStatus(ctx);
 	});
 
