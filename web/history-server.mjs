@@ -1,3 +1,5 @@
+import { sessionLines } from "./session-lines.mjs";
+import { isWebFeedEntry } from "../.pi/lib/web-feed.mjs";
 import { displayMessage } from "../.pi/lib/acp-display-message.mjs";
 import { constants } from "node:fs";
 import { open, readdir, realpath } from "node:fs/promises";
@@ -483,4 +485,93 @@ export async function loadSessionHistory({
     isCurrentLeaf: entry.id === leaf,
   }));
   return { sessionId, cwd, currentLeafId: leaf ?? null, entries };
+}
+
+// Keep offsets, not the full transcript or the caller's active branch. A single
+// JSONL can contain many paths, and a tool turn can span a page boundary.
+const feedIndexes = new Map();
+const PAGE_ENTRIES = 80;
+const PAGE_BYTES = 1024 * 1024;
+
+async function feedIndex(file, path, sessionId, cwd) {
+  const stat = await file.stat();
+  if (!stat.isFile()) throw Error("Invalid session file");
+  let index = feedIndexes.get(path);
+  if (!index || index.ino !== stat.ino || index.size > stat.size ||
+      (index.size === stat.size && index.mtimeMs !== stat.mtimeMs)) {
+    index = { ino: stat.ino, offset: 0, entries: new Map() };
+  }
+  if (index.header) await validateHeader(index.header, sessionId, cwd);
+  if (index.offset < stat.size) {
+    for await (const { text, offset, length, nextOffset, terminated } of sessionLines(file, index.offset)) {
+      let entry;
+      try { entry = JSON.parse(text); }
+      catch {
+        if (!offset) throw Error("Invalid session header");
+        if (terminated) index.offset = nextOffset;
+        continue;
+      }
+      if (!offset) {
+        if (entry?.type !== "session" || !entry.cwd) throw Error("Invalid session header");
+        await validateHeader(entry, sessionId, cwd);
+        index.header = entry;
+      } else if (entry?.id) {
+        index.entries.set(entry.id, { offset, length, parent: entry.parentId, visible: isWebFeedEntry(entry) });
+      }
+      if (terminated) index.offset = nextOffset;
+    }
+    index.size = stat.size;
+    index.mtimeMs = stat.mtimeMs;
+  }
+  feedIndexes.delete(path);
+  feedIndexes.set(path, index);
+  if (feedIndexes.size > HISTORY_CACHE_MAX_ENTRIES) feedIndexes.delete(feedIndexes.keys().next().value);
+  return index.entries;
+}
+
+function feedMessage(entry) {
+  const m = displayMessage(entry.message || entry);
+  const content = Array.isArray(m.content)
+    ? m.content.filter(part => ["text", "image", "toolCall"].includes(part?.type))
+    : m.content;
+  const { id, parentId, type, timestamp } = entry;
+  const base = { id, parentId, type, timestamp, rowVersion: "history:"+id };
+  if (type === "custom_message") return { ...base, customType: entry.customType, content, details: entry.details };
+  const { role, toolName, toolCallId, isError, stopReason, errorMessage, command, output, exitCode, durationMs, details } = m;
+  return { ...base, message: { role, content, timestamp: m.timestamp, toolName, toolCallId,
+    isError, stopReason, errorMessage, command, output, exitCode, durationMs, details } };
+}
+
+export async function loadFeedPage({ sessionDir, sessionId, cwd, before }) {
+  if (!/^[a-zA-Z0-9-]{8,80}$/.test(sessionId) || !before || !cwd) throw Error("Invalid history cursor");
+  const { path, file } = await openSessionFile(await realpath(sessionDir), sessionId);
+  try {
+    const index = await feedIndex(file, path, sessionId, cwd);
+    const cursor = index.get(before);
+    if (!cursor?.visible) throw Error("This message is not yet available in saved history");
+    const entries = [];
+    let bytes = 0, remaining = index.size, id = cursor.parent;
+    while (id) {
+      const row = index.get(id);
+      if (!row || --remaining < 0) throw Error("Incomplete history path");
+      if (row.visible) {
+        if (entries.length && (entries.length >= PAGE_ENTRIES || bytes + row.length > PAGE_BYTES)) break;
+        const data = Buffer.allocUnsafe(row.length);
+        let n = 0;
+        while (n < data.length) {
+          const { bytesRead } = await file.read(data, n, data.length - n, row.offset + n);
+          if (!bytesRead) throw Error("Session changed while loading history");
+          n += bytesRead;
+        }
+        const entry = JSON.parse(data.toString("utf8"));
+        if (entry.id !== id || !isWebFeedEntry(entry)) throw Error("Session changed while loading history");
+        entries.push(feedMessage(entry));
+        bytes += row.length;
+      }
+      id = row.parent;
+    }
+    return { sessionId, before, entries: entries.reverse(), hasMore: !!id };
+  } finally {
+    await file.close();
+  }
 }
