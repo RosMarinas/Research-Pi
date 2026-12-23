@@ -36,7 +36,8 @@ import {
   searchWorktreeFiles,
   summarizeWorktreeChanges,
 } from "./worktree-files.mjs";
-import { loadSessionHistory } from "./history-server.mjs";
+import { WEB_FEED_WINDOW } from "../.pi/lib/web-feed.mjs";
+import { loadFeedPage, loadSessionHistory } from "./history-server.mjs";
 import { roleSettings } from "./role-settings.mjs";
 import { createRequire } from "node:module";
 import {
@@ -1127,6 +1128,12 @@ const server = http.createServer(async (req, res) => {
       const p = await projectById(historyRoute[1]);
       if (!p) throw Error("Project is not connected");
       const id = url.searchParams.get("session");
+      if (historyRoute[2] === "history" && url.searchParams.has("before")) {
+        return output(200, await loadFeedPage({
+          sessionDir: join(root, "sessions"), sessionId: id, cwd: p.cwd,
+          before: url.searchParams.get("before"),
+        }));
+      }
       return output(
         200,
         await loadSessionHistory({
@@ -1441,6 +1448,7 @@ const server = http.createServer(async (req, res) => {
         return output(200, { ...data, result: actorSession(data.result) });
       data.result = {
         ...result,
+        canPageBack: result.entries?.length >= WEB_FEED_WINDOW && !!result.entries[0]?.parentId,
         entries: result.entries?.map(entry => {
           const message = displayMessage(entry.message);
           return message === entry.message ? entry : { ...entry, message };
