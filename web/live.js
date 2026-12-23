@@ -2385,7 +2385,9 @@ export function mountConversation(
           const base = "/api/projects/" + project.id;
           const sessions = api(base + "/sessions");
           if (turn !== epoch || session.sessionId !== owner) return;
-          const selected = await selectSession(root, sessions, owner);
+          const selected = await selectSession(root, sessions, owner, {
+            search: query => api(base + "/sessions", { query }),
+          });
           if (!selected) return;
           if (turn !== epoch || session.sessionId !== owner)
             throw Error("Active session changed");

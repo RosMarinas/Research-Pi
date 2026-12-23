@@ -1033,6 +1033,10 @@ const server = http.createServer(async (req, res) => {
       const directory = join(root, "sessions");
       if (req.method === "GET" && sessionRoute[2] === "sessions")
         return output(200, await listSessions(directory, project.cwd));
+      if (req.method === "POST" && sessionRoute[2] === "sessions") {
+        if (typeof input?.query !== "string") throw Error("Expected a session search query");
+        return output(200, await listSessions(directory, project.cwd, false, input.query));
+      }
       if (req.method === "POST" && sessionRoute[2] === "resume") {
         if (input.instance !== project.instance)
           throw Error("Worktree Host changed");
