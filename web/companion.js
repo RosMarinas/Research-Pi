@@ -7,20 +7,27 @@ import { h } from "./ui.js";
 import { openEventStream } from "./workspace-events.js";
 
 const request = (action, params = {}) => api("/api/companion", { action, ...params });
-const INSPECTOR_PREF_KEY = "rpi-companion-inspector-v2";
+const INSPECTOR_PREF_KEY = "rpi-companion-inspector-v4";
 const TABS = [
-	["memory", "Memory"],
-	["inbox", "Inbox & Projects"],
-	["dots", "Dots"],
+	["inbox", "Inbox & Cards"],
+	["vault", "Memory Vault"],
+	["routines", "Routines & Scope"],
+	["settings", "Settings & Dots"],
 ];
+const LEGACY_TAB_MAP = {
+	mind: "vault",
+	memory: "vault",
+	patrol: "routines",
+	dots: "settings",
+};
 
-const glyph = name => {
+const glyph = (name) => {
 	const box = h("span", { class: "cp-icon" });
 	icon(box, name);
 	return box;
 };
 
-const shortTime = value => {
+const shortTime = (value) => {
 	if (!value) return "";
 	const d = new Date(value);
 	if (Number.isNaN(d.getTime())) return "";
@@ -33,15 +40,20 @@ const shortTime = value => {
 	});
 };
 
-const basenameOf = path => String(path || "").split(/[\\/]/).filter(Boolean).at(-1) || path;
+const basenameOf = (path) => String(path || "").split(/[\\/]/).filter(Boolean).at(-1) || path;
 
 export function mountCompanion(page, shell) {
 	const savedOpen = localStorage.getItem(INSPECTOR_PREF_KEY);
 	let inspectorOpen = savedOpen === null ? innerWidth > 720 : savedOpen === "1";
-	let activeTab = "memory";
+	let activeTab = "inbox";
 	let data = null;
 	let pulse = null;
 	let pulseLoading = false;
+	let searchQuery = "";
+	let searchKind = "";
+	let searchStatus = "";
+	let searchHits = null;
+	let searchTimer = null;
 	let chatHost = null;
 	let chatClient = null;
 	let chatEvents = null;
@@ -57,68 +69,71 @@ export function mountCompanion(page, shell) {
 	const chatSurface = h("section", { class: "cp-chat-host conversation" });
 	const reopenBtn = h(
 		"button",
-		{ type: "button", class: "cp-reopen-btn", title: "Show Companion Inspector", "aria-label": "Show Companion Inspector", onclick: () => toggleInspector(true) },
-		glyph("◫"),
-		"Inspector",
+		{
+			type: "button",
+			class: "cp-reopen-btn",
+			title: "Open Digital Twin Vault inspector",
+			"aria-label": "Open Digital Twin Vault inspector",
+		},
+		glyph("panel"),
+		" Vault",
 	);
 	chatPane.append(chatSurface, reopenBtn);
 
-	const inspector = h("section", { class: "cp-inspector", "aria-label": "Companion Inspector" });
-	const insHeader = h("header", { class: "cp-ins-head" });
-	const insTitle = h("strong", null, "Companion Inspector");
-	const refreshBtn = h("button", { type: "button", class: "cp-icon-btn", title: "Refresh", "aria-label": "Refresh Inspector" }, glyph("refresh"));
-	const closeBtn = h("button", { type: "button", class: "cp-icon-btn", title: "Hide Inspector", "aria-label": "Hide Inspector" }, "×");
-	const insTabs = h("div", { class: "cp-ins-tabs", role: "tablist" });
-	const notice = h("div", { class: "cp-notice", role: "status", hidden: true });
+	const inspector = h("aside", { class: "cp-inspector" });
+	const insTitle = h("span", { class: "cp-title" }, "Digital Twin Vault");
+	const refreshBtn = h("button", { type: "button", class: "cp-icon-btn", title: "Refresh" }, glyph("refresh"));
+	const closeBtn = h("button", { type: "button", class: "cp-icon-btn", title: "Hide inspector" }, glyph("close"));
+	const insHead = h(
+		"header",
+		{ class: "cp-ins-head" },
+		h("div", { class: "cp-card-head" }, glyph("compass"), insTitle),
+		h("div", { class: "cp-head-actions" }, refreshBtn, closeBtn),
+	);
+	const insTabs = h("nav", { class: "cp-ins-tabs", role: "tablist" });
+	const noticeEl = h("p", { class: "cp-notice", hidden: true });
 	const insBody = h("div", { class: "cp-ins-body" });
+	inspector.append(insHead, insTabs, noticeEl, insBody);
+
 	const dialog = h("dialog", { class: "cp-dialog" });
-
-	insHeader.append(insTitle, h("div", { class: "cp-head-actions" }, refreshBtn, closeBtn));
-	inspector.append(insHeader, insTabs, notice, insBody);
-	layout.append(chatPane, inspector);
-	page.replaceChildren(layout, dialog);
-
-	function setNotice(message, isError = false) {
-		notice.hidden = !message;
-		notice.classList.toggle("error", Boolean(isError));
-		if (!message) {
-			notice.replaceChildren();
-			return;
-		}
-		const dismiss = h("button", { type: "button", class: "cp-icon-btn", "aria-label": "Dismiss notice", onclick: () => setNotice("") }, "×");
-		notice.replaceChildren(h("span", null, message), dismiss);
-	}
-
-	const runSafe = fn => async (...args) => {
-		try {
-			await fn(...args);
-		} catch (error) {
-			setNotice(error instanceof Error ? error.message : String(error), true);
-		}
+	const dlgTitle = h("strong");
+	const dlgClose = h("button", { type: "button", class: "cp-icon-btn", title: "Close" }, glyph("close"));
+	const dlgBody = h("div", { class: "cp-dlg-body" });
+	const dlgActions = h("footer", { class: "cp-dlg-actions" });
+	dialog.append(h("header", { class: "cp-dlg-head" }, dlgTitle, dlgClose), dlgBody, dlgActions);
+	dlgClose.onclick = () => dialog.close();
+	dialog.onclick = (e) => {
+		if (e.target === dialog) dialog.close();
 	};
 
-	function btn(label, onClick, variant = "", iconName = null, titleText = "") {
-		const node = h(
-			"button",
-			{
-				type: "button",
-				class: `cp-btn ${variant}`.trim(),
-				title: titleText || label,
-				"aria-label": titleText || label,
-				onclick: runSafe(async event => {
-					if (node.disabled) return;
-					node.disabled = true;
-					try {
-						await onClick(event);
-					} finally {
-						node.disabled = false;
-					}
-				}),
-			},
-			iconName && glyph(iconName),
-			label,
-		);
-		return node;
+	layout.append(chatPane, inspector, dialog);
+	page.replaceChildren(layout);
+
+	function showNotice(msg, ms = 3600) {
+		noticeEl.textContent = msg;
+		noticeEl.hidden = !msg;
+		if (ms > 0 && msg) {
+			setTimeout(() => {
+				if (noticeEl.textContent === msg) noticeEl.hidden = true;
+			}, ms);
+		}
+	}
+
+	function btn(label, onClick, variant = "", iconName = "") {
+		const el = h("button", { type: "button", class: `cp-btn ${variant}`.trim() });
+		if (iconName) el.append(glyph(iconName));
+		el.append(label);
+		el.onclick = async () => {
+			el.disabled = true;
+			try {
+				await onClick();
+			} catch (err) {
+				showNotice(err?.message || "Action failed.", 5000);
+			} finally {
+				el.disabled = false;
+			}
+		};
+		return el;
 	}
 
 	function syncUrl() {
@@ -132,221 +147,22 @@ export function mountCompanion(page, shell) {
 		layout.classList.toggle("inspector-closed", !inspectorOpen);
 		inspector.hidden = !inspectorOpen;
 		reopenBtn.hidden = inspectorOpen || Boolean(chatClient);
+		localStorage.setItem(INSPECTOR_PREF_KEY, inspectorOpen ? "1" : "0");
 		const nextLayout = {
 			multiple: inspectorOpen,
-			contextName: "Companion · Local Twin",
+			contextName: "Companion · Digital Twin",
 			drawer: shell.needsMenu ? shell.needsMenu() : false,
 		};
 		chatSurface.layout = nextLayout;
-		chatClient?.layout(nextLayout);
+		chatClient?.layout?.(nextLayout);
 	}
 
 	function toggleInspector(force) {
 		inspectorOpen = typeof force === "boolean" ? force : !inspectorOpen;
-		localStorage.setItem(INSPECTOR_PREF_KEY, inspectorOpen ? "1" : "0");
 		applySplitState();
 		if (inspectorOpen && !data) void loadOverview();
 	}
-
-	function prefillChat(promptText) {
-		const shadow = chatSurface.shadowRoot;
-		const textarea = shadow?.querySelector("textarea");
-		if (!textarea) {
-			setNotice("Companion chat is still connecting.", true);
-			return;
-		}
-		if (innerWidth <= 720) toggleInspector(false);
-		const prefix = textarea.value.trim() ? `${textarea.value.trimEnd()}\n\n` : "";
-		textarea.value = prefix + promptText;
-		textarea.dispatchEvent(new Event("input", { bubbles: true }));
-		textarea.focus();
-	}
-
-	function previewDoc(docPath) {
-		if (!chatClient?.openFile) {
-			setNotice("Connect the Companion Host to preview files.", true);
-			return;
-		}
-		chatClient.openFile(docPath);
-	}
-
-	function openDocEditor(docPath) {
-		return runSafe(async () => {
-			const doc = await request("doc", { path: docPath });
-			const textarea = h("textarea", {
-				class: "cp-editor-area",
-				rows: 16,
-				"aria-label": docPath,
-				value: doc.content,
-			});
-			const reasonInput = h("input", {
-				type: "text",
-				placeholder: `Updated ${docPath} from Companion Inspector`,
-				"aria-label": "Change reason",
-			});
-			const save = btn(
-				"Save",
-				async () => {
-					await request("saveDoc", {
-						path: docPath,
-						content: textarea.value,
-						reason: reasonInput.value.trim() || `Edited ${docPath} in Companion`,
-					});
-					dialog.close();
-					setNotice(`Saved ${docPath}.`);
-					await loadOverview();
-				},
-				"primary",
-				"check",
-			);
-			const cancel = btn("Cancel", () => dialog.close(), "quiet");
-			const head = h(
-				"header",
-				{ class: "cp-dlg-head" },
-				h("strong", null, `Edit ${docPath}`),
-				h("button", { type: "button", class: "cp-icon-btn", "aria-label": "Close dialog", onclick: () => dialog.close() }, "×"),
-			);
-			const body = h(
-				"div",
-				{ class: "cp-dlg-body" },
-				textarea,
-				h("label", { class: "cp-field" }, h("span", null, "Reason"), reasonInput),
-				h("div", { class: "cp-dlg-actions" }, cancel, save),
-			);
-			dialog.replaceChildren(head, body);
-			dialog.showModal();
-			textarea.focus();
-		})();
-	}
-
-	function closeChatStream() {
-		chatEvents?.close?.();
-		chatEvents = null;
-	}
-
-	function openChatStream(hostInfo) {
-		closeChatStream();
-		if (!hostInfo?.id || !visible) return;
-		chatEvents = openEventStream(`/api/projects/${hostInfo.id}/events?stream=message`, {
-			events: ["changed", "notice", "speed", "delta", "model-error", "tool"],
-			onEvent: (type, event) => {
-				chatClient?.event(type, event.data);
-				if (type === "tool") {
-					try {
-						const payload = JSON.parse(event.data);
-						if (payload?.phase === "completed" && /^twin_/.test(payload?.tool || "")) {
-							clearTimeout(toolRefreshTimer);
-							toolRefreshTimer = setTimeout(() => {
-								if (visible) void loadOverview();
-							}, 400);
-						}
-					} catch {}
-				}
-			},
-			onOpen: () => chatClient?.event("changed", "{}"),
-		});
-	}
-
-	async function ensureChatHost() {
-		if (chatClient && chatHost) {
-			if (!chatEvents) openChatStream(chatHost);
-			applySplitState();
-			return;
-		}
-		if (chatPromise) return await chatPromise;
-		chatPromise = (async () => {
-			chatSurface.replaceChildren(h("div", { class: "cp-connecting" }, "Starting Companion Host…"));
-			const hostInfo = await api("/api/companion/host", {});
-			if (!visible && page.hidden) return;
-			chatHost = hostInfo;
-			chatSurface.replaceChildren();
-			chatClient = mountConversation(chatSurface, {
-				workspace: hostInfo,
-				actorId: "leader",
-				paneId: "companion",
-				actorLabel: id => id,
-				poller: shell.poller,
-				canReveal: shell.canReveal !== false,
-				notifyShell(action) {
-					if (action === "menu") {
-						shell.menu();
-						applySplitState();
-					} else if (action === "split") {
-						toggleInspector();
-					} else if (action === "focus") {
-						// Companion stays focused inside its own view.
-					}
-				},
-			});
-			applySplitState();
-			openChatStream(hostInfo);
-		})()
-			.catch(error => {
-				chatClient = null;
-				chatHost = null;
-				const retry = btn("Retry connection", () => ensureChatHost(), "primary", "refresh");
-				chatSurface.replaceChildren(
-					h(
-						"div",
-						{ class: "cp-error-state" },
-						h("strong", null, "Unable to connect Companion Host"),
-						h("p", null, error instanceof Error ? error.message : String(error)),
-						retry,
-					),
-				);
-			})
-			.finally(() => {
-				chatPromise = null;
-			});
-		return await chatPromise;
-	}
-
-	function watchJob(job) {
-		clearTimeout(pollTimer);
-		if (!job?.busy || !visible) return;
-		pollTimer = setTimeout(async () => {
-			if (!visible) return;
-			try {
-				const { job: next } = await request("job");
-				if (data) data.job = next;
-				if (next?.busy) {
-					renderInspector();
-					watchJob(next);
-				} else {
-					await loadOverview();
-					if (next?.cancelled) setNotice("Consolidation cancelled.");
-					else if (next?.error) setNotice(next.error, true);
-					else if (next?.result?.skipped) setNotice(`Consolidation skipped (${next.result.skipped}).`);
-					else setNotice("Consolidation finished.");
-				}
-			} catch (error) {
-				setNotice(error instanceof Error ? error.message : String(error), true);
-			}
-		}, 1500);
-	}
-
-	async function loadPulse() {
-		if (pulseLoading) return;
-		pulseLoading = true;
-		try {
-			pulse = await request("pulse");
-			if (activeTab === "inbox") renderInspector();
-		} catch (error) {
-			setNotice(error instanceof Error ? error.message : String(error), true);
-		} finally {
-			pulseLoading = false;
-		}
-	}
-
-	async function loadOverview() {
-		try {
-			data = await request("overview");
-			renderInspector();
-			if (data.job?.busy) watchJob(data.job);
-		} catch (error) {
-			setNotice(error instanceof Error ? error.message : String(error), true);
-		}
-	}
+	reopenBtn.onclick = () => toggleInspector(true);
 
 	function renderTabs() {
 		insTabs.replaceChildren(
@@ -355,303 +171,734 @@ export function mountCompanion(page, shell) {
 					"button",
 					{
 						type: "button",
+						class: `cp-ins-tab ${activeTab === key ? "active" : ""}`.trim(),
 						role: "tab",
-						class: "cp-ins-tab",
 						"aria-selected": String(activeTab === key),
 						onclick: () => {
 							activeTab = key;
+							insBody.scrollTop = 0;
 							syncUrl();
+							renderTabs();
 							renderInspector();
-							if (key === "inbox" && !pulse) void loadPulse();
+							if (key === "routines" && !pulse) void loadPulse();
 						},
 					},
 					label,
-					key === "inbox" && data?.core?.pending?.pendingCount > 0
-						? h("span", { class: "cp-badge warn" }, String(data.core.pending.pendingCount))
-						: null,
 				),
 			),
 		);
 	}
 
-	function renderMarkdownSnippet(markdown, maxHeightClass = "") {
-		const content = String(markdown || "").trim();
-		if (!content) return h("p", { class: "cp-muted" }, "Empty.");
-		return h("div", { class: `cp-md markdown ${maxHeightClass}`.trim() }, renderMarkdown(content, { showDiagrams: false }));
+	function openModal(title, bodyNodes, actions = []) {
+		dlgTitle.textContent = title;
+		dlgBody.replaceChildren(...(Array.isArray(bodyNodes) ? bodyNodes : [bodyNodes]));
+		dlgActions.replaceChildren(...actions);
+		if (!dialog.open) dialog.showModal();
 	}
 
-	function renderMemoryTab() {
-		const { core, changes = [] } = data;
-		const captureInput = h("input", {
-			type: "text",
-			placeholder: "Capture a research note, taste, or cross-project idea…",
-			"aria-label": "Quick capture",
-			value: noteDraft,
-			oninput: event => { noteDraft = event.target.value; },
+	async function promptInChat(text) {
+		const host = await ensureChatHost();
+		const composer = chatSurface.shadowRoot?.querySelector("textarea");
+		if (composer) {
+			composer.value = text;
+			composer.dispatchEvent(new Event("input", { bubbles: true }));
+			composer.focus();
+			composer.scrollIntoView({ block: "nearest" });
+			showNotice("Prompt staged in Digital Twin chat composer.", 2400);
+			return;
+		}
+		if (host?.id) {
+			await copyToClipboard(text).catch(() => {});
+			showNotice("Copied prompt to clipboard — paste into Companion chat.", 3000);
+		}
+	}
+
+	async function runSearch() {
+		const q = searchQuery.trim();
+		if (!q && !searchKind && !searchStatus) {
+			searchHits = null;
+			if (activeTab === "vault") renderInspector();
+			return;
+		}
+		const res = await request("search", {
+			query: q,
+			kinds: searchKind ? [searchKind] : undefined,
+			statuses: searchStatus ? [searchStatus] : undefined,
+			includeStale: true,
+			limit: 30,
 		});
-		const doCapture = async () => {
-			const text = captureInput.value.trim();
+		searchHits = res.hits || [];
+		if (activeTab === "vault") renderInspector();
+	}
+
+	async function loadOverview() {
+		data = await request("overview");
+		if (searchHits !== null) {
+			await runSearch().catch(() => {});
+		}
+		if (data.job?.busy) scheduleJobPoll();
+		renderInspector();
+	}
+
+	async function loadPulse() {
+		if (pulseLoading) return;
+		pulseLoading = true;
+		renderInspector();
+		try {
+			pulse = await request("pulse");
+		} finally {
+			pulseLoading = false;
+			renderInspector();
+		}
+	}
+
+	function scheduleJobPoll() {
+		clearTimeout(pollTimer);
+		if (!visible) return;
+		pollTimer = setTimeout(async () => {
+			try {
+				const res = await request("job");
+				if (data) data.job = res.job;
+				if (res.job?.busy) {
+					renderInspector();
+					scheduleJobPoll();
+				} else {
+					await loadOverview();
+					if (res.job?.error) showNotice(res.job.error, 6000);
+					else if (res.job) showNotice(`Finished ${res.job.kind}.`, 2600);
+				}
+			} catch {
+				// Retry only when refreshed manually.
+			}
+		}, 1500);
+	}
+
+	function closeChatStream() {
+		chatEvents?.close();
+		chatEvents = null;
+	}
+
+	function openChatStream(hostInfo) {
+		closeChatStream();
+		if (!hostInfo?.id || !visible) return;
+		chatEvents = openEventStream(`/api/projects/${hostInfo.id}/events?stream=message`, {
+			events: ["changed", "notice", "speed", "delta", "model-error", "tool"],
+			onEvent(type, event) {
+				chatClient?.event?.(type, event.data);
+				if (type === "tool" || type === "changed") {
+					try {
+						const payload = type === "tool" ? JSON.parse(event.data) : null;
+						if (type === "changed" || (payload?.phase === "completed" && /^twin_/.test(payload?.tool || ""))) {
+							clearTimeout(toolRefreshTimer);
+							toolRefreshTimer = setTimeout(() => {
+								if (visible) void loadOverview();
+							}, 450);
+						}
+					} catch {}
+				}
+			},
+			onOpen() {
+				chatClient?.event?.("changed", "{}");
+			},
+		});
+	}
+
+	async function reconnectChatHost(expectedInstance) {
+		const res = await api("/api/companion/host", {
+			reconnect: true,
+			instance: expectedInstance,
+		});
+		if (!res?.connected) throw new Error("Companion Host is still reconnecting.");
+		chatHost = res;
+		if (!chatClient) await ensureChatHost();
+		else chatClient.syncInstance?.(res);
+		showNotice("Reconnected to Companion Host.", 2200);
+	}
+
+	async function ensureChatHost() {
+		if (chatClient && chatHost) {
+			if (!chatEvents) openChatStream(chatHost);
+			applySplitState();
+			return chatHost;
+		}
+		if (chatPromise) return chatPromise;
+		chatPromise = (async () => {
+			chatSurface.replaceChildren(
+				h("div", { class: "cp-connecting" }, glyph("refresh"), h("p", { class: "cp-muted" }, "Connecting Digital Twin Host…")),
+			);
+			try {
+				let host = await api("/api/companion/host", {});
+				if (!host.connected) {
+					host = await api("/api/companion/host", { reconnect: false });
+				}
+				chatHost = host;
+				chatSurface.replaceChildren();
+				chatClient = mountConversation(chatSurface, {
+					workspace: {
+						id: host.id,
+						cwd: host.cwd,
+						name: "Companion",
+						companion: true,
+						connected: host.connected,
+						instance: host.instance,
+					},
+					actorId: "leader",
+					paneId: "companion",
+					actorLabel: (id) => (id === "leader" ? "Digital Twin" : id),
+					canReveal: shell.canReveal !== false,
+					poller: shell.poller,
+					notifyShell(action) {
+						if (action === "home") shell.home?.();
+						else if (action === "menu") {
+							shell.menu?.();
+							applySplitState();
+						} else if (action === "split") toggleInspector();
+						else if (action === "reconnect") void reconnectChatHost(host.instance);
+					},
+				});
+				applySplitState();
+				openChatStream(host);
+				return host;
+			} catch (err) {
+				chatSurface.replaceChildren(
+					h(
+						"div",
+						{ class: "cp-error-state" },
+						h("strong", null, "Companion Host offline"),
+						h("p", { class: "cp-muted" }, err?.message || "Start the Companion Host from CLI or retry."),
+						btn("Retry connection", async () => {
+							chatPromise = null;
+							chatClient = null;
+							await ensureChatHost();
+						}, "primary"),
+					),
+				);
+				return null;
+			} finally {
+				chatPromise = null;
+			}
+		})();
+		return chatPromise;
+	}
+
+	async function openDocModal(docPath) {
+		const doc = await request("readDoc", { path: docPath });
+		let editing = false;
+		const isNote = /^notes\/[^/]+\.md$/i.test(docPath);
+		const isMind = docPath === "MIND.md";
+
+		const renderView = () => {
+			if (!editing) {
+				const mdWrap = h("div", { class: "cp-md markdown" });
+				mdWrap.replaceChildren(renderMarkdown(doc.content || "*Empty document*", { showDiagrams: false }));
+				const metaBar = doc.exists && isNote && doc.frontmatter
+					? h(
+						"div",
+						{ class: "cp-pills" },
+						h("span", { class: "cp-badge" }, doc.frontmatter.kind || "note"),
+						h("span", { class: `cp-badge ${doc.frontmatter.status === "refuted" ? "warn" : "ok"}` }, doc.frontmatter.status || "active"),
+						h("span", { class: "cp-badge" }, `conf ${Number(doc.frontmatter.confidence ?? 0.5).toFixed(2)}`),
+						doc.frontmatter.stale_flag ? h("span", { class: "cp-badge warn" }, "stale watch") : null,
+					)
+					: null;
+				const body = [metaBar, mdWrap].filter(Boolean);
+				const actions = [
+					btn("Edit", () => {
+						editing = true;
+						renderView();
+					}, "outline"),
+				];
+				if (isNote && doc.exists) {
+					actions.push(
+						btn("Archive note", async () => {
+							await request("deleteNote", { path: docPath, hard: false });
+							dialog.close();
+							showNotice(`Archived ${docPath}.`);
+							await loadOverview();
+						}, "quiet danger"),
+					);
+				}
+				openModal(doc.path || docPath, body, actions);
+				return;
+			}
+
+			const area = h("textarea", { class: "cp-editor-area", rows: 18 }, doc.content || "");
+			const warn = isMind
+				? h("p", { class: "cp-muted" }, "Direct edits here count as explicit user confirmation for MIND.md.")
+				: null;
+			openModal(
+				`Edit ${doc.path || docPath}`,
+				[warn, area].filter(Boolean),
+				[
+					btn("Cancel", () => {
+						editing = false;
+						renderView();
+					}, "quiet"),
+					btn("Save & Commit", async () => {
+						await request("writeDoc", {
+							path: doc.path || docPath,
+							content: area.value,
+							message: `Edit ${doc.path || docPath} via Web Vault`,
+						});
+						dialog.close();
+						showNotice(`Saved ${doc.path || docPath}.`);
+						await loadOverview();
+					}, "primary"),
+				],
+			);
+		};
+		renderView();
+	}
+
+	async function openDiffModal(commit) {
+		const res = await request("diff", { hash: commit.hash });
+		const pre = h("pre", { class: "cp-pre cp-diff-pre" }, res.diff || "(empty diff)");
+		openModal(
+			`${commit.shortHash} — ${commit.subject}`,
+			[h("p", { class: "cp-muted" }, `${commit.author || ""} · ${shortTime(commit.at)}`), pre],
+			[
+				btn("Revert commit", async () => {
+					await request("revert", { hash: commit.hash });
+					dialog.close();
+					showNotice(`Reverted ${commit.shortHash}.`);
+					await loadOverview();
+				}, "danger outline"),
+			],
+		);
+	}
+
+	function openDismissDialog(card) {
+		const categorySel = h(
+			"select",
+			{ class: "cp-scope-select" },
+			...["already_known", "false_analogy", "wrong_timing", "stale_premise", "low_value", "noise", "other"].map((c) =>
+				h("option", { value: c }, c),
+			),
+		);
+		const reasonInput = h("textarea", {
+			class: "cp-editor-area",
+			rows: 3,
+			placeholder: "Optional reason (saved into Taste Calibration so Future Dreamers avoid this)…",
+		});
+		openModal(
+			`Dismiss: ${card.title}`,
+			[
+				h("label", { class: "cp-field" }, h("span", null, "Calibration Category"), categorySel),
+				h("label", { class: "cp-field" }, h("span", null, "Reason"), reasonInput),
+			],
+			[
+				btn("Cancel", () => dialog.close(), "quiet"),
+				btn("Confirm Dismiss", async () => {
+					await request("resolveCard", {
+						id: card.id,
+						decision: "dismiss",
+						category: categorySel.value,
+						reason: reasonInput.value.trim() || undefined,
+					});
+					dialog.close();
+					showNotice("Dismissed & logged for taste calibration.");
+					await loadOverview();
+				}, "danger"),
+			],
+		);
+	}
+
+	// --- Tab 1: Inbox & Cards ---
+	function renderInboxTab() {
+		const settings = data.settings || {};
+		const incognitoUntil = settings.incognitoUntil || null;
+		const incognitoActive = incognitoUntil && Date.parse(incognitoUntil) > Date.now();
+		const cards = data.cards || [];
+		const signals = data.pendingSignals || [];
+		const calibration = data.tasteCalibration || [];
+		const activeJob = data.job;
+
+		// Quick Capture + Incognito bar
+		const noteBox = h("input", {
+			type: "text",
+			placeholder: "Capture thought, taste rule, or analogy (/twin)…",
+			value: noteDraft,
+			oninput: (e) => { noteDraft = e.target.value; },
+			onkeydown: (e) => {
+				if (e.key === "Enter" && noteDraft.trim()) void submitQuickSignal();
+			},
+		});
+		const submitQuickSignal = async () => {
+			const text = noteDraft.trim();
 			if (!text) return;
-			const res = await request("capture", { text, kind: "note" });
+			await request("capture", { text, kind: "user_thought", proposer: "user", quote: text, highTension: true });
 			noteDraft = "";
-			captureInput.value = "";
-			setNotice(res.duplicate ? "Already captured in inbox." : "Captured into inbox for consolidation.");
+			noteBox.value = "";
+			showNotice("Signal captured into Digital Twin queue.");
 			await loadOverview();
 		};
-		captureInput.onkeydown = event => {
-			if (event.key === "Enter" && !event.isComposing) {
-				event.preventDefault();
-				void runSafe(doCapture)();
-			}
-		};
 
-		const stats = h(
+		const controlsRow = h(
 			"div",
-			{ class: "cp-stats" },
-			h("span", { class: "cp-stat" }, `Casebook · ${core.casebook.length}`),
-			h(
-				"span",
-				{ class: "cp-stat" },
-				`Claims · ${core.claims.open} open / ${core.claims.supported} supported / ${core.claims.refuted} refuted`,
+			{ class: "cp-item-actions" },
+			btn("Fast Dream (3m)", async () => {
+				const res = await request("runDream", {});
+				data.job = res.job;
+				renderInspector();
+				scheduleJobPoll();
+			}, "xs primary", "refresh"),
+			btn("Deep Synthesis (10m)", async () => {
+				const res = await request("synthesize", { routineId: "cross-project-patrol" });
+				data.job = res.job;
+				renderInspector();
+				scheduleJobPoll();
+			}, "xs outline"),
+			incognitoActive
+				? btn(`Resume (${shortTime(incognitoUntil)})`, async () => {
+					await request("setIncognito", { duration: "off" });
+					showNotice("Incognito paused off.");
+					await loadOverview();
+				}, "xs warn")
+				: btn("Mute 2h", async () => {
+					await request("setIncognito", { duration: "2h" });
+					showNotice("Incognito enabled for 2 hours.");
+					await loadOverview();
+				}, "xs quiet"),
+		);
+
+		const jobBanner = activeJob?.busy
+			? h(
+				"div",
+				{ class: "cp-card cp-running" },
+				h(
+					"div",
+					{ class: "cp-item-top" },
+					h("strong", null, `Running ${activeJob.kind}…`),
+					btn("Cancel", async () => {
+						await request("cancelJob", { id: activeJob.id });
+						await loadOverview();
+					}, "xs danger"),
+				),
+				h("small", { class: "cp-muted" }, `Started ${shortTime(activeJob.started)}`),
+			)
+			: null;
+
+		const captureSec = h(
+			"section",
+			{ class: "cp-section" },
+			h("div", { class: "cp-capture-row" }, noteBox, btn("Save", submitQuickSignal, "primary")),
+			controlsRow,
+			jobBanner,
+		);
+
+		// Action Cards
+		const cardsSec = h(
+			"section",
+			{ class: "cp-section" },
+			h("div", { class: "cp-section-head" }, h("h3", null, `Action Cards & Briefings (${cards.length})`)),
+			cards.length
+				? h(
+					"div",
+					{ class: "cp-list" },
+					...cards.map((card) => {
+						const needsApproval = card.status === "pending_approval" || ["mind_proposal", "leader_proposal", "stale_warning"].includes(card.kind);
+						return h(
+							"div",
+							{ class: `cp-item cp-briefing ${needsApproval ? "cp-approval-card" : ""}`.trim() },
+							h(
+								"div",
+								{ class: "cp-item-top" },
+								h("span", { class: `cp-badge ${needsApproval ? "warn" : "ok"}` }, `${card.kind} · ${card.status}`),
+								h("small", { class: "cp-muted" }, shortTime(card.at)),
+							),
+							h("strong", null, card.title),
+							h("p", { class: "cp-ev-text" }, card.summary),
+							card.suggestedDiagnostic
+								? h("p", { class: "cp-muted" }, `Diagnostic: ${card.suggestedDiagnostic}`)
+								: null,
+							card.projects?.length || card.originRefs?.length
+								? h(
+									"div",
+									{ class: "cp-pills" },
+									...(card.projects || []).map((p) => h("span", { class: "cp-tag" }, p)),
+									card.originRefs?.length ? h("span", { class: "cp-tag" }, `origins: ${card.originRefs.length}`) : null,
+								)
+								: null,
+							h(
+								"div",
+								{ class: "cp-item-actions" },
+								needsApproval
+									? btn("Approve", async () => {
+										await request("resolveCard", { id: card.id, decision: "approve" });
+										showNotice(`Approved: ${card.title}`);
+										await loadOverview();
+									}, "xs primary")
+									: btn("Acknowledge", async () => {
+										await request("resolveCard", { id: card.id, decision: "approve" });
+										await loadOverview();
+									}, "xs outline"),
+								card.kind === "leader_proposal"
+									? btn("Always allow", async () => {
+										await request("resolveCard", { id: card.id, decision: "always_allow_project" });
+										showNotice("Approved and enabled always_allow for Leader proposals.");
+										await loadOverview();
+									}, "xs outline")
+									: null,
+								btn("Discuss", () => promptInChat(`Let's discuss card "${card.title}" (${card.id}):\n${card.summary}`), "xs quiet"),
+								btn("Dismiss", () => openDismissDialog(card), "xs quiet"),
+							),
+						);
+					}),
+				)
+				: h("p", { class: "cp-muted" }, "Inbox clear — no pending Action Cards or proposals."),
+		);
+
+		// Pending Signals + Calibration
+		const signalsSec = h(
+			"details",
+			{ class: "cp-sub-details", open: signals.length > 0 && cards.length === 0 },
+			h("summary", null, `Pending Signals (${signals.length}) · Taste Calibration (${calibration.length})`),
+			signals.length
+				? h(
+					"div",
+					{ class: "cp-list" },
+					...signals.map((s) =>
+						h(
+							"div",
+							{ class: "cp-item compact" },
+							h(
+								"div",
+								{ class: "cp-item-top" },
+								h("span", { class: `cp-badge ${s.highTension ? "warn" : ""}` }, `${s.kind} · ${s.proposer}${s.highTension ? " · high" : ""}`),
+								h("small", { class: "cp-muted" }, shortTime(s.at)),
+							),
+							h("p", { class: "cp-ev-text" }, s.text),
+							s.pointer ? h("small", { class: "cp-muted cp-mono" }, s.pointer) : null,
+						),
+					),
+				)
+				: h("p", { class: "cp-muted" }, "No pending signals queued."),
+		);
+
+		insBody.replaceChildren(captureSec, cardsSec, signalsSec);
+	}
+
+	// --- Tab 2: Memory Vault ---
+	function renderVaultTab() {
+		const ov = data.overview || {};
+		const notes = searchHits !== null
+			? searchHits.filter((h) => h.docType === "note" || searchQuery.trim())
+			: (ov.notes || []);
+		const history = data.history || [];
+
+		const qInput = h("input", {
+			type: "search",
+			placeholder: "Search MIND, THREADS, notes (SQLite trigram FTS5)…",
+			value: searchQuery,
+			oninput: (e) => {
+				searchQuery = e.target.value;
+				clearTimeout(searchTimer);
+				searchTimer = setTimeout(() => void runSearch(), 220);
+			},
+		});
+		const kindSel = h(
+			"select",
+			{
+				class: "cp-scope-select",
+				onchange: (e) => { searchKind = e.target.value; void runSearch(); },
+			},
+			h("option", { value: "", selected: !searchKind }, "All kinds"),
+			...[
+				"structure_mapping",
+				"failed_analogy",
+				"confounder_pattern",
+				"diagnostic_recipe",
+				"domain_bridge",
+				"structural_motif",
+				"cross_project_transfer",
+			].map((k) => h("option", { value: k, selected: searchKind === k }, k)),
+		);
+		const statusSel = h(
+			"select",
+			{
+				class: "cp-scope-select",
+				onchange: (e) => { searchStatus = e.target.value; void runSearch(); },
+			},
+			h("option", { value: "", selected: !searchStatus }, "Active / All"),
+			...["spark", "mapped", "diagnostic", "validated", "refuted", "superseded"].map((s) =>
+				h("option", { value: s, selected: searchStatus === s }, s),
 			),
 		);
 
-		const docCard = (titleText, docPath, markdown, openDefault = false) =>
+		const coreCards = h(
+			"div",
+			{ class: "cp-grid-2" },
 			h(
-				"details",
-				{ class: "cp-card", open: openDefault },
-				h(
-					"summary",
-					{ class: "cp-card-head" },
-					h("strong", null, titleText),
-					h("small", null, docPath),
-					h(
-						"span",
-						{ class: "cp-card-actions", onclick: e => e.stopPropagation() },
-						btn("Preview", () => previewDoc(docPath), "xs quiet"),
-						btn("Edit", () => openDocEditor(docPath), "xs outline"),
-					),
-				),
-				renderMarkdownSnippet(markdown),
-			);
-
-		const caseList = h(
-			"section",
-			{ class: "cp-section" },
-			h("div", { class: "cp-section-head" }, h("h3", null, "Casebook")),
-			core.casebook.length
-				? h(
-						"div",
-						{ class: "cp-list" },
-						...core.casebook.map(item =>
-							h(
-								"div",
-								{ class: "cp-item" },
-								h(
-									"div",
-									{ class: "cp-item-top" },
-									h("strong", null, item.title),
-									h("span", { class: `cp-badge ${item.status === "refuted" ? "err" : item.status === "validated" ? "ok" : ""}` }, item.status),
-								),
-								item.oneLine ? h("p", { class: "cp-muted" }, item.oneLine) : null,
-								h(
-									"div",
-									{ class: "cp-item-actions" },
-									btn("Preview", () => previewDoc(`CASEBOOK/${item.slug}.md`), "xs quiet"),
-									btn(
-										"Discuss",
-										() => prefillChat(`Let's examine CASEBOOK/${item.slug}.md ("${item.title}") and see how its structure applies to my current work.`),
-										"xs outline",
-									),
-								),
-							),
-						),
-					)
-				: h("p", { class: "cp-muted" }, "No Casebook entries yet. Consolidate ideas or ask Companion to create one."),
+				"div",
+				{ class: "cp-card cp-clickable", onclick: () => void openDocModal("MIND.md") },
+				h("div", { class: "cp-item-top" }, h("strong", null, "MIND.md"), h("span", { class: "cp-badge ok" }, "Approval-guarded")),
+				h("p", { class: "cp-muted cp-note-preview" }, ov.mindPreview || "Core cognitive identity, abstractions & guardrails."),
+			),
+			h(
+				"div",
+				{ class: "cp-card cp-clickable", onclick: () => void openDocModal("THREADS.md") },
+				h("div", { class: "cp-item-top" }, h("strong", null, "THREADS.md"), h("span", { class: "cp-badge" }, "Frontiers")),
+				h("p", { class: "cp-muted cp-note-preview" }, ov.threadsPreview || "Active cross-project hypotheses & tensions."),
+			),
 		);
 
-		const changeList = h(
-			"section",
-			{ class: "cp-section" },
-			h("div", { class: "cp-section-head" }, h("h3", null, "Recent Changes")),
-			changes.length
-				? h(
+		const noteItems = notes.length
+			? h(
+				"div",
+				{ class: "cp-list" },
+				...notes.map((n) => {
+					const docPath = n.path || `notes/${n.slug}.md`;
+					const status = n.status || n.frontmatter?.status || "active";
+					const conf = Number(n.confidence ?? n.frontmatter?.confidence ?? 0.5).toFixed(2);
+					const origins = n.distinctOrigins ?? n.originRefs?.length ?? 1;
+					const stale = Boolean(n.staleFlag || n.frontmatter?.stale_flag);
+					return h(
 						"div",
-						{ class: "cp-list" },
-						...changes.slice(0, 12).map(ch =>
-							h(
-								"div",
-								{ class: `cp-item ${ch.reverted ? "is-reverted" : ""}` },
-								h(
-									"div",
-									{ class: "cp-item-top" },
-									h("strong", null, ch.reason),
-									h("span", { class: "cp-badge" }, ch.holder || "system"),
-								),
-								h(
-									"small",
-									{ class: "cp-muted" },
-									[shortTime(ch.at), ch.files?.length ? ch.files.map(f => f.path).join(", ") : "no files"].join(" · "),
-								),
-								!ch.reverted
-									? h(
-											"div",
-											{ class: "cp-item-actions" },
-											btn(
-												"Revert",
-												async () => {
-													await request("revert", { changeId: ch.changeId });
-													setNotice(`Reverted ${ch.changeId}.`);
-													await loadOverview();
-												},
-												"xs quiet",
-											),
-										)
-									: h("small", { class: "cp-muted" }, "Reverted"),
-							),
+						{ class: "cp-item cp-clickable", onclick: () => void openDocModal(docPath) },
+						h(
+							"div",
+							{ class: "cp-item-top" },
+							h("strong", null, n.title || basenameOf(docPath)),
+							h("span", { class: `cp-badge ${status === "refuted" || stale ? "warn" : "ok"}` }, `${status}${stale ? " · STALE" : ""}`),
 						),
-					)
-				: h("p", { class: "cp-muted" }, "No consolidation changes recorded yet."),
+						h("small", { class: "cp-muted cp-mono" }, `${docPath} · conf=${conf} · origins=${origins}`),
+						n.preview ? h("p", { class: "cp-muted cp-note-preview" }, n.preview) : null,
+						(n.domains?.length || n.structuralMotifs?.length)
+							? h(
+								"div",
+								{ class: "cp-pills" },
+								...(n.domains || []).slice(0, 3).map((d) => h("span", { class: "cp-tag" }, d)),
+								...(n.structuralMotifs || []).slice(0, 3).map((m) => h("span", { class: "cp-tag" }, m)),
+							)
+							: null,
+					);
+				}),
+			)
+			: h("p", { class: "cp-muted" }, "No matching notes in Vault.");
+
+		const gitSec = h(
+			"details",
+			{ class: "cp-sub-details" },
+			h("summary", null, `Git Evolution History (${history.length})`),
+			history.length
+				? h(
+					"div",
+					{ class: "cp-list" },
+					...history.map((c) =>
+						h(
+							"div",
+							{ class: "cp-item compact cp-clickable", onclick: () => void openDiffModal(c) },
+							h("div", { class: "cp-item-top" }, h("strong", null, c.subject), h("small", { class: "cp-muted cp-mono" }, c.shortHash)),
+							h("small", { class: "cp-muted" }, shortTime(c.at)),
+						),
+					),
+				)
+				: h("p", { class: "cp-muted" }, "No commits yet."),
 		);
 
 		insBody.replaceChildren(
-			h("div", { class: "cp-capture-row" }, captureInput, btn("Capture", doCapture, "primary")),
-			stats,
-			docCard("Profile", "PROFILE.md", core.profile, true),
-			docCard("Open Threads", "THREADS.md", core.threads, false),
-			caseList,
-			changeList,
+			h("section", { class: "cp-section" }, h("div", { class: "cp-capture-row" }, qInput), h("div", { class: "cp-filter-row" }, kindSel, statusSel)),
+			coreCards,
+			h("section", { class: "cp-section" }, h("div", { class: "cp-section-head" }, h("h3", null, `Vault Notes (${notes.length})`)), noteItems),
+			gitSec,
 		);
 	}
 
-	function renderInboxTab() {
-		const { core, pendingEvents = [], workspaces = {}, job } = data;
-		const count = core.pending?.pendingCount ?? 0;
-		const leaseText = core.pending?.lease
-			? `Leased by ${core.pending.lease.holder}`
-			: "Idle";
+	// --- Tab 3: Routines & Scope ---
+	function renderRoutinesTab() {
+		const routines = data.routines || [];
+		const logs = data.schedulerLogs || [];
+		const ws = data.workspaces || { registered: [], discovered: [], modes: {} };
+		const registered = ws.registered || [];
+		const discovered = ws.discovered || [];
+		const allPaths = [...new Set([...registered, ...discovered])];
 
-		const queueCard = h(
-			"section",
-			{ class: "cp-card cp-queue-card" },
-			h(
-				"div",
-				{ class: "cp-item-top" },
-				h("strong", null, "Consolidation Queue"),
-				h("span", { class: `cp-badge ${count > 0 ? "warn" : "ok"}` }, count > 0 ? `${count} pending` : "Up to date"),
-			),
-			h(
-				"small",
-				{ class: "cp-muted" },
-				[
-					`Status: ${leaseText}`,
-					core.pending?.oldestAt ? `Oldest: ${shortTime(core.pending.oldestAt)}` : null,
-				]
-					.filter(Boolean)
-					.join(" · "),
-			),
-			h(
-				"div",
-				{ class: "cp-item-actions" },
-				job?.busy
-					? [
-							h("span", { class: "cp-running" }, "Consolidating…"),
-							btn("Stop", async () => { await request("cancel", { id: job.id }); }, "xs outline"),
-						]
-					: btn(
-							"Consolidate now",
-							async () => {
-								const model = chatClient?.getModelId?.() || undefined;
-								const res = await request("consolidate", model ? { preferredModel: model } : {});
-								data.job = res.job;
-								renderInspector();
-								watchJob(res.job);
-							},
-							"primary",
-							"play",
-						),
-			),
-			pendingEvents.length
-				? h(
-						"details",
-						{ class: "cp-sub-details" },
-						h("summary", null, `Pending events (${pendingEvents.length})`),
-						h(
-							"div",
-							{ class: "cp-list" },
-							...pendingEvents.map(ev =>
-								h(
-									"div",
-									{ class: "cp-item compact" },
-									h(
-										"div",
-										{ class: "cp-item-top" },
-										h("span", { class: "cp-badge" }, `${ev.kind} · ${ev.proposer}`),
-										h("small", { class: "cp-muted" }, shortTime(ev.at)),
-									),
-									h("p", { class: "cp-ev-text" }, ev.text),
-								),
-							),
-						),
-					)
-				: null,
-		);
-
-		const registered = workspaces.registered || [];
-		const discovered = workspaces.discovered || [];
-		const pulseByCwd = new Map();
+		const pulseByPath = new Map();
 		for (const p of pulse?.projects || []) {
-			if (p.workspaceRoot && !pulseByCwd.has(p.workspaceRoot)) {
-				pulseByCwd.set(p.workspaceRoot, { project: p, branch: p.branches?.[0] ?? null });
-			}
+			if (p.workspaceRoot) pulseByPath.set(p.workspaceRoot, { project: p, branch: p.branches?.[0] ?? null });
 			for (const b of p.branches || []) {
-				if (b.workspaceRoot) {
-					pulseByCwd.set(b.workspaceRoot, { project: p, branch: b });
-				}
+				if (b.workspaceRoot) pulseByPath.set(b.workspaceRoot, { project: p, branch: b });
 			}
 		}
+		const liveByPath = new Map((shell.workspaces?.() || []).map((w) => [w.cwd, w]));
 
-		const pathInput = h("input", {
+		const routinesSec = h(
+			"section",
+			{ class: "cp-section" },
+			h("div", { class: "cp-section-head" }, h("h3", null, `Scheduled Routines (${routines.length})`)),
+			h(
+				"div",
+				{ class: "cp-list" },
+				...routines.map((r) => {
+					const trigText = r.trigger?.cron
+						? `cron: ${r.trigger.cron}`
+						: r.trigger?.onEvent
+							? `event: ${r.trigger.onEvent}`
+							: r.trigger?.type || "manual";
+					const runInfo = r.runtime || {};
+					return h(
+						"div",
+						{ class: "cp-item" },
+						h(
+							"div",
+							{ class: "cp-item-top" },
+							h("strong", null, r.label || r.id),
+							h("span", { class: `cp-badge ${r.enabled ? "ok" : ""}` }, `Stage ${r.stage} · ${r.enabled ? "ON" : "OFF"}`),
+						),
+						h("small", { class: "cp-muted cp-mono" }, `${trigText}${runInfo.lastRunAt ? ` · last ${shortTime(runInfo.lastRunAt)} (${runInfo.lastStatus})` : ""}`),
+						r.description ? h("p", { class: "cp-ev-text" }, r.description) : null,
+						h(
+							"div",
+							{ class: "cp-item-actions" },
+							btn(r.enabled ? "Disable" : "Enable", async () => {
+								await request("toggleRoutine", { id: r.id, enabled: !r.enabled });
+								await loadOverview();
+							}, "xs outline"),
+							btn("Run now", async () => {
+								const res = await request(r.stage === 1 ? "runDream" : "runRoutine", { routineId: r.id });
+								data.job = res.job;
+								renderInspector();
+								scheduleJobPoll();
+							}, "xs primary"),
+						),
+					);
+				}),
+			),
+		);
+
+		const addInput = h("input", {
 			type: "text",
 			placeholder: "/absolute/path/to/project",
-			"aria-label": "Project directory path",
 			value: pathDraft,
-			oninput: event => { pathDraft = event.target.value; },
+			oninput: (e) => { pathDraft = e.target.value; },
 		});
-		const addProject = async targetPath => {
-			const clean = String(targetPath ?? pathInput.value).trim();
+		const addProject = async (dir) => {
+			const clean = String(dir ?? addInput.value).trim();
 			if (!clean) return;
 			await request("add", { path: clean });
 			pathDraft = "";
-			pathInput.value = "";
-			setNotice(`Added ${basenameOf(clean)}.`);
+			addInput.value = "";
+			showNotice(`Set scope=full for ${basenameOf(clean)}.`);
 			await loadOverview();
 			void loadPulse();
 		};
 
-		const liveByCwd = new Map((shell.workspaces?.() || []).map(w => [w.cwd, w]));
-
-		const portfolioSection = h(
+		const scopeSec = h(
 			"section",
 			{ class: "cp-section" },
 			h(
 				"div",
 				{ class: "cp-section-head" },
-				h("h3", null, `Portfolio Workspaces (${registered.length})`),
+				h("h3", null, `Project Scope (${allPaths.length})`),
 				h(
 					"div",
 					{ class: "cp-card-actions" },
-					discovered.some(p => !registered.includes(p))
-						? btn(
-								"Sync discovered",
-								async () => {
-									const res = await request("syncWorkspaces");
-									setNotice(res.added.length ? `Synced ${res.added.length} workspace(s).` : "All discovered workspaces are already registered.");
-									await loadOverview();
-									void loadPulse();
-								},
-								"xs outline",
-							)
+					discovered.some((d) => !registered.includes(d))
+						? btn("Sync discovered", async () => {
+							const res = await request("syncWorkspaces");
+							showNotice(res.added.length ? `Added ${res.added.length} discovered workspace(s).` : "Already synced.");
+							await loadOverview();
+						}, "xs outline")
 						: null,
 					btn("Refresh pulse", () => loadPulse(), "xs quiet"),
 				),
@@ -659,177 +906,234 @@ export function mountCompanion(page, shell) {
 			h(
 				"div",
 				{ class: "cp-capture-row" },
-				pathInput,
+				addInput,
 				shell.canPick
-					? btn(
-							"Browse",
-							async () => {
-								const picked = await api("/api/choose-folder", {});
-								if (picked?.path) {
-									pathInput.value = picked.path;
-									pathDraft = picked.path;
-								}
-							},
-							"outline",
-						)
+					? btn("Browse", async () => {
+						const picked = await api("/api/choose-folder", {});
+						if (picked?.path) {
+							addInput.value = picked.path;
+							pathDraft = picked.path;
+						}
+					}, "outline")
 					: null,
-				btn("Add", () => addProject(), "primary"),
+				btn("Add (Full)", () => addProject(), "primary"),
 			),
 			pulseLoading && !pulse ? h("p", { class: "cp-muted" }, "Loading portfolio pulse…") : null,
-			registered.length
+			allPaths.length
 				? h(
-						"div",
-						{ class: "cp-list" },
-						...registered.map(cwd => {
-							const pName = basenameOf(cwd);
-							const hit = pulseByCwd.get(cwd);
-							const info = hit?.project ?? null;
-							const branch = hit?.branch ?? null;
-							const displayTitle = info
-								? (branch?.branchName
-									&& branch.branchName !== info.projectName
-									&& branch.branchName !== "legacy"
-									&& branch.branchName !== "main"
-									? `${info.projectName} · ${branch.branchName}`
-									: info.projectName)
-								: pName;
-							const askTarget = info
-								? (branch?.branchName
-									&& branch.branchName !== "legacy"
-									? `"${info.projectName}" (branch "${branch.branchName}")`
-									: `"${info.projectName}"`)
-								: `"${pName}"`;
-							const liveProject = liveByCwd.get(cwd);
-							return h(
+					"div",
+					{ class: "cp-list" },
+					...allPaths.map((dir) => {
+						const entry = ws.modes?.[dir];
+						const mode = entry?.mode || (discovered.includes(dir) ? (data.settings?.scope?.defaultDiscoveredMode || "read_only") : "read_only");
+						const match = pulseByPath.get(dir);
+						const proj = match?.project;
+						const branch = match?.branch;
+						const live = liveByPath.get(dir);
+						const title = proj ? proj.projectName : basenameOf(dir);
+						const modeSel = h(
+							"select",
+							{
+								class: "cp-scope-select",
+								onchange: async (e) => {
+									await request("setScope", { path: dir, mode: e.target.value });
+									showNotice(`${title} -> ${e.target.value}`);
+									await loadOverview();
+								},
+							},
+							...["full", "read_only", "excluded"].map((m) =>
+								h("option", { value: m, selected: mode === m }, m),
+							),
+						);
+						return h(
+							"div",
+							{ class: "cp-item" },
+							h(
 								"div",
-								{ class: "cp-item" },
-								h(
-									"div",
-									{ class: "cp-item-top" },
-									h("strong", null, displayTitle),
-									liveProject ? h("span", { class: "cp-badge ok" }, "Online") : null,
-								),
-								h("small", { class: "cp-muted cp-mono" }, cwd),
-								branch?.currentQuestion
-									? h("p", { class: "cp-muted" }, branch.currentQuestion)
+								{ class: "cp-item-top" },
+								h("strong", null, title),
+								h("div", { class: "cp-pills" }, live ? h("span", { class: "cp-badge ok" }, "Online") : null, modeSel),
+							),
+							h("small", { class: "cp-muted cp-mono" }, dir),
+							branch?.currentQuestion ? h("p", { class: "cp-muted" }, branch.currentQuestion) : null,
+							h(
+								"div",
+								{ class: "cp-item-actions" },
+								live && shell.openProject ? btn("Open", () => shell.openProject(live), "xs outline") : null,
+								mode !== "excluded"
+									? btn("Ask Twin", () => promptInChat(`Please inspect project "${title}" (${dir}) about its frontier, bottlenecks, and cross-project parallels.`), "xs outline")
 									: null,
-								branch?.openBottlenecks?.length
-									? h("p", { class: "cp-bottleneck" }, `Bottleneck: ${branch.openBottlenecks[0]}`)
-									: null,
-								h(
-									"div",
-									{ class: "cp-item-actions" },
-									liveProject && shell.openProject
-										? btn("Open", () => shell.openProject(liveProject), "xs outline")
-										: null,
-									btn(
-										"Ask",
-										() => prefillChat(`Please consult project ${askTarget} about its current frontier and open bottlenecks.`),
-										"xs outline",
-									),
-									btn(
-										"Remove",
-										async () => {
-											await request("remove", { path: cwd });
-											setNotice(`Removed ${pName}.`);
-											await loadOverview();
-										},
-										"xs quiet",
-									),
-								),
-							);
-						}),
-					)
-				: h("p", { class: "cp-muted" }, "No portfolio workspaces registered yet."),
+								entry ? btn("Unregister", async () => {
+									await request("remove", { path: dir });
+									await loadOverview();
+								}, "xs quiet") : null,
+							),
+						);
+					}),
+				)
+				: h("p", { class: "cp-muted" }, "No projects registered or discovered yet."),
 		);
 
-		insBody.replaceChildren(queueCard, portfolioSection);
+		const logsSec = h(
+			"details",
+			{ class: "cp-sub-details" },
+			h("summary", null, `Recent Scheduler Runs (${logs.length})`),
+			logs.length
+				? h(
+					"div",
+					{ class: "cp-list" },
+					...logs.map((l) =>
+						h(
+							"div",
+							{ class: "cp-item compact" },
+							h("div", { class: "cp-item-top" }, h("strong", null, `Stage ${l.stage} · ${l.routineId || l.trigger}`), h("small", { class: "cp-muted" }, shortTime(l.at))),
+							h("small", { class: `cp-badge ${l.ok ? "ok" : "warn"}` }, `${l.ok ? "ok" : "error"} · ${l.durationMs ?? 0}ms`),
+							l.error ? h("p", { class: "cp-ev-text" }, l.error) : null,
+						),
+					),
+				)
+				: h("p", { class: "cp-muted" }, "No scheduler runs logged yet."),
+		);
+
+		insBody.replaceChildren(routinesSec, scopeSec, logsSec);
 	}
 
-	function renderDotsTab() {
+	// --- Tab 4: Settings & Dots ---
+	function renderSettingsTab() {
+		const s = data.settings || {};
+		const budgets = s.compute?.budgets || {};
+		const approvals = s.initiative?.approvals || {};
+		const recall = s.recall || {};
 		const dots = data.dots || {};
-		const mcpJson = JSON.stringify(dots.config || {}, null, 2);
 
-		const copyRow = (label, hintText, text) =>
+		const s1Sec = h("input", { type: "number", min: 30, max: 900, value: budgets.stage1TimeoutSec ?? 180 });
+		const s2Sec = h("input", { type: "number", min: 60, max: 1800, value: budgets.stage2TimeBudgetSec ?? 600 });
+		const s2Steps = h("input", { type: "number", min: 4, max: 50, value: budgets.stage2MaxSteps ?? 20 });
+		const s2Cap = h("input", { type: "number", min: 1, max: 100, value: budgets.dailyStage2Cap ?? 8 });
+		const cooldown = h("input", { type: "number", min: 1, max: 1440, value: budgets.cooldownMinutes ?? 20 });
+		const maxCards = h("input", { type: "number", min: 1, max: 30, value: s.initiative?.maxCardsPerDay ?? 5 });
+
+		const ambientSel = h(
+			"select",
+			{ class: "cp-scope-select" },
+			...["off", "compact", "standard"].map((v) =>
+				h("option", { value: v, selected: (recall.leaderAmbientLevel || "compact") === v }, v),
+			),
+		);
+		const leaderPropSel = h(
+			"select",
+			{ class: "cp-scope-select" },
+			...["always_ask", "always_allow"].map((v) =>
+				h("option", { value: v, selected: (approvals.leaderProposals || "always_ask") === v }, v),
+			),
+		);
+
+		const saveSettings = async () => {
+			await request("updateSettings", {
+				patch: {
+					compute: {
+						budgets: {
+							stage1TimeoutSec: Number(s1Sec.value) || 180,
+							stage2TimeBudgetSec: Number(s2Sec.value) || 600,
+							stage2MaxSteps: Number(s2Steps.value) || 20,
+							dailyStage2Cap: Number(s2Cap.value) || 8,
+							cooldownMinutes: Number(cooldown.value) || 20,
+						},
+					},
+					recall: { leaderAmbientLevel: ambientSel.value },
+					initiative: {
+						maxCardsPerDay: Number(maxCards.value) || 5,
+						approvals: { leaderProposals: leaderPropSel.value },
+					},
+				},
+			});
+			showNotice("Saved Twin settings.");
+			await loadOverview();
+		};
+
+		const settingsCard = h(
+			"section",
+			{ class: "cp-card" },
+			h("div", { class: "cp-section-head" }, h("strong", null, "Compute, Recall & Approval Policies")),
+			h(
+				"div",
+				{ class: "cp-grid-2" },
+				h("label", { class: "cp-field" }, h("span", null, "Stage 1 Timeout (s)"), s1Sec),
+				h("label", { class: "cp-field" }, h("span", null, "Stage 2 Budget (s)"), s2Sec),
+				h("label", { class: "cp-field" }, h("span", null, "Stage 2 Max Steps"), s2Steps),
+				h("label", { class: "cp-field" }, h("span", null, "Daily Stage 2 Cap"), s2Cap),
+				h("label", { class: "cp-field" }, h("span", null, "Cooldown (min)"), cooldown),
+				h("label", { class: "cp-field" }, h("span", null, "Max Cards / Day"), maxCards),
+				h("label", { class: "cp-field" }, h("span", null, "Leader Ambient Recall"), ambientSel),
+				h("label", { class: "cp-field" }, h("span", null, "Leader Proposals Gate"), leaderPropSel),
+			),
+			h(
+				"div",
+				{ class: "cp-item-actions" },
+				btn("Save Settings", saveSettings, "xs primary"),
+				btn("Rebuild SQLite Index", async () => {
+					const res = await request("rebuildIndex");
+					showNotice(`Rebuilt SQLite index (${res.indexedCount ?? res.synced ?? 0} docs).`);
+					await loadOverview();
+				}, "xs outline"),
+			),
+		);
+
+		const mcpJson = JSON.stringify(dots.config || {}, null, 2);
+		const snippetCard = (title, desc, bodyText) =>
 			h(
 				"section",
 				{ class: "cp-card" },
 				h(
 					"div",
 					{ class: "cp-item-top" },
-					h("strong", null, label),
-					btn(
-						"Copy",
-						async () => {
-							const ok = await copyToClipboard(text || "");
-							if (!ok) throw new Error("Copy failed. Select and copy manually.");
-							setNotice(`Copied ${label}.`);
-						},
-						"xs outline",
-						"copy",
-					),
+					h("strong", null, title),
+					btn("Copy", async () => {
+						if (!(await copyToClipboard(bodyText || ""))) throw new Error("Copy failed.");
+						showNotice(`Copied ${title}.`);
+					}, "xs outline", "copy"),
 				),
-				h("small", { class: "cp-muted" }, hintText),
-				h(
-					"details",
-					{ class: "cp-sub-details" },
-					h("summary", null, "View text"),
-					h("pre", { class: "cp-pre" }, text || ""),
-				),
+				h("small", { class: "cp-muted" }, desc),
+				h("details", { class: "cp-sub-details" }, h("summary", null, "View text"), h("pre", { class: "cp-pre" }, bodyText || "")),
 			);
 
-		insBody.replaceChildren(
+		const dotsCard = h(
+			"section",
+			{ class: "cp-card" },
+			h("strong", null, "OpenAI Dots & External MCP"),
+			h("p", { class: "cp-muted" }, "15 symmetric MCP tools sharing your Git + SQLite Digital Twin Vault."),
 			h(
-				"section",
-				{ class: "cp-card" },
-				h("strong", null, "Connect OpenAI Dots"),
-				h(
-					"p",
-					{ class: "cp-muted" },
-					"Use dots as your primary proactive reasoning & consolidation surface while keeping Research Pi as the local memory layer.",
-				),
-				h(
-					"div",
-					{ class: "cp-item-actions" },
-					h(
-						"a",
-						{ class: "cp-btn primary", href: "/api/companion/plugin.zip", download: "research-pi-companion.zip" },
-						glyph("download"),
-						"Download Plugin (.zip)",
-					),
-					h(
-						"a",
-						{
-							class: "cp-btn outline",
-							href: "https://learn.chatgpt.com/docs/dots/computers-and-apps",
-							target: "_blank",
-							rel: "noopener noreferrer",
-						},
-						"Docs",
-						glyph("open"),
-					),
-				),
+				"div",
+				{ class: "cp-item-actions" },
+				h("a", { class: "cp-btn primary", href: "/api/companion/plugin.zip", download: "research-pi-companion.zip" }, glyph("download"), "Download Plugin (.zip)"),
+				h("a", { class: "cp-btn outline", href: "https://learn.chatgpt.com/docs/dots/computers-and-apps", target: "_blank", rel: "noopener noreferrer" }, "Docs", glyph("open")),
 			),
-			copyRow("Startup Prompt", "Paste into dots after importing the plugin or authorizing this computer.", dots.instruction),
-			copyRow("Heartbeat Prompt", "Schedule periodic inbox consolidation and high-signal alerts.", dots.followUp),
-			copyRow("MCP Config", "Local stdio MCP server configuration (no credentials included).", mcpJson),
+		);
+
+		insBody.replaceChildren(
+			settingsCard,
+			dotsCard,
+			snippetCard("Startup Prompt", "Paste into Dots after authorizing this computer.", dots.instruction),
+			snippetCard("Scheduled Routine Prompt", "Use for periodic Dream/Patrol consolidation.", dots.followUp),
+			snippetCard("MCP Config", "Stdio MCP configuration (no credentials stored inside).", mcpJson),
 		);
 	}
 
 	function renderInspector() {
 		renderTabs();
 		if (!data) {
-			insBody.replaceChildren(h("p", { class: "cp-muted" }, "Loading Companion memory…"));
+			insBody.replaceChildren(h("p", { class: "cp-muted" }, "Loading Digital Twin Vault…"));
 			return;
 		}
-		if (activeTab === "memory") renderMemoryTab();
-		else if (activeTab === "inbox") renderInboxTab();
-		else renderDotsTab();
+		if (activeTab === "inbox") renderInboxTab();
+		else if (activeTab === "vault") renderVaultTab();
+		else if (activeTab === "routines") renderRoutinesTab();
+		else renderSettingsTab();
 	}
 
 	refreshBtn.onclick = () => {
 		void loadOverview();
-		if (activeTab === "inbox") void loadPulse();
+		if (activeTab === "routines") void loadPulse();
 	};
 	closeBtn.onclick = () => toggleInspector(false);
 	applySplitState();
@@ -837,20 +1141,22 @@ export function mountCompanion(page, shell) {
 	return {
 		async show() {
 			visible = true;
-			const paramTab = new URLSearchParams(location.search).get("tab");
-			if (TABS.some(([key]) => key === paramTab)) activeTab = paramTab;
+			const rawTab = new URLSearchParams(location.search).get("tab");
+			const mapped = LEGACY_TAB_MAP[rawTab] || rawTab;
+			if (TABS.some(([key]) => key === mapped)) activeTab = mapped;
 			syncUrl();
 			applySplitState();
 			renderInspector();
 			const overviewTask = loadOverview();
 			const hostTask = ensureChatHost();
-			if (activeTab === "inbox" && !pulse) void loadPulse();
+			if (activeTab === "routines" && !pulse) void loadPulse();
 			await Promise.all([overviewTask, hostTask]);
 		},
 		hide() {
 			visible = false;
 			clearTimeout(pollTimer);
 			clearTimeout(toolRefreshTimer);
+			clearTimeout(searchTimer);
 			closeChatStream();
 			if (dialog.open) dialog.close();
 		},

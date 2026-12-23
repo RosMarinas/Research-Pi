@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { getGitSnapshot } from "../lib/codex-jobs.mjs";
-import { captureTwinEvent, resolveAutoCaptureTwinRoot } from "../lib/companion-twin.mjs";
+import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
+import { captureTwinSignal, evaluateTwinStaleness } from "../lib/companion-twin.mjs";
 import {
 	RESEARCH_LEADER_ACTOR_ID,
 	readRuntimeSnapshot,
@@ -67,17 +68,28 @@ export default function researchTransitionExtension(pi: ExtensionAPI) {
 			});
 			pi.appendEntry("research-transition", transition);
 			try {
-				const twinRoot = resolveAutoCaptureTwinRoot(HARNESS_ROOT, { cwd: runtime.workspaceRoot || ctx.cwd });
-				if (twinRoot) {
-					captureTwinEvent(twinRoot, {
+				const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: runtime.workspaceRoot || ctx.cwd });
+				if (policy?.canCapture) {
+					const signalText = `${transition.from ?? "previous route"} -> ${transition.to} (${transition.oldDisposition}): ${transition.reason}`;
+					await captureTwinSignal(policy.root, {
 						kind: "transition",
 						proposer: "leader",
 						source: "record_research_transition",
+						highTension: true,
 						projectKey: runtime.projectKey,
 						projectName: basename(runtime.workspaceRoot || ctx.cwd),
 						branchName: runtime.branchName ?? undefined,
+						workspaceRoot: runtime.workspaceRoot || ctx.cwd,
+						pointer: `transition:${runtime.projectKey}:${transition.id}`,
 						refs: [`transition:${runtime.projectKey}:${transition.id}`],
-						text: `${transition.from ?? "previous route"} -> ${transition.to} (${transition.oldDisposition}): ${transition.reason}`,
+						text: signalText,
+					});
+					await evaluateTwinStaleness(policy.root, {
+						eventKind: "transition",
+						projectKey: runtime.projectKey,
+						projectName: basename(runtime.workspaceRoot || ctx.cwd),
+						text: signalText,
+						ref: `transition:${runtime.projectKey}:${transition.id}`,
 					});
 				}
 			} catch {

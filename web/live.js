@@ -823,8 +823,8 @@ export function mountConversation(
     companion
       ? [
           ["compass", "Survey my active projects and surface shared bottlenecks or structural analogies"],
-          ["layers", "Review PROFILE.md, THREADS.md, and Casebook — what should we refine or test next?"],
-          ["refresh", "Check pending inbox events and consolidate high-signal research shifts"],
+          ["layers", "Review MIND.md, THREADS.md, and notes — what should we refine or test next?"],
+          ["refresh", "Run a Synthesis Patrol over pending signals and active projects"],
           ["message", "Consult a project Leader about its current frontier and open confounders"],
         ]
       : undefined,

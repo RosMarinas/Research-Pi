@@ -3,8 +3,15 @@ import { createCodemodeExtension, getMarkdownTheme, type ExtensionAPI, type Exte
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { basename, join } from "node:path";
 import { Type } from "typebox";
-import { maybeScheduleLocalConsolidation } from "../lib/companion-consolidate.mjs";
-import { captureFrontierChange, captureTwinEvent, isCompanionWorkspace, resolveAutoCaptureTwinRoot } from "../lib/companion-twin.mjs";
+import { buildCompanionStartupContext, buildLeaderAmbientRecall } from "../lib/companion-recall.mjs";
+import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
+import {
+	captureFrontierChange,
+	commitTwinWorkspaceIfDirty,
+	evaluateTwinStaleness,
+	isCompanionWorkspace,
+	recordEpisodeTapWatermark,
+} from "../lib/companion-twin.mjs";
 import {
 	getGitSnapshot,
 	HARNESS_ROOT,
@@ -162,8 +169,10 @@ const ANALYSIS_SAFE_TOOLS = new Set([
 	"ls",
 	"research_memory_search",
 	"research_memory_read",
-	"research_companion_brief",
-	"twin_capture",
+	"ask_research_twin",
+	"twin_signal",
+	"twin_search",
+	"project_inspect",
 	"research_portfolio_pulse",
 	"consult_project_leader",
 	"research_branch_history",
@@ -831,19 +840,20 @@ function projectViewReceipt(
 
 const COMPANION_HOST_PROMPT = [
 	"<research_pi_companion_host>",
-	"You are the Research Pi Personal Companion — the researcher's cross-project digital twin and long-term research collaborator.",
-	"Your working directory IS the local twin memory store: PROFILE.md, THREADS.md, CASEBOOK/, journal/, claims.jsonl, and inbox.jsonl.",
+	"You are the Research Pi Personal Companion — the researcher's cross-project Digital Twin and long-term research collaborator.",
+	"Your working directory IS the local Git-backed V4 Vault: MIND.md, THREADS.md, and notes/*.md (indexed by SQLite WAL + trigram FTS5, plus transient signals.jsonl, briefings.jsonl, routines.json, twin-settings.json).",
 	"",
 	"Tools & workflow:",
-	"- Pull twin memory on demand with twin_core, twin_search, and twin_case (treat CASEBOOK entries as the researcher's own abstraction examples, including failed analogies).",
-	"- Inspect live cross-project state with research_portfolio_pulse, consult_project_leader (read-only shadow Leader), and propose_to_project_leader (non-preemptive FYI mailbox note).",
-	"- Record notable user quotes with twin_capture (proposer='user' only for verbatim researcher words).",
-	"- Consolidate or edit PROFILE.md, THREADS.md, and CASEBOOK/ through twin_pending + twin_apply_edits so validation, claims.jsonl lineage, backups, and CHANGELOG.md stay intact.",
+	"- Start with twin_overview / twin_search to inspect MIND.md, THREADS.md, YAML+Markdown notes, Action Cards, routines, and settings; read full notes with twin_read_doc.",
+	"- Inspect live cross-project state with research_portfolio_pulse, verify real workspace files/evidence with project_inspect, consult shadow Leaders with consult_project_leader, and send non-preemptive proposals with propose_to_project_leader.",
+	"- Evolve THREADS.md and notes/*.md with twin_patch_doc / twin_write_doc (YAML frontmatter + distinct origin_refs required; Git auto-commit); archive/delete obsolete notes with twin_delete_note; inspect/diff/revert evolution with twin_history.",
+	"- MIND.md is guarded by approval policy: when acting autonomously, propose edits via twin_cards(action='create', kind='mind_proposal') with verbatim user quotes; edit MIND.md directly only when the researcher explicitly instructs you in chat.",
+	"- Manage routines via twin_routines, inspect/resolve Action Cards via twin_cards, adjust scope/budgets/incognito via twin_settings, and record high-tension thoughts via twin_signal.",
 	"",
 	"Thinking discipline:",
-	"- Use 5-step structure mapping when helpful: strip domain nouns -> isolate the discriminating constraint -> map to a cross-domain theory and name a key mismatch -> instantiate a discriminating check or leave as an open spark -> update abstractions when evidence changes.",
+	"- Use 5-step Gentner structure mapping when helpful: strip domain nouns -> isolate the discriminating constraint -> map to a cross-domain theory or prior experience and name at least one crucial mismatch -> instantiate a minimal discriminating check or leave as an open spark -> revise abstractions and preserve failed analogies.",
 	"- Weigh the 10 research lens tensions only when they change a question, prediction, or decision: First Principles vs heuristics; Systems vs local optimum; Bitter Lesson vs priors; Occam vs completeness; Control Theory vs open-loop; Information Theory (extrinsic info) vs semantic weighting; Dynamical Systems vs equilibrium; Optimization vs generalization; Causal Inference vs correlation; Scale Analysis vs local bounds.",
-	"- Respect the LDPC extrinsic information principle: repeated restatements share one source and never count as independent evidence; only distinct exp: records can support empirical claims.",
+	"- Respect the LDPC extrinsic information principle: repeated restatements share one source and never count as independent evidence.",
 	"- Reply naturally in the language the user writes in.",
 	"</research_pi_companion_host>",
 ].join("\n");
@@ -931,7 +941,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		process.env.RESEARCH_PI_INITIAL_SESSION_MODE === "analysis" ? "analysis" : undefined;
 	let lastUserPrompt = "";
 	let projectWorkThisRun = false;
-	let companionTwinToolThisRun = false;
 	const projectToolsThisRun = new Set<string>();
 	const toolExecutionInputs = new Map<string, Record<string, unknown>>();
 	const setSessionMode = (
@@ -1718,6 +1727,40 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		return card;
 	});
 
+	let ambientRecallCache: { key: string; text: string } | null = null;
+
+	const companionSystemBlock = (cwd: string) => {
+		try {
+			return `${COMPANION_HOST_PROMPT}\n\n${buildCompanionStartupContext(cwd)}`;
+		} catch {
+			return COMPANION_HOST_PROMPT;
+		}
+	};
+
+	const tapEpisodeWatermark = async (ctx: ExtensionContext, activeRt?: RuntimeContext) => {
+		try {
+			const sessionId = ctx?.sessionManager?.getSessionId?.();
+			const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+			if (!sessionId || !sessionFile) return;
+			const targetCwd = activeRt?.workspaceRoot || ctx.cwd;
+			const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: targetCwd });
+			if (!policy) return;
+			const isCompanion = Boolean(policy.isCompanion);
+			if (isCompanion ? !policy.canDream : !policy.canCapture) return;
+			await recordEpisodeTapWatermark(policy.root, {
+				sessionId,
+				sessionFile,
+				projectKey: activeRt?.projectKey,
+				projectName: basename(targetCwd),
+				branchName: activeRt?.branchName ?? undefined,
+				workspaceRoot: targetCwd,
+				isCompanion,
+			});
+		} catch {
+			// Episode watermark must never block agent lifecycle.
+		}
+	};
+
 	pi.on("session_start", async (event, ctx) => {
 		stopRuntimeMailboxWatch();
 		activeWorkstreamId = resolveSessionWorkstream(ctx.sessionManager.getBranch());
@@ -1852,11 +1895,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}
 		}
 		await refreshStatus(ctx);
-		try {
-			void maybeScheduleLocalConsolidation(resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT })).catch(() => {});
-		} catch {
-			// Local twin fallback scheduling must never disrupt session start.
-		}
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
@@ -1865,6 +1903,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		runtimeDockComponent = undefined;
 		const shutdownRuntime = runtime;
 		const shutdownSessionId = localSessionId ?? ctx?.sessionManager?.getSessionId?.();
+		await tapEpisodeWatermark(ctx, shutdownRuntime);
 		if (!shutdownRuntime || !shutdownSessionId) {
 			if (shutdownSessionId) await emitLeaderAttachmentChanged({ type: "detached", runtime: shutdownRuntime, sessionId: shutdownSessionId });
 			return;
@@ -1938,6 +1977,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		cancelPostSettleWake();
 		activeWorkstreamId = resolveSessionWorkstream(ctx.sessionManager.getBranch());
 		persistedProjectView = isProjectAwareSession() ? latestProjectViewReceipt(ctx.sessionManager.getBranch()) : undefined;
+		ambientRecallCache = null;
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -1947,7 +1987,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const forced = event.systemPromptOptions.forceSystemPrompt;
 		if (typeof forced === "string") {
 			if (isCompanion) {
-				event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${COMPANION_HOST_PROMPT}`;
+				event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${companionSystemBlock(ctx.cwd)}`;
 			} else if (usesLeaderDelegation()) {
 				event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${leaderDelegationPrompt(ctx)}`;
 			}
@@ -1983,7 +2023,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", async (_event, ctx) => {
 		cancelPostSettleWake();
 		projectWorkThisRun = false;
-		companionTwinToolThisRun = false;
 		projectToolsThisRun.clear();
 		if (isAnalysisSession()) return;
 		const activeRuntime = await getRuntime(ctx);
@@ -2049,26 +2088,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const activationId = activeActivationId;
 		try {
 			if (isCompanionWorkspace(ctx.cwd)) {
-				if (!companionTwinToolThisRun) {
-					const userText = lastUserPrompt.trim();
-					const assistantText = latestAssistantText(event.messages).trim();
-					if (userText) {
-						captureTwinEvent(ctx.cwd, {
-							kind: "chat",
-							proposer: "user",
-							source: "companion-host",
-							text: userText,
-						});
-					}
-					if (assistantText) {
-						captureTwinEvent(ctx.cwd, {
-							kind: "chat",
-							proposer: "model",
-							source: "companion-host",
-							text: assistantText,
-						});
-					}
-				}
+				await commitTwinWorkspaceIfDirty(ctx.cwd, "Update twin memory from Companion Host");
 			} else if (!isAnalysisSession() && projectWorkThisRun) {
 				const summary = latestAssistantText(event.messages);
 				if (summary) {
@@ -2111,12 +2131,28 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		} catch (error) {
 			if (ctx.hasUI) ctx.ui.notify(`Could not record ProjectView task handoff (retry failed): ${error instanceof Error ? error.message : String(error)}`, "warning");
 		} finally {
+			await tapEpisodeWatermark(ctx, runtime);
 			await settleRuntimeActorActivation(runtime, activationId, { reason: "agent end" });
 			activeActivationId = undefined;
 		}
 	});
 
-	pi.on("tool_call", (event) => {
+	pi.on("tool_call", (event, ctx) => {
+		if (ctx?.cwd && isCompanionWorkspace(ctx.cwd) && (event.toolName === "write" || event.toolName === "edit")) {
+			const inputObj = (event.input ?? {}) as Record<string, unknown>;
+			const target = String(inputObj.path ?? inputObj.file_path ?? "");
+			const clean = target.replace(/^\/+/, "");
+			if (
+				/^(MIND\.md|THREADS\.md|notes\/|twin-settings\.json|routines\.json|signals\.jsonl|briefings\.jsonl)/i.test(clean) ||
+				/(?:^|\/)(MIND\.md|THREADS\.md|notes\/[^/]+\.md|twin-settings\.json|routines\.json|signals\.jsonl|briefings\.jsonl)$/i.test(target)
+			) {
+				return {
+					block: true,
+					reason: "Companion Host cannot edit Vault files via raw write/edit. Use twin_patch_doc, twin_write_doc, twin_delete_note, twin_cards, twin_routines, or twin_settings.",
+					terminate: false,
+				};
+			}
+		}
 		const reason = analysisSessionToolBlockReason(
 			sessionInheritancePolicy,
 			event.toolName,
@@ -2137,9 +2173,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		// Refresh the inspectable live view; model-visible progress travels through
 		// ordinary tool results without rewriting the fixed project snapshot.
 		if (isAnalysisSession() && event.toolName === "bash") return;
-		if (event.toolName === "twin_capture" || event.toolName === "twin_apply_edits") {
-			companionTwinToolThisRun = true;
-		}
 		if (projectViewToolMutates(event.toolName, input)) {
 			projectViewDirty = true;
 			const codexStatus = event.toolName === "subagent" ? String(event.result?.details?.status ?? "") : "";
@@ -2230,10 +2263,29 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		if (isCompanionWorkspace(ctx.cwd)) {
 			return { messages: projectResearchContextMessages(messages) };
 		}
+		let snapshotContent = (await ensureProjectSnapshot(ctx)).content;
+		try {
+			const recallKey = `${activeRuntime.projectKey}:${snapshot.revision ?? 0}:${activeWorkstreamId ?? "main"}`;
+			if (!ambientRecallCache || ambientRecallCache.key !== recallKey) {
+				const paths = resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT });
+				const recallText = await buildLeaderAmbientRecall(paths, {
+					cwd: activeRuntime.workspaceRoot || ctx.cwd,
+					projectKey: activeRuntime.projectKey,
+					projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
+					state: latestProjectView?.state,
+				});
+				ambientRecallCache = { key: recallKey, text: recallText || "" };
+			}
+			if (ambientRecallCache.text) {
+				snapshotContent = `${snapshotContent}\n\n${ambientRecallCache.text}`;
+			}
+		} catch {
+			// Ambient recall must never block context assembly.
+		}
 		return {
 			messages: materializeProjectViewContext(
 				projectResearchContextMessages(messages),
-				(await ensureProjectSnapshot(ctx)).content,
+				snapshotContent,
 			),
 		};
 	});
@@ -2248,7 +2300,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			return {
 				messages: event.messages.with(index, {
 					...message,
-					sections: { ...message.sections, researchPiCompanionHost: COMPANION_HOST_PROMPT },
+					sections: { ...message.sections, researchPiCompanionHost: companionSystemBlock(ctx.cwd) },
 				}),
 			};
 		}
@@ -2334,26 +2386,30 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const { view } = await refreshProjectView(ctx);
 		persistedProjectView = projectViewReceipt(view, "leader");
 		pi.appendEntry(PROJECT_VIEW_KIND, persistedProjectView);
+		ambientRecallCache = null;
 		try {
-			const twinRoot = resolveAutoCaptureTwinRoot(HARNESS_ROOT, { cwd: activeRuntime.workspaceRoot || ctx.cwd });
-			if (twinRoot) {
-				captureFrontierChange(twinRoot, {
+			const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: activeRuntime.workspaceRoot || ctx.cwd });
+			if (policy?.canCapture) {
+				await captureFrontierChange(policy.root, {
 					projectKey: activeRuntime.projectKey,
 					branchId: activeRuntime.branchId,
 					projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
 					branchName: activeRuntime.branchName ?? undefined,
+					workspaceRoot: activeRuntime.workspaceRoot || ctx.cwd,
 					state: view.state,
+				});
+				await evaluateTwinStaleness(policy.root, {
+					eventKind: "frontier",
+					projectKey: activeRuntime.projectKey,
+					projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
+					text: `${view.state?.researchQuestion ?? ""} ${view.state?.currentClaim ?? ""} ${(view.state?.openBottlenecks ?? []).join(" ")}`,
+					ref: `frontier:${activeRuntime.projectKey}:${activeRuntime.branchId}`,
 				});
 			}
 		} catch {
 			// Twin capture must never break session compaction.
 		}
 		await refreshStatus(ctx);
-		try {
-			void maybeScheduleLocalConsolidation(resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT })).catch(() => {});
-		} catch {
-			// Local twin fallback scheduling must never disrupt session start.
-		}
 	});
 
 	pi.on("agent_settled", async (_event, ctx) => {

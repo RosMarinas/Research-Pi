@@ -1,254 +1,581 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
-import { createInterface } from "node:readline/promises";
-import { stdin, stdout } from "node:process";
-import { consolidateLocally } from "./companion-consolidate.mjs";
+import { readFileSync } from "node:fs";
+import { stdin as input, stdout as output } from "node:process";
+import readline from "node:readline/promises";
 import {
-	discoverPortfolioWorkspaces,
-	readPortfolioPulse,
-	readRecentPortfolioEvidence,
-	renderPortfolioRadar,
-} from "./companion-portfolio.mjs";
-import { consultProjectLeader, proposeToProjectLeader } from "./companion-consult.mjs";
-import { COMPANION_PROMPT } from "./companion-prompts.mjs";
-import { createCompletion, modelSettings } from "./companion-model.mjs";
-import {
-	applyTwinEdits,
-	captureTwinEvent,
-	claimPending,
+	ackSignalBatch,
+	captureTwinSignal,
+	cleanLegacyTwinDebris,
+	commitTwinWorkspaceIfDirty,
 	companionRoot,
+	deleteTwinNote,
+	dismissTwinBriefing,
 	ensureTwinFiles,
-	listTwinChanges,
-	loadJSON,
-	migrateLegacyTwinStore,
-	readCase,
-	readTwinCore,
-	revertTwinChange,
-	saveJSON,
-	searchTwin,
+	listTwinActionCards,
+	listTwinGitLog,
+	patchTwinDoc,
+	peekPendingSignals,
+	readSchedulerLogs,
+	readTasteCalibrationSummary,
+	readTwinCommitDiff,
+	readTwinDoc,
+	readTwinOverview,
+	resolveTwinActionCard,
+	revertTwinCommit,
+	writeTwinDoc,
 } from "./companion-twin.mjs";
-import { buildDotsPlugin, dotsGuide } from "../../web/dots-plugin.mjs";
+import {
+	readTwinSettings,
+	removeProjectScope,
+	setProjectScopeMode,
+	setTwinIncognito,
+	writeTwinSettings,
+} from "./companion-settings.mjs";
+import { rebuildTwinIndex, searchTwinIndex, syncTwinIndex } from "./companion-index.mjs";
+import { listTwinRoutines, toggleTwinRoutine, upsertTwinRoutine } from "./companion-routines.mjs";
+import { readPortfolioPulse, readRecentPortfolioEvidence } from "./companion-portfolio.mjs";
+import { consultProjectLeader, inspectPortfolioProject, proposeToProjectLeader } from "./companion-consult.mjs";
+import {
+	askResearchTwin,
+	createPersistentTwinChatSession,
+	runFastDreamerTurn,
+	runTwinChatTurn,
+	runTwinSynthesis,
+} from "./companion-agent.mjs";
+import { runCompanionMcpServer } from "./companion-mcp.mjs";
+import { renderDotsPluginHelp } from "../../web/dots-plugin.mjs";
 
-const INSTALL_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-
-const help = `个人科研助理 · pi companion
-核心命令（本地记忆层 + dots 接入）:
-  core | twin                  Read core twin memory (PROFILE, THREADS, CASEBOOK index, pending, claims).
-  search <query>               Search PROFILE, THREADS, CASEBOOK, recent journal, and claims.
-  case <slug>                  Read one complete CASEBOOK case.
-  capture [--proposer user|model] [--kind k] <text|stdin>
-                               Capture a raw event into inbox (default proposer: model).
-  note <idea>                  Capture a user note event into the twin inbox.
-  pending [--peek]             Inspect or claim pending inbox events (holder: cli).
-  apply                        Read applyTwinEdits payload JSON from stdin (holder: cli).
-  consolidate [--if-due] [--model provider/id] [--preferred-model provider/id] [--thinking low]
-                               Run local fallback consolidation for pending inbox events.
-  changes | revert <changeId>  Inspect or revert consolidation changes.
-  migrate-twin [--dry-run]     One-time migration from legacy twin-store.json into Markdown files.
-  dots [--zip <path>]          Print dots integration instructions/config, or export plugin ZIP.
-  pulse                        Read live portfolio pulse across workspaces.
-  recent                       Read recent deduplicated evidence across portfolio projects.
-  consult <project> [question...] [--branch <b>]
-                               Read-only shadow Leader consultation for a project.
-  propose <project> <title> [proposal...] [--branch <b>] [--diagnostic <d>]
-                               Send a structured research proposal to a project Leader.
-  mcp                          Personal stdio MCP server for dots and external clients.
-  add <workspace> ... | remove <workspace> ... | status
-  chat [question] [--consult <project>] [--branch <b>] [--no-capture]
-                               Fallback local discussion (captures user/model turns into inbox).`;
-
-const print = text => stdout.write(text + "\n");
-const pretty = value => print(JSON.stringify(value, null, 2));
-
-function argumentText(args) {
-	const text = (args.length ? args.join(" ") : !stdin.isTTY ? readFileSync(0, "utf8") : "").trim();
-	if (!text) throw new Error("Provide text or pipe it on stdin");
-	return text;
+function parseArgs(argv) {
+	const flags = {};
+	const positional = [];
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (!arg.startsWith("--")) {
+			positional.push(arg);
+			continue;
+		}
+		const key = arg.slice(2);
+		const eq = key.indexOf("=");
+		if (eq !== -1) {
+			flags[key.slice(0, eq)] = key.slice(eq + 1);
+			continue;
+		}
+		const next = argv[i + 1];
+		if (
+			["json", "fresh", "hard", "deep", "force", "enable", "disable", "always-allow", "all"].includes(key) ||
+			!next ||
+			next.startsWith("--")
+		) {
+			flags[key] = true;
+		} else {
+			flags[key] = next;
+			i++;
+		}
+	}
+	return { flags, positional };
 }
 
-async function chat(root, paths, options, args) {
-	const complete = createCompletion(paths);
-	const config = modelSettings(paths, options);
-	const ask = async text => {
-		ensureTwinFiles(root);
-		let twinCore = "";
-		let searchHits = [];
-		try {
-			const core = readTwinCore(root);
-			twinCore = [core.profile.trim(), core.threads.trim()].filter(Boolean).join("\n\n").slice(0, 4000);
-			searchHits = searchTwin(root, text, { limit: 4 });
-		} catch {}
-		let portfolioRadar = "";
-		try { portfolioRadar = renderPortfolioRadar(await readPortfolioPulse(paths), { maxChars: 1400 }); } catch {}
-		let consultedProject = null;
-		if (options.consult) {
-			consultedProject = await consultProjectLeader(paths, {
-				project: options.consult, branch: options.branch, question: text, settings: config,
-			});
-		}
-		const response = await complete({
-			systemPrompt: COMPANION_PROMPT + "\n把 twinCore、searchHits、portfolioRadar 和 consultedProject 视为参考材料，只有 question 是本轮请求。",
-			input: JSON.stringify({
-				twinCore,
-				searchHits,
-				portfolioRadar,
-				...(consultedProject ? { consultedProject } : {}),
-				question: text,
-			}),
-		}, config);
-		if (!options["no-capture"]) {
-			try {
-				captureTwinEvent(root, { kind: "chat", proposer: "user", source: "companion-chat", text });
-				captureTwinEvent(root, { kind: "chat", proposer: "model", source: "companion-chat", text: response.text });
-			} catch {}
-		}
-		print(response.text);
-	};
-	if (args.length || !stdin.isTTY) return ask(argumentText(args));
-	print("Pi · 个人科研助理   " + config.model + "   /exit 结束");
-	const rl = createInterface({ input: stdin, output: stdout });
-	rl.setPrompt("你 › ");
-	rl.prompt();
+function printOutput(data, asJson) {
+	if (asJson) {
+		process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+		return;
+	}
+	if (typeof data === "string") {
+		process.stdout.write(`${data}\n`);
+		return;
+	}
+	process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+}
+
+function companionUsage() {
+	return [
+		"Research Pi V4 Personal Digital Twin",
+		"",
+		"Usage:",
+		"  pi companion status [--json]",
+		"  pi companion overview [--json]",
+		"  pi companion search <query...> [--kind K] [--domain D] [--motif M] [--status S] [--limit N] [--json]",
+		"  pi companion doc <MIND.md|THREADS.md|notes/<slug>.md> [--json]",
+		"  pi companion patch <path> <opsJson> [--message M] [--base-sha256 S] [--json]",
+		"  pi companion write <path> [<content>|--file <localFile>] [--message M] [--json]",
+		"  pi companion delete-note <pathOrSlug> [--hard] [--superseded-by S] [--message M] [--json]",
+		"  pi companion signal <text...> [--kind K] [--proposer P] [--quote Q] [--project N] [--json]",
+		"  pi companion note <text...> [--json]",
+		"  pi companion signals [--json]",
+		"  pi companion dream [--deep] [--force] [--routine <id>] [--model M] [--json]",
+		"  pi companion synthesize [--routine <id>] [--model M] [--json]",
+		"  pi companion routines [list|enable <id>|disable <id>|upsert <json>] [--json]",
+		"  pi companion cards [list|approve <id>|dismiss <id>|discuss <id>|calibration] [--reason R] [--category C] [--always-allow] [--json]",
+		"  pi companion settings [get|patch <json>|rebuild-index] [--json]",
+		"  pi companion scope [list|set <workspace> <full|read_only|excluded>|remove <workspace>] [--json]",
+		"  pi companion mute [<duration>|off] [--json]",
+		"  pi companion history [log|diff <hash>|revert <hash>] [--limit N] [--json]",
+		"  pi companion rebuild-index [--json]",
+		"  pi companion logs [--limit N] [--json]",
+		"  pi companion ask <question...> --hypothesis <text> [--depth quick|deep] [--project P] [--json]",
+		"  pi companion pulse [--json]",
+		"  pi companion recent [--json]",
+		"  pi companion inspect <project> [--branch B] [--query Q] [--json]",
+		"  pi companion consult <project> <question...> [--branch B] [--timeout S] [--json]",
+		"  pi companion propose <project> <proposal...> [--branch B] [--kind K] [--json]",
+		"  pi companion chat [--fresh] [--model M] [--consult P] [message...]",
+		"  pi companion dots [--origin URL] [--json]",
+		"  pi companion mcp",
+	].join("\n");
+}
+
+async function runInteractiveChat(paths, flags) {
+	const session = await createPersistentTwinChatSession(paths, {
+		fresh: Boolean(flags.fresh),
+		model: typeof flags.model === "string" ? flags.model : undefined,
+		thinking: typeof flags.thinking === "string" ? flags.thinking : "high",
+	});
+	process.stdout.write(`Digital Twin persistent chat ready (${session.model}). Type 'exit' or Ctrl+D to quit.\n`);
+	const rl = readline.createInterface({ input, output });
 	try {
-		for await (const line of rl) {
-			if (line.trim() === "/exit") break;
-			if (line.trim()) await ask(line.trim());
-			rl.prompt();
+		while (true) {
+			const line = await rl.question("\ntwin> ");
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			if (trimmed === "exit" || trimmed === "quit" || trimmed === "/exit") break;
+			const reply = await session.send(trimmed);
+			process.stdout.write(`\n${reply}\n`);
 		}
-	} finally { rl.close(); }
+	} finally {
+		rl.close();
+		await session.dispose();
+	}
 }
 
-export async function runCompanion(paths, argv) {
-	const { values: options, positionals: [command, ...args] } = parseArgs({ args: argv, allowPositionals: true, options: {
-		"no-capture": { type: "boolean" },
-		help: { type: "boolean", short: "h" },
-		"if-due": { type: "boolean" },
-		"dry-run": { type: "boolean" },
-		peek: { type: "boolean" },
-		proposer: { type: "string" },
-		kind: { type: "string" },
-		zip: { type: "string" },
-		branch: { type: "string" },
-		diagnostic: { type: "string" },
-		consult: { type: "string" },
-		model: { type: "string" },
-		"preferred-model": { type: "string" },
-		thinking: { type: "string" },
-	} });
-	if (options.help || command === "help" || (!command && !stdin.isTTY)) return print(help);
+export async function runCompanion(paths, argv = []) {
+	const { flags, positional } = parseArgs(argv);
+	const asJson = Boolean(flags.json);
+	const cmd = positional[0] || "status";
+	const rest = positional.slice(1);
 	const root = companionRoot(paths);
-	const file = join(root, "workspaces.json");
-	const workspaces = loadJSON(file, []);
-	if (command === "mcp") return (await import("./companion-mcp.mjs")).serveCompanion(root, paths);
-	if (command === "core" || command === "twin") {
+
+	if (cmd === "help" || cmd === "--help" || cmd === "-h") {
+		printOutput(companionUsage(), false);
+		return;
+	}
+
+	if (cmd === "mcp") {
+		await runCompanionMcpServer({ workspaceRoot: paths.workspace ?? process.cwd() });
+		return;
+	}
+
+	if (cmd === "status") {
+		const cleanup = await cleanLegacyTwinDebris(root);
 		ensureTwinFiles(root);
-		return pretty(readTwinCore(root));
-	}
-	if (command === "search") {
-		return pretty(searchTwin(root, args.join(" ")));
-	}
-	if (command === "case") {
-		if (!args[0]) throw new Error("Specify a case slug");
-		return print(readCase(root, args[0]));
-	}
-	if (command === "pending") {
-		ensureTwinFiles(root);
-		return pretty(await claimPending(root, options.peek ? { peek: true } : { holder: "cli" }));
-	}
-	if (command === "apply") {
-		const payload = JSON.parse(argumentText(args));
-		return pretty(await applyTwinEdits(root, payload, { holder: "cli" }));
-	}
-	if (command === "consolidate") {
-		const settings = options.model || options["preferred-model"] || options.thinking
-			? modelSettings(paths, options)
-			: undefined;
-		return pretty(await consolidateLocally(paths, { ifDue: Boolean(options["if-due"]), settings }));
-	}
-	if (command === "changes") return pretty(listTwinChanges(root));
-	if (command === "revert") {
-		if (!args[0]) throw new Error("Specify a changeId to revert");
-		return pretty(await revertTwinChange(root, args[0]));
-	}
-	if (command === "migrate-twin") {
-		return pretty(await migrateLegacyTwinStore(root, { dryRun: Boolean(options["dry-run"]) }));
-	}
-	if (command === "dots") {
-		const install = paths.harnessRoot ?? INSTALL_ROOT;
-		const stateRoot = paths.stateRoot ?? dirname(dirname(root));
-		if (options.zip) {
-			const bytes = await buildDotsPlugin(install, stateRoot);
-			writeFileSync(resolve(options.zip), bytes);
-			return print(resolve(options.zip));
-		}
-		return pretty(dotsGuide(install, stateRoot));
-	}
-	if (command === "pulse") return pretty(await readPortfolioPulse(paths));
-	if (command === "recent") return pretty(await readRecentPortfolioEvidence(paths));
-	if (command === "consult") {
-		const [project, ...rest] = args;
-		if (!project) throw new Error("Specify a project name or workspace path");
-		const question = (rest.length ? rest.join(" ") : !stdin.isTTY ? readFileSync(0, "utf8") : "").trim();
-		const settings = modelSettings(paths, options);
-		return pretty(await consultProjectLeader(paths, { project, branch: options.branch, question, settings }));
-	}
-	if (command === "propose") {
-		const [project, title, ...rest] = args;
-		if (!project || !title) throw new Error("Usage: propose <project> <title> [proposal...]");
-		const proposal = (rest.length ? rest.join(" ") : !stdin.isTTY ? readFileSync(0, "utf8") : "").trim() || title;
-		return pretty(await proposeToProjectLeader(paths, {
-			project, branch: options.branch, title, proposal,
-			suggestedDiagnostic: options.diagnostic, fromProject: "companion",
-		}));
-	}
-	if (command === "capture") {
-		const text = argumentText(args);
-		const proposer = options.proposer === "user" ? "user" : "model";
-		const res = captureTwinEvent(root, {
-			kind: options.kind ?? "note",
-			proposer,
-			source: "cli",
-			text,
-		});
-		return print(res.id ?? (res.duplicate ? "duplicate" : "skipped"));
-	}
-	if (command === "note") {
-		const text = argumentText(args);
-		const res = captureTwinEvent(root, {
-			kind: "note",
-			proposer: "user",
-			source: "cli",
-			text,
-		});
-		return print(res.id ?? (res.duplicate ? "duplicate" : "skipped"));
-	}
-	if (command === "status") {
-		ensureTwinFiles(root);
-		const core = readTwinCore(root);
-		return pretty({
+		const indexSync = syncTwinIndex(root);
+		const overview = readTwinOverview(root);
+		const settings = readTwinSettings(root);
+		const pending = peekPendingSignals(root);
+		const out = {
 			root,
-			workspaces: discoverPortfolioWorkspaces(paths),
-			casebookCount: core.casebook.length,
-			claims: core.claims,
-			pending: core.pending,
-		});
-	}
-	if (command === "add" || command === "remove") {
-		if (!args.length) throw new Error("Specify one or more workspace directories");
-		const selected = new Set(workspaces);
-		for (const path of args) {
-			if (command === "remove") selected.delete(existsSync(path) ? realpathSync(path) : path);
-			else {
-				if (!statSync(path).isDirectory()) throw new Error("Expected a workspace directory");
-				selected.add(realpathSync(path));
-			}
+			cleanup,
+			indexSync,
+			notesCount: overview.notesCount,
+			openCardsCount: overview.openCardsCount,
+			pendingSignalsCount: pending.pendingCount,
+			routinesCount: overview.routines?.length ?? 0,
+			incognitoUntil: settings.incognitoUntil ?? null,
+			lastDreamAt: overview.synthesisState?.lastStage1At ?? null,
+			lastSynthesisAt: overview.synthesisState?.lastStage2At ?? null,
+		};
+		if (asJson) {
+			printOutput(out, true);
+			return;
 		}
-		mkdirSync(root, { recursive: true, mode: 0o700 });
-		saveJSON(file, [...selected]);
-		return pretty([...selected]);
+		process.stdout.write(
+			`Twin Vault: ${root}\n` +
+			`Notes indexed: ${out.notesCount} | Open cards: ${out.openCardsCount} | Pending signals: ${out.pendingSignalsCount}\n` +
+			`Routines: ${out.routinesCount} | Incognito: ${out.incognitoUntil || "off"}\n` +
+			`Last Stage1 Dream: ${out.lastDreamAt || "never"} | Last Stage2 Synthesis: ${out.lastSynthesisAt || "never"}\n`,
+		);
+		return;
 	}
-	if (!command || command === "chat") return chat(root, paths, options, args);
-	throw new Error(help);
+
+	ensureTwinFiles(root);
+
+	switch (cmd) {
+		case "overview": {
+			const overview = readTwinOverview(root);
+			printOutput(overview, asJson);
+			return;
+		}
+
+		case "search": {
+			const query = rest.join(" ").trim();
+			const hits = searchTwinIndex(root, {
+				query,
+				kind: typeof flags.kind === "string" ? flags.kind : undefined,
+				kinds: typeof flags.kind === "string" ? [flags.kind] : undefined,
+				statuses: typeof flags.status === "string" ? [flags.status] : undefined,
+				domain: typeof flags.domain === "string" ? flags.domain : undefined,
+				motif: typeof flags.motif === "string" ? flags.motif : undefined,
+				includeSuperseded: Boolean(flags.all),
+				limit: flags.limit ? Number(flags.limit) : 10,
+			});
+			printOutput({ query, hits }, asJson);
+			return;
+		}
+
+		case "doc": {
+			const docPath = rest[0] || "MIND.md";
+			printOutput(readTwinDoc(root, docPath), asJson);
+			return;
+		}
+
+		case "patch": {
+			const docPath = rest[0];
+			const opsRaw = rest[1] || flags.ops;
+			if (!docPath || !opsRaw) throw new Error("Usage: pi companion patch <path> <opsJson>");
+			const ops = JSON.parse(String(opsRaw));
+			const res = await patchTwinDoc(root, {
+				path: docPath,
+				baseSha256: typeof flags["base-sha256"] === "string" ? flags["base-sha256"] : undefined,
+				ops,
+				message: typeof flags.message === "string" ? flags.message : undefined,
+				author: "cli",
+				authorRole: "user",
+			});
+			await commitTwinWorkspaceIfDirty(root, flags.message || `CLI patch ${docPath}`);
+			printOutput(res, asJson);
+			return;
+		}
+
+		case "write": {
+			const docPath = rest[0];
+			if (!docPath) throw new Error("Usage: pi companion write <path> [<content>|--file <localFile>]");
+			const content = typeof flags.file === "string"
+				? readFileSync(flags.file, "utf8")
+				: rest.slice(1).join(" ");
+			if (!content) throw new Error("Provide content text or --file <path>.");
+			const res = await writeTwinDoc(root, docPath, content, {
+				message: typeof flags.message === "string" ? flags.message : undefined,
+				author: "cli",
+				authorRole: "user",
+			});
+			await commitTwinWorkspaceIfDirty(root, flags.message || `CLI write ${docPath}`);
+			printOutput(res, asJson);
+			return;
+		}
+
+		case "delete-note": {
+			const slugOrPath = rest[0];
+			if (!slugOrPath) throw new Error("Usage: pi companion delete-note <pathOrSlug> [--hard]");
+			const res = await deleteTwinNote(root, slugOrPath, {
+				hard: Boolean(flags.hard),
+				supersededBy: typeof flags["superseded-by"] === "string" ? flags["superseded-by"] : null,
+				message: typeof flags.message === "string" ? flags.message : undefined,
+				author: "cli",
+				authorRole: "user",
+			});
+			await commitTwinWorkspaceIfDirty(root, flags.message || `CLI delete/archive ${slugOrPath}`);
+			printOutput(res, asJson);
+			return;
+		}
+
+		case "signal":
+		case "note": {
+			const text = rest.join(" ").trim();
+			if (!text) throw new Error(`Usage: pi companion ${cmd} <text...>`);
+			const res = await captureTwinSignal(root, {
+				kind: typeof flags.kind === "string" ? flags.kind : "user_thought",
+				proposer: typeof flags.proposer === "string" ? flags.proposer : "user",
+				source: "cli",
+				text,
+				quote: typeof flags.quote === "string" ? flags.quote : text,
+				projectName: typeof flags.project === "string" ? flags.project : undefined,
+				highTension: true,
+			});
+			printOutput(res, asJson);
+			return;
+		}
+
+		case "signals": {
+			printOutput(peekPendingSignals(root, { limit: flags.limit ? Number(flags.limit) : 40 }), asJson);
+			return;
+		}
+
+		case "dream": {
+			if (flags.deep) {
+				const res = await runTwinSynthesis(paths, {
+					trigger: "manual-deep",
+					routineId: typeof flags.routine === "string" ? flags.routine : "cross-project-patrol",
+					model: typeof flags.model === "string" ? flags.model : undefined,
+					thinking: typeof flags.thinking === "string" ? flags.thinking : undefined,
+				});
+				printOutput(res, asJson);
+				return;
+			}
+			const stage1 = await runFastDreamerTurn(paths, {
+				trigger: "manual-dream",
+				forceAllEpisodes: Boolean(flags.force),
+				model: typeof flags.model === "string" ? flags.model : undefined,
+				thinking: typeof flags.thinking === "string" ? flags.thinking : undefined,
+			});
+			printOutput(stage1, asJson);
+			return;
+		}
+
+		case "synthesize": {
+			const res = await runTwinSynthesis(paths, {
+				trigger: "manual-synthesize",
+				routineId: typeof flags.routine === "string" ? flags.routine : "cross-project-patrol",
+				model: typeof flags.model === "string" ? flags.model : undefined,
+				thinking: typeof flags.thinking === "string" ? flags.thinking : undefined,
+			});
+			printOutput(res, asJson);
+			return;
+		}
+
+		case "routines": {
+			const sub = rest[0] || "list";
+			if (sub === "list") {
+				printOutput({ routines: listTwinRoutines(root) }, asJson);
+				return;
+			}
+			if (sub === "enable" || sub === "disable") {
+				const id = rest[1];
+				if (!id) throw new Error(`Usage: pi companion routines ${sub} <id>`);
+				printOutput({ routine: toggleTwinRoutine(root, id, sub === "enable") }, asJson);
+				return;
+			}
+			if (sub === "upsert") {
+				const rawSpec = rest[1];
+				if (!rawSpec) throw new Error("Usage: pi companion routines upsert '<json>'");
+				printOutput({ routine: upsertTwinRoutine(root, JSON.parse(rawSpec)) }, asJson);
+				return;
+			}
+			throw new Error(`Unknown routines action: ${sub}`);
+		}
+
+		case "cards": {
+			const sub = rest[0] || "list";
+			if (sub === "list") {
+				printOutput({
+					cards: listTwinActionCards(root, {
+						includeResolved: Boolean(flags.all),
+						limit: flags.limit ? Number(flags.limit) : 25,
+					}),
+				}, asJson);
+				return;
+			}
+			if (sub === "calibration") {
+				printOutput({ calibration: readTasteCalibrationSummary(root, { limit: flags.limit ? Number(flags.limit) : 20 }) }, asJson);
+				return;
+			}
+			if (sub === "approve" || sub === "dismiss" || sub === "discuss") {
+				const id = rest[1];
+				if (!id) throw new Error(`Usage: pi companion cards ${sub} <cardId>`);
+				const decision = sub === "approve"
+					? (flags["always-allow"] ? "always_allow_project" : "approve")
+					: sub;
+				const res = await resolveTwinActionCard(root, {
+					id,
+					decision,
+					reason: typeof flags.reason === "string" ? flags.reason : undefined,
+					category: typeof flags.category === "string" ? flags.category : undefined,
+					executeAction: async (payload, card) => {
+						if (payload?.type === "deliver_leader_proposal") {
+							const p = payload.params ?? {};
+							return await proposeToProjectLeader(paths, {
+								project: p.project,
+								branch: p.branch,
+								title: p.title || card?.title || "Cross-Project Twin Proposal",
+								proposal: p.proposal || card?.summary || "",
+								suggestedDiagnostic: p.suggestedDiagnostic || card?.suggestedDiagnostic,
+								abstractionId: p.abstractionId,
+								fromProject: p.fromProject || "twin",
+							});
+						}
+						return null;
+					},
+				});
+				await commitTwinWorkspaceIfDirty(root, `CLI resolve card ${id} (${decision})`);
+				printOutput(res, asJson);
+				return;
+			}
+			throw new Error(`Unknown cards action: ${sub}`);
+		}
+
+		case "settings": {
+			const sub = rest[0] || "get";
+			if (sub === "get") {
+				printOutput(readTwinSettings(root), asJson);
+				return;
+			}
+			if (sub === "patch") {
+				const raw = rest[1];
+				if (!raw) throw new Error("Usage: pi companion settings patch '<json>'");
+				printOutput(writeTwinSettings(root, JSON.parse(raw)), asJson);
+				return;
+			}
+			if (sub === "rebuild-index") {
+				printOutput(rebuildTwinIndex(root), asJson);
+				return;
+			}
+			throw new Error(`Unknown settings action: ${sub}`);
+		}
+
+		case "scope": {
+			const sub = rest[0] || "list";
+			if (sub === "list") {
+				printOutput(readTwinSettings(root).scope, asJson);
+				return;
+			}
+			if (sub === "set") {
+				const workspacePath = rest[1];
+				const mode = rest[2];
+				if (!workspacePath || !mode) throw new Error("Usage: pi companion scope set <workspace> <full|read_only|excluded>");
+				printOutput(setProjectScopeMode(root, workspacePath, mode), asJson);
+				return;
+			}
+			if (sub === "remove") {
+				const workspacePath = rest[1];
+				if (!workspacePath) throw new Error("Usage: pi companion scope remove <workspace>");
+				printOutput(removeProjectScope(root, workspacePath), asJson);
+				return;
+			}
+			throw new Error(`Unknown scope action: ${sub}`);
+		}
+
+		case "mute": {
+			const spec = rest[0] || "2h";
+			printOutput(setTwinIncognito(root, spec), asJson);
+			return;
+		}
+
+		case "history": {
+			const sub = rest[0] || "log";
+			if (sub === "log") {
+				printOutput({ commits: listTwinGitLog(root, { limit: flags.limit ? Number(flags.limit) : 20 }) }, asJson);
+				return;
+			}
+			if (sub === "diff") {
+				const hash = rest[1];
+				if (!hash) throw new Error("Usage: pi companion history diff <hash>");
+				printOutput({ hash, diff: readTwinCommitDiff(root, hash) }, asJson);
+				return;
+			}
+			if (sub === "revert") {
+				const hash = rest[1];
+				if (!hash) throw new Error("Usage: pi companion history revert <hash>");
+				printOutput(await revertTwinCommit(root, hash), asJson);
+				return;
+			}
+			throw new Error(`Unknown history action: ${sub}`);
+		}
+
+		case "rebuild-index": {
+			printOutput(rebuildTwinIndex(root), asJson);
+			return;
+		}
+
+		case "logs": {
+			printOutput({ logs: readSchedulerLogs(root, { limit: flags.limit ? Number(flags.limit) : 25 }) }, asJson);
+			return;
+		}
+
+		case "ask": {
+			const question = rest.join(" ").trim();
+			const hypothesis = typeof flags.hypothesis === "string" ? flags.hypothesis : "";
+			if (!question || !hypothesis) {
+				throw new Error("Usage: pi companion ask <question...> --hypothesis <preliminaryHypothesis> [--depth quick|deep]");
+			}
+			const res = await askResearchTwin(paths, {
+				callerCwd: typeof flags.project === "string" ? flags.project : paths.workspace,
+				question,
+				preliminaryHypothesis: hypothesis,
+				depth: flags.depth === "quick" ? "quick" : "deep",
+				model: typeof flags.model === "string" ? flags.model : undefined,
+			});
+			printOutput(res, asJson);
+			return;
+		}
+
+		case "pulse": {
+			printOutput(await readPortfolioPulse(paths), asJson);
+			return;
+		}
+
+		case "recent": {
+			printOutput(await readRecentPortfolioEvidence(paths), asJson);
+			return;
+		}
+
+		case "inspect": {
+			const project = rest[0];
+			if (!project) throw new Error("Usage: pi companion inspect <project>");
+			printOutput(
+				await inspectPortfolioProject(paths, {
+					project,
+					branch: typeof flags.branch === "string" ? flags.branch : undefined,
+					memoryQuery: typeof flags.query === "string" ? flags.query : undefined,
+				}),
+				asJson,
+			);
+			return;
+		}
+
+		case "consult": {
+			const project = rest[0];
+			const question = rest.slice(1).join(" ").trim();
+			if (!project || !question) throw new Error("Usage: pi companion consult <project> <question...>");
+			printOutput(
+				await consultProjectLeader(paths, {
+					project,
+					branch: typeof flags.branch === "string" ? flags.branch : undefined,
+					question,
+					timeoutSeconds: flags.timeout ? Number(flags.timeout) : undefined,
+				}),
+				asJson,
+			);
+			return;
+		}
+
+		case "propose": {
+			const project = rest[0];
+			const proposal = rest.slice(1).join(" ").trim();
+			if (!project || !proposal) throw new Error("Usage: pi companion propose <project> <proposal...> [--title T]");
+			printOutput(
+				await proposeToProjectLeader(paths, {
+					project,
+					branch: typeof flags.branch === "string" ? flags.branch : undefined,
+					title: typeof flags.title === "string" ? flags.title : proposal.slice(0, 80),
+					proposal,
+					suggestedDiagnostic: typeof flags.diagnostic === "string" ? flags.diagnostic : undefined,
+					fromProject: "companion-cli",
+				}),
+				asJson,
+			);
+			return;
+		}
+
+		case "chat": {
+			if (rest.length > 0) {
+				const res = await runTwinChatTurn(paths, {
+					message: rest.join(" "),
+					consult: typeof flags.consult === "string" ? flags.consult : undefined,
+					branch: typeof flags.branch === "string" ? flags.branch : undefined,
+					model: typeof flags.model === "string" ? flags.model : undefined,
+					thinking: typeof flags.thinking === "string" ? flags.thinking : "high",
+				});
+				printOutput(asJson ? res : res.text, asJson);
+				return;
+			}
+			await runInteractiveChat(paths, flags);
+			return;
+		}
+
+		case "dots": {
+			const origin = typeof flags.origin === "string" ? flags.origin : "http://127.0.0.1:8174";
+			printOutput(renderDotsPluginHelp(origin), asJson);
+			return;
+		}
+
+		default:
+			throw new Error(`Unknown companion command '${cmd}'. Run 'pi companion help'.`);
+	}
 }

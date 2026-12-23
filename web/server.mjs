@@ -1595,6 +1595,7 @@ let closing = false;
 async function shutdown(signalName) {
   if (closing) return;
   closing = true;
+  await companion.stopScheduler?.().catch(() => {});
   await bridges.closeAll().catch(() => {});
   if (tailnetServe) await tailnetServe.stop().catch(() => {});
   server.closeAllConnections?.();
@@ -1642,4 +1643,7 @@ await writeUiState(root, {
 });
 console.log(localOrigin);
 if (tailnet) console.log(tailnet.origin + "/#token=" + uiToken);
+if (process.env.RESEARCH_PI_DISABLE_AUTO_TWIN !== "1" && !process.env.NODE_TEST_CONTEXT) {
+  companion.startScheduler?.();
+}
 void projects().catch(() => {});

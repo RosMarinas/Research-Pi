@@ -102,8 +102,8 @@ flowchart LR
 | `pi web autostart enable` | 开启 macOS 登录自启（LaunchAgent） |
 | `/models` · `/config` | 配置 Leader 与各角色 subagent 的模型与思考强度 |
 | `/actors` · `/watch @actor` | 实时查看 subagent 活动与输出，或发送 `/steer` 调整方向 |
-| `/memory <query>` | 检索项目历史 Session 与实验记录 |
-| `pi companion` | [个人科研助理（本地记忆层 + Dots 接入）](docs/pi-basic-guide.md#个人科研助理本地记忆层--dots-接入)：本地 Markdown 孪生记忆核（`PROFILE.md`、`THREADS.md`、`CASEBOOK/`）、Web Hub 双栏 Companion 工作台、跨项目只读影子 Leader 会诊与 Dots stdio MCP 插件 |
+| `/memory <query>` · `/runtime-memory` | 检索项目历史 Session 与实验记录（`/runtime-memory` 查看 Host 内存与缓存限额） |
+| `pi companion` | [V4 个人科研数字孪生（Git Vault + SQLite FTS5 + Dots 对等接入）](docs/pi-basic-guide.md#个人科研数字孪生git-markdown-思维库--dots-对等接入)：`MIND.md`/`THREADS.md`/`notes/`、Stage 1 快速做梦（3m）+ Stage 2 深度综合例行任务（10m）、Action Cards 审批、Leader 环境召回与 15 工具 Dots stdio MCP |
 | `pi --analysis` · `/analysis send` | 开启独立只读讨论窗口，向主线投递分析与建议 |
 | `/boundary doctor` | 检查项目、Git、Python、沙箱与 Codex 环境 |
 

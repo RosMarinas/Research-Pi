@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
 	appendFileSync,
@@ -7,47 +8,143 @@ import {
 	readFileSync,
 	realpathSync,
 	renameSync,
+	rmSync,
 	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import {
+	computeEffectiveConfidence,
+	countDistinctOrigins,
+	findStaleWatchMatches,
+	isCardFingerprintSuppressed,
+	listIndexedNotes,
+	parseNoteFrontmatter,
+	rebuildTwinIndex,
+	recordFeedbackInIndex,
+	searchTwinIndex,
+	serializeNoteDocument,
+	syncTwinIndex,
+} from "./companion-index.mjs";
+import {
+	readTwinSettings,
+	resolveAutoCaptureTwinRoot,
+	resolveTwinProjectPolicy,
+	writeTwinSettings,
+} from "./companion-settings.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
-import { resolveResearchPiPaths } from "./runtime-paths.mjs";
 import { redactConversationText } from "./sensitive-text.mjs";
 
-// --- Constants & Limits ---
+export {
+	computeEffectiveConfidence,
+	countDistinctOrigins,
+	parseNoteFrontmatter,
+	rebuildTwinIndex,
+	resolveAutoCaptureTwinRoot,
+	resolveTwinProjectPolicy,
+	searchTwinIndex,
+	serializeNoteDocument,
+	syncTwinIndex,
+};
 
-export const PROFILE_MAX_CHARS = 4000;
-export const THREADS_MAX_CHARS = 8000;
-export const CASEBOOK_MAX_CHARS = 12000;
+// --- Constants ---
+
 const EVENT_TEXT_MAX_CHARS = 4000;
-const INBOX_DEDUP_WINDOW = 500;
-const JOURNAL_SEARCH_DAYS = 60;
+const SIGNAL_DEDUP_WINDOW = 300;
+const SIGNAL_ROTATE_THRESHOLD = 1500;
+const DIFF_MAX_BYTES = 32 * 1024;
 
 const VALID_KINDS = new Set([
-	"idea", "taste", "correction", "cross_project", "reading",
-	"note", "chat", "experiment", "transition", "frontier",
+	"user_thought",
+	"transition",
+	"experiment",
+	"validity_failure",
+	"frontier",
+	"transfer_outcome",
+	"note",
+	"idea",
+	"taste",
+	"correction",
+	"cross_project",
+	"reading",
+	"chat",
 ]);
+const HIGH_TENSION_KINDS = new Set(["transition", "validity_failure", "transfer_outcome"]);
 const VALID_PROPOSERS = new Set(["user", "model", "leader", "experiment"]);
-const VALID_CLAIM_STATUS = new Set(["open", "supported", "refuted", "superseded"]);
-const VALID_ACTIONS = new Set(["write", "append", "replace_section", "delete"]);
-const ALLOWED_PATH_RE = /^(PROFILE\.md|THREADS\.md|CASEBOOK\/[a-z0-9][a-z0-9-]{0,63}\.md)$/;
+const VALID_NOTE_STATUSES = new Set(["spark", "mapped", "diagnostic", "validated", "refuted", "superseded", "active", "tentative"]);
+const VALID_NOTE_KINDS = new Set([
+	"structure_mapping",
+	"failed_analogy",
+	"confounder_pattern",
+	"diagnostic_recipe",
+	"domain_bridge",
+	"note",
+	"structural_motif",
+	"cross_project_transfer",
+	"philosophy_principle",
+	"methodological_lesson",
+	"frontier_watch",
+]);
+const VALID_CARD_KINDS = new Set(["mind_proposal", "leader_proposal", "routine_suggestion", "stale_warning", "confounder", "insight"]);
+const VALID_DISMISS_CATEGORIES = new Set(["already_known", "false_analogy", "wrong_timing", "stale_premise", "low_value", "noise", "other"]);
+const BACKGROUND_MIND_BLOCKED_ROLES = new Set(["background", "dreamer", "stage1-dreamer", "synthesis", "synthesis-agent", "mcp-auto", "routine"]);
+
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const EVIDENCE_REF_RE = /^(exp|transition):/;
+const ALLOWED_DOC_RE = /^(MIND\.md|THREADS\.md|notes\/[a-z0-9][a-z0-9-]{0,63}\.md)$/;
+const NOTE_DOC_RE = /^notes\/([a-z0-9][a-z0-9-]{0,63})\.md$/;
+const GIT_HASH_RE = /^[0-9a-f]{7,40}$/i;
 
-const PROFILE_TEMPLATE = `# 研究者画像
+const GIT_COMMIT_ARGS = [
+	"-c", "user.name=Research Pi Twin",
+	"-c", "user.email=twin@research-pi.local",
+	"-c", "commit.gpgsign=false",
+];
 
-## 研究品味与原则
+const COMPANION_V4_GITIGNORE = `# Transient V4 runtime state (Git tracks MIND.md, THREADS.md, notes/, routines.json, skills/)
+.companion-root
+twin-settings.json
+twin-index-v4.sqlite*
+signals.jsonl
+signals-cursor.json
+signals-lease.json
+episode-cursors.json
+portfolio-fingerprints.json
+briefings.jsonl
+taste-calibration.jsonl
+routines-state.json
+synthesis-lease.json
+synthesis-state.json
+scheduler-leader.lock*
+scheduler-state.json
+scheduler-logs/
+archive/
+frontier-state.json
+.*lock*
+*.tmp
+.DS_Store
+`;
 
-## 常用思维透镜与张力
+const MIND_TEMPLATE = `# 研究思维与母问题
 
 ## 母问题
 
-## 近期关注
+## 核心研究品味与方法论原则
 
-## 纠正与禁忌
+## 明确禁令与反模式
+
+## 曾纠正的盲区
+`;
+
+const LEGACY_MIND_TEMPLATE = `# 研究思维与母问题
+
+## 母问题
+
+## 常用抽象切面与研究哲学张力
+
+## 研究习惯与决策偏好
+
+## 曾纠正的盲区
 `;
 
 const THREADS_TEMPLATE = `# 开放问题与火花
@@ -55,89 +152,30 @@ const THREADS_TEMPLATE = `# 开放问题与火花
 ## 进行中
 `;
 
-export const TWIN_APPLY_SCHEMA_TEXT = `applyTwinEdits payload JSON 结构：
-{
-  "batchId": "可选（整编已领取批次时必须原样带回）",
-  "reason": "必填，1..500 字，说明本次变更原因",
-  "edits": [
-    {
-      "path": "PROFILE.md | THREADS.md | CASEBOOK/<slug>.md（slug 仅允许小写字母、数字和连字符，最长 64）",
-      "action": "write | append | replace_section | delete（delete 仅限 CASEBOOK）",
-      "section": "replace_section 时必填，二级标题文字（不含 ## ）",
-      "content": "write/append/replace_section 时提供的 Markdown 正文"
-    }
-  ],
-  "claims": [
-    {
-      "op": "add",
-      "id": "可选",
-      "text": "论断表述",
-      "proposer": "user | model | leader | experiment",
-      "projects": ["可选"],
-      "evidence": ["可选，仅允许事件 refs 中已有的 exp:... 或 transition:..."],
-      "sourceEvents": ["必填，本次或历史 inbox 中已存在的事件 id"],
-      "restates": "可选，若只是复述已有论断，填写其 claim id（不新增独立来源）",
-      "status": "可选，open | supported | refuted | superseded（无 exp: 证据会被降级为 open）"
-    },
-    {
-      "op": "update",
-      "id": "已有 claim id",
-      "status": "可选，open | supported | refuted | superseded",
-      "evidence": ["可选，新增引用，必须出现在 inbox 事件 refs 中"],
-      "supersededBy": "可选"
-    }
-  ],
-  "journal": "可选，3..8 行今日认知演化日志"
-}`;
-
-export const TWIN_CONSOLIDATION_GUIDE = `你是研究者长期记忆的整编者。输入是一批原始事件、当前记忆核心和 payload 结构说明。你的输出是一次 applyTwinEdits 的 payload JSON。
-
-## 去噪
-- 去掉口语废话、错别字、寒暄和一次性执行细节。
-- 保留思想本身、适用边界，以及“为什么改变了原有看法”。
-
-## 归属铁律
-- 只有 proposer 为 user 的事件，才可以写成“研究者认为 / 偏好 / 提出”。
-- model 或 leader 提出的想法，只能记为 proposer:"model"（或 "leader"）的 claim，或写入 THREADS 并标注“模型提议”；**未经研究者明确认可，不得进入 PROFILE**。
-- 研究者的认可必须体现在某个 proposer:"user" 的事件里。
-
-## 外信息原则
-- 同一个想法被多次复述，必须用 restates 指向已有论断，不得伪装成新的独立来源。
-- claims.evidence 只能引用 inbox 事件 refs 中已有的 exp: 或 transition: 编号，绝不编造。
-- 没有独立 exp: 实验证据支撑时，不得将论断标为 supported（程序也会自动降级为 open）。
-
-## 各文件分工
-- **PROFILE.md**：稳定的品味、原则、母问题与纠正，很少改动；优先使用 replace_section；总长不超过约 2000 汉字。
-- **THREADS.md**：开放问题和火花，每条一行，格式：\`- [spark|open|resolved] 内容（项目，日期，claim:<id>）\`。
-- **CASEBOOK/<slug>.md**：**只有当一个抽象至少包含“去名词后的结构 + 对应的学科”时才建立**，并严格按下方模板撰写。
-- **journal**：当天发生了什么、哪些看法发生了变化，3 到 8 行。
-- **失败的类比必须保留**：状态写 refuted，并在“后来发生了什么”里写明失效原因，防止重复踩坑。
-
-## 案例模板（CASEBOOK/<slug>.md）
-\`\`\`markdown
-# <标题：一个问题>
-- 状态: spark|mapped|diagnostic|validated|refuted
-- 项目: ...
-- 更新: YYYY-MM-DD
-## 原始困惑
-## 去名词后的结构
-## 对应的学科与理论
-## 关键失配
-## 可判别的检验
-## 后来发生了什么
-## 来源
-- claim:<id>
-\`\`\`
-
-## 反伪统一
-- 只在抽象能带来新变量、新预测或新对照时才建立案例；否则留在 THREADS 作为火花，不要强行统一不同问题。
-
-## 输出要求
-- 只输出一个 JSON 对象，不要添加 Markdown 代码块外的多余文字。
-- 如果本批事件没有值得沉淀的长期内容，输出 \`{"batchId":"原样带回","reason":"无长期价值","edits":[],"claims":[]}\`，以便标记事件已处理。
-
-## 示例
-{"batchId":"batch-example","reason":"提炼跨项目信用分配火花","edits":[{"path":"THREADS.md","action":"append","content":"- [spark] 截断 BPTT 与跨窗口 RL 都面临延迟归因难题（KV_Holes/GPTPi，2026-12-21，claim:cl-credit-1）"}],"claims":[{"op":"add","id":"cl-credit-1","text":"有限展开窗口下的远期信用分配是 KV_Holes 与 GPTPi 的共同开放难点","proposer":"user","projects":["KV_Holes","GPTPi"],"sourceEvents":["ev-xxx"],"status":"open"}],"journal":"记录了 KV_Holes 与 GPTPi 关于延迟归因的跨项目联想。"}`;
+const LEGACY_DEBRIS_PATHS = [
+	"PROFILE.md",
+	"TWIN.md",
+	"CASEBOOK",
+	"CHANGELOG.md",
+	"changes.jsonl",
+	"claims.jsonl",
+	"history",
+	"inbox.jsonl",
+	"inbox-done.jsonl",
+	"inbox-lease.json",
+	"journal",
+	"journal.jsonl",
+	"local-attempt.json",
+	"twin-store.json",
+	"boards",
+	"evaluation",
+	"runs",
+	"tmp",
+	"patrol-config.json",
+	"workspaces.json",
+	"excluded-workspaces.json",
+	".migrated-from-twin-store",
+];
 
 // --- Low-level Helpers ---
 
@@ -158,7 +196,11 @@ function writeAtomic(filePath, content, mode = 0o600) {
 
 function readJson(filePath, fallback) {
 	if (!existsSync(filePath)) return fallback;
-	return JSON.parse(readFileSync(filePath, "utf8"));
+	try {
+		return JSON.parse(readFileSync(filePath, "utf8"));
+	} catch {
+		return fallback;
+	}
 }
 
 function writeJson(filePath, data) {
@@ -182,12 +224,25 @@ function readJsonl(filePath) {
 function appendJsonl(filePath, rows) {
 	if (!rows.length) return;
 	ensureDir(dirname(filePath));
-	const payload = rows.map(row => JSON.stringify(row) + "\n").join("");
+	const payload = rows.map((row) => JSON.stringify(row) + "\n").join("");
 	appendFileSync(filePath, payload, { mode: 0o600 });
+}
+
+function writeJsonl(filePath, rows) {
+	const payload = rows.map((row) => JSON.stringify(row) + "\n").join("");
+	writeAtomic(filePath, payload, 0o600);
 }
 
 function lockPath(root) {
 	return join(root, ".twin.lock");
+}
+
+function signalsLockPath(root) {
+	return join(root, ".signals.lock");
+}
+
+function cardsLockPath(root) {
+	return join(root, ".cards.lock");
 }
 
 function truncateText(value, maxChars) {
@@ -196,63 +251,12 @@ function truncateText(value, maxChars) {
 	return text.slice(0, maxChars);
 }
 
-function maxCharsForPath(relPath) {
-	if (relPath === "PROFILE.md") return PROFILE_MAX_CHARS;
-	if (relPath === "THREADS.md") return THREADS_MAX_CHARS;
-	return CASEBOOK_MAX_CHARS;
-}
-
-function todayIsoDate(now = new Date()) {
-	return now.toISOString().slice(0, 10);
-}
-
-function nowTimeHM(now = new Date()) {
-	return now.toISOString().slice(11, 16);
-}
-
 function generateId(prefix) {
 	return `${prefix}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
 }
 
-function makeChangeId(now = new Date()) {
-	const stamp = now.toISOString().replace(/[-:.]/g, "").slice(0, 15);
-	return `chg-${stamp}-${randomBytes(3).toString("hex")}`;
-}
-
-function replaceSection(markdown, section, content) {
-	const targetHeading = `## ${String(section ?? "").trim()}`;
-	const body = String(content ?? "").trimEnd();
-	const lines = String(markdown ?? "").replace(/\r\n/g, "\n").split("\n");
-	const startIdx = lines.findIndex(line => line.trim() === targetHeading);
-	if (startIdx === -1) {
-		const trimmed = String(markdown ?? "").trimEnd();
-		return `${trimmed ? trimmed + "\n\n" : ""}${targetHeading}\n${body ? body + "\n" : ""}`;
-	}
-	let endIdx = lines.length;
-	for (let i = startIdx + 1; i < lines.length; i++) {
-		if (/^##\s+/.test(lines[i])) {
-			endIdx = i;
-			break;
-		}
-	}
-	const before = lines.slice(0, startIdx + 1);
-	const after = lines.slice(endIdx);
-	const sectionLines = body ? [...body.split("\n"), ""] : [""];
-	return [...before, ...sectionLines, ...after].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
-}
-
-function applyEditToContent(existing, edit) {
-	if (edit.action === "write") return String(edit.content ?? "");
-	if (edit.action === "append") {
-		const add = String(edit.content ?? "").trimEnd();
-		if (!add) return existing;
-		const base = String(existing ?? "").trimEnd();
-		return base ? `${base}\n${add}\n` : `${add}\n`;
-	}
-	if (edit.action === "replace_section") {
-		return replaceSection(existing, edit.section, edit.content);
-	}
-	return existing;
+function todayIsoDate(now = new Date()) {
+	return now.toISOString().slice(0, 10);
 }
 
 function isLeaseActive(lease, nowMs = Date.now()) {
@@ -261,12 +265,59 @@ function isLeaseActive(lease, nowMs = Date.now()) {
 	return Number.isFinite(exp) && exp > nowMs;
 }
 
-function getPendingEvents(root) {
-	const inbox = readJsonl(join(root, "inbox.jsonl"));
-	const doneIds = new Set(readJsonl(join(root, "inbox-done.jsonl")).map(r => r.eventId));
-	const pending = inbox.filter(ev => ev?.id && !doneIds.has(ev.id));
-	pending.sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")));
-	return pending;
+function runGit(root, args, { allowFailure = false, maxBuffer = 2 * 1024 * 1024 } = {}) {
+	try {
+		return execFileSync("git", ["-C", root, ...GIT_COMMIT_ARGS, ...args], {
+			encoding: "utf8",
+			maxBuffer,
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	} catch (error) {
+		if (allowFailure) return null;
+		const stderr = error?.stderr ? String(error.stderr).trim() : "";
+		throw new Error(stderr || (error instanceof Error ? error.message : String(error)));
+	}
+}
+
+function ensureGitRepo(root) {
+	const gitDir = join(root, ".git");
+	if (!existsSync(gitDir)) {
+		runGit(root, ["init", "-q"]);
+	}
+}
+
+function readGitHead(root) {
+	if (!existsSync(join(root, ".git"))) return null;
+	const out = runGit(root, ["rev-parse", "--short", "HEAD"], { allowFailure: true });
+	return out ? out.trim() || null : null;
+}
+
+function commitIfDirtyUnlocked(root, message = "Update twin memory", { includeGitignore = false } = {}) {
+	ensureGitRepo(root);
+	const targets = ["MIND.md", "THREADS.md", "notes", "routines.json", "skills"];
+	if (includeGitignore && existsSync(join(root, ".gitignore"))) {
+		targets.push(".gitignore");
+	}
+	const existingTargets = targets.filter((t) => existsSync(join(root, t)));
+	if (!existingTargets.length) return { committed: false, commit: readGitHead(root), files: [] };
+
+	const status = runGit(root, ["status", "--porcelain=v1", "--", ...existingTargets], { allowFailure: true }) ?? "";
+	if (!status.trim()) {
+		return { committed: false, commit: readGitHead(root), files: [] };
+	}
+
+	runGit(root, ["add", "-A", "--", ...existingTargets]);
+	const stagedCheck = runGit(root, ["diff", "--cached", "--name-only"], { allowFailure: true }) ?? "";
+	if (!stagedCheck.trim()) {
+		return { committed: false, commit: readGitHead(root), files: [] };
+	}
+
+	const cleanMsg = String(message ?? "Update twin memory").replace(/[\r\n]+/g, " ").trim().slice(0, 200) || "Update twin memory";
+	runGit(root, ["commit", "-q", "-m", cleanMsg]);
+	const commit = readGitHead(root);
+	const files = stagedCheck.split("\n").map((s) => s.trim()).filter(Boolean);
+	return { committed: true, commit, files };
 }
 
 // --- Shared Helpers ---
@@ -282,8 +333,6 @@ export function saveJSON(filePath, data) {
 	writeAtomic(filePath, JSON.stringify(data, null, 2) + "\n", 0o600);
 }
 
-// Extract the outermost balanced JSON object from raw model output, stripping
-// optional markdown code fences and surrounding prose while respecting string escapes.
 export function extractJsonObject(text) {
 	const raw = String(text ?? "").trim();
 	if (!raw) throw new Error("Empty model output");
@@ -330,53 +379,6 @@ export function extractJsonObject(text) {
 	throw new Error("Could not extract a valid JSON object from model output");
 }
 
-function systemTempPrefixes() {
-	const raw = [tmpdir(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"];
-	const prefixes = new Set();
-	for (const item of raw) {
-		if (!item) continue;
-		const resolved = resolve(item);
-		prefixes.add(resolved.endsWith(sep) ? resolved : resolved + sep);
-		try {
-			const real = realpathSync(resolved);
-			prefixes.add(real.endsWith(sep) ? real : real + sep);
-		} catch {
-			// Ignore missing system temp paths on non-macOS platforms.
-		}
-	}
-	return [...prefixes];
-}
-
-function isPathInsideTemp(targetPath) {
-	if (!targetPath) return false;
-	const prefixes = systemTempPrefixes();
-	const candidates = [resolve(targetPath)];
-	try {
-		const real = realpathSync(candidates[0]);
-		if (real !== candidates[0]) candidates.push(real);
-	} catch {
-		// Target path may not exist yet; rely on resolved path.
-	}
-	return candidates.some(candidate => {
-		const withSep = candidate.endsWith(sep) ? candidate : candidate + sep;
-		return prefixes.some(prefix => withSep.startsWith(prefix));
-	});
-}
-
-export function resolveAutoCaptureTwinRoot(harnessRoot, { cwd, env = process.env } = {}) {
-	if (env.RESEARCH_PI_DISABLE_AUTO_TWIN === "1") return null;
-	if (Boolean(env.NODE_TEST_CONTEXT)) {
-		if (env.RESEARCH_PI_ENABLE_TEST_TWIN !== "1" || !env.RESEARCH_PI_STATE_DIR) return null;
-	}
-	if (Boolean(env.RESEARCH_PI_RUNTIME_DIR) && !env.RESEARCH_PI_STATE_DIR) return null;
-	if (cwd && isPathInsideTemp(cwd)) {
-		if (!env.RESEARCH_PI_STATE_DIR || !isPathInsideTemp(env.RESEARCH_PI_STATE_DIR)) return null;
-	}
-	return companionRoot(resolveResearchPiPaths({ harnessRoot, environment: env }));
-}
-
-// --- Initialization ---
-
 export function isCompanionWorkspace(cwd) {
 	if (!cwd) return false;
 	try {
@@ -384,68 +386,6 @@ export function isCompanionWorkspace(cwd) {
 	} catch {
 		return false;
 	}
-}
-
-export function ensureTwinFiles(root) {
-	ensureDir(root);
-	ensureDir(join(root, "CASEBOOK"));
-	ensureDir(join(root, "journal"));
-	const markerPath = join(root, ".companion-root");
-	if (!existsSync(markerPath)) writeAtomic(markerPath, "research-pi-companion\n", 0o600);
-	const profilePath = join(root, "PROFILE.md");
-	if (!existsSync(profilePath)) writeAtomic(profilePath, PROFILE_TEMPLATE, 0o600);
-	const threadsPath = join(root, "THREADS.md");
-	if (!existsSync(threadsPath)) writeAtomic(threadsPath, THREADS_TEMPLATE, 0o600);
-	return root;
-}
-
-export async function readPendingEvents(root, { limit = 30 } = {}) {
-	const peek = await claimPending(root, { peek: true });
-	const cap = Math.max(1, Number(limit) || 30);
-	const events = getPendingEvents(root).slice().reverse().slice(0, cap);
-	return { ...peek, events };
-}
-
-// --- Capture (sync, zero LLM, no lock) ---
-
-export function captureTwinEvent(root, event = {}) {
-	ensureDir(root);
-	const kind = VALID_KINDS.has(event.kind) ? event.kind : "note";
-	const proposer = VALID_PROPOSERS.has(event.proposer) ? event.proposer : "model";
-	const source = String(event.source ?? "unknown").trim() || "unknown";
-	const text = truncateText(redactConversationText(String(event.text ?? "")), EVENT_TEXT_MAX_CHARS);
-	if (!text) return { captured: false };
-
-	const quote = event.quote
-		? truncateText(redactConversationText(String(event.quote)), EVENT_TEXT_MAX_CHARS)
-		: undefined;
-	const refs = Array.isArray(event.refs)
-		? [...new Set(event.refs.map(r => String(r ?? "").trim()).filter(Boolean))]
-		: [];
-	const hash = sha256([kind, source, text, refs.join(",")].join("\0"));
-
-	const inboxPath = join(root, "inbox.jsonl");
-	const existing = readJsonl(inboxPath).slice(-INBOX_DEDUP_WINDOW);
-	if (existing.some(row => row?.hash === hash)) {
-		return { captured: false, duplicate: true };
-	}
-
-	const row = {
-		id: generateId("ev"),
-		at: new Date().toISOString(),
-		hash,
-		kind,
-		proposer,
-		source,
-		text,
-		...(quote ? { quote } : {}),
-		...(refs.length ? { refs } : {}),
-		...(event.projectKey ? { projectKey: String(event.projectKey) } : {}),
-		...(event.projectName ? { projectName: String(event.projectName) } : {}),
-		...(event.branchName ? { branchName: String(event.branchName) } : {}),
-	};
-	appendJsonl(inboxPath, [row]);
-	return { captured: true, id: row.id };
 }
 
 export function shouldCaptureExperiment(record) {
@@ -458,17 +398,800 @@ export function shouldCaptureExperiment(record) {
 	) {
 		return true;
 	}
+	if (record.validityJudgment === "valid" && record.evidenceMode === "exploratory") {
+		const text = `${record.conclusion ?? ""}\n${record.observation ?? ""}`.toLowerCase();
+		if (/(?:refut|falsif|contradict|disprov|invalidat|推翻|证伪|反例)/.test(text)) {
+			return true;
+		}
+	}
 	return false;
 }
 
-export function captureFrontierChange(root, { projectKey, branchId, projectName, branchName, state } = {}) {
+// --- Clean V1/V2 Purge & Initialization ---
+
+function hasMeaningfulBody(markdown) {
+	return String(markdown ?? "")
+		.split(/\r?\n/)
+		.some((line) => {
+			const t = line.trim();
+			return t && !/^#+\s/.test(t);
+		});
+}
+
+function inferNoteFrontmatter(slug, body) {
+	const lines = String(body ?? "").split(/\r?\n/);
+	const h1 = lines.find((l) => l.startsWith("# "));
+	const title = h1 ? h1.slice(2).trim() : slug;
+	const statusMatch = body.match(/^-\s*状态[:：]\s*([a-zA-Z_-]+)/m);
+	const rawStatus = statusMatch ? statusMatch[1].toLowerCase() : "mapped";
+	const status = VALID_NOTE_STATUSES.has(rawStatus) ? rawStatus : "mapped";
+
+	const projectNames = [];
+	const projLine = body.match(/^-\s*项目[:：]\s*([^\n]+)/m)?.[1] ?? "";
+	for (const token of projLine.split(/[；;，,]/)) {
+		const name = token.replace(/诊断参照[:：]/, "").split("/")[0].trim();
+		if (name && !projectNames.includes(name) && projectNames.length < 6) {
+			projectNames.push(name);
+		}
+	}
+
+	const expMatches = [...new Set((body.match(/exp-[a-z0-9]+/gi) ?? []))].slice(0, 6);
+	const origin_refs = expMatches.map((id) => ({
+		ref: id,
+		proposer: "experiment",
+		root_hash: sha256(id).slice(0, 16),
+	}));
+
+	const updatedMatch = body.match(/更新[:：]\s*(\d{4}-\d{2}-\d{2})/);
+	const lastVerified = updatedMatch?.[1] ?? todayIsoDate();
+	const createdMatch = body.match(/初记[:：]\s*(\d{4}-\d{2}-\d{2})/);
+	const createdAt = createdMatch ? `${createdMatch[1]}T00:00:00Z` : new Date().toISOString();
+
+	const domains = [];
+	const structural_motifs = [];
+	if (/ldpc|外信息|信息论|擦除/i.test(body)) domains.push("information-theory");
+	if (/kv|attention|transformer/i.test(body)) domains.push("llm-state-evolution");
+	if (/中继|relay|直读/i.test(body)) structural_motifs.push("relay-vs-direct-read");
+	if (/外信息|同源|独立证据/i.test(body)) structural_motifs.push("extrinsic-information");
+	if (/状态|递推|充足/i.test(body)) structural_motifs.push("state-sufficiency");
+	if (!domains.length) domains.push("research-methodology");
+	if (!structural_motifs.length) structural_motifs.push("structure-mapping");
+
+	return {
+		id: `note-${slug}`,
+		title,
+		kind: "structure_mapping",
+		status,
+		projects: [],
+		project_names: projectNames,
+		domains,
+		structural_motifs,
+		confidence: origin_refs.some((r) => r.proposer === "experiment" || r.proposer === "user") ? 0.65 : 0.45,
+		pinned: false,
+		origin_refs,
+		created_at: createdAt,
+		last_verified: lastVerified,
+		stale_when: {
+			project_names: projectNames,
+			ttl_days: 45,
+		},
+		stale_flag: false,
+		stale_reason: null,
+		superseded_by: null,
+	};
+}
+
+export function cleanLegacyTwinDebris(root) {
+	ensureDir(root);
+	ensureDir(join(root, "notes"));
+
+	// 1. Ensure settings imported legacy workspaces.json / excluded-workspaces.json / patrol-config.json first.
+	readTwinSettings(root);
+
+	// 2. Migrate PROFILE.md -> MIND.md if MIND.md absent and PROFILE had real content.
+	const mindPath = join(root, "MIND.md");
+	const legacyProfile = join(root, "PROFILE.md");
+	if (!existsSync(mindPath)) {
+		const legacyContent = existsSync(legacyProfile) ? readFileSync(legacyProfile, "utf8") : "";
+		writeAtomic(mindPath, hasMeaningfulBody(legacyContent) ? legacyContent : MIND_TEMPLATE, 0o600);
+	} else {
+		const curMind = readFileSync(mindPath, "utf8");
+		if (curMind.trim() === LEGACY_MIND_TEMPLATE.trim()) {
+			writeAtomic(mindPath, MIND_TEMPLATE, 0o600);
+		}
+	}
+
+	// 3. Migrate missing CASEBOOK/*.md -> notes/*.md before deleting CASEBOOK.
+	const legacyCasebook = join(root, "CASEBOOK");
+	if (existsSync(legacyCasebook)) {
+		for (const file of readdirSync(legacyCasebook)) {
+			if (!file.endsWith(".md")) continue;
+			const slug = file.slice(0, -3);
+			if (!SLUG_RE.test(slug)) continue;
+			const dst = join(root, "notes", file);
+			if (!existsSync(dst)) {
+				writeAtomic(dst, readFileSync(join(legacyCasebook, file), "utf8"), 0o600);
+			}
+		}
+	}
+
+	// 4. Upgrade notes/*.md without YAML frontmatter cleanly without losing body prose.
+	const notesDir = join(root, "notes");
+	for (const file of readdirSync(notesDir)) {
+		if (!file.endsWith(".md")) continue;
+		const slug = file.slice(0, -3);
+		if (!SLUG_RE.test(slug)) continue;
+		const abs = join(notesDir, file);
+		const raw = readFileSync(abs, "utf8");
+		const parsed = parseNoteFrontmatter(raw);
+		if (!parsed.hasFrontmatter) {
+			const fm = inferNoteFrontmatter(slug, parsed.body);
+			writeAtomic(abs, serializeNoteDocument(fm, parsed.body), 0o600);
+		}
+	}
+
+	// 5. Clean legacy `claim:cl-legacy-...` suffixes from THREADS.md.
+	const threadsPath = join(root, "THREADS.md");
+	if (existsSync(threadsPath)) {
+		const rawThreads = readFileSync(threadsPath, "utf8");
+		const cleaned = rawThreads.replace(/[，,]\s*claim:cl-[a-z0-9-]+/gi, "");
+		if (cleaned !== rawThreads) writeAtomic(threadsPath, cleaned, 0o600);
+	} else {
+		writeAtomic(threadsPath, THREADS_TEMPLATE, 0o600);
+	}
+
+	// 6. Purge all v1/v2 leftover files and folders.
+	let removed = [];
+	for (const name of LEGACY_DEBRIS_PATHS) {
+		const abs = join(root, name);
+		if (existsSync(abs)) {
+			rmSync(abs, { recursive: true, force: true });
+			removed.push(name);
+		}
+	}
+	const legacySystemSkills = join(root, "skills", "system");
+	if (existsSync(legacySystemSkills)) {
+		rmSync(legacySystemSkills, { recursive: true, force: true });
+		removed.push("skills/system");
+		const skillsDir = join(root, "skills");
+		if (existsSync(skillsDir) && readdirSync(skillsDir).length === 0) {
+			rmSync(skillsDir, { recursive: true, force: true });
+		}
+	}
+
+	return { removed };
+}
+
+export function ensureTwinFiles(root) {
+	ensureDir(root);
+	ensureDir(join(root, "notes"));
+
+	const markerPath = join(root, ".companion-root");
+	if (!existsSync(markerPath)) writeAtomic(markerPath, "research-pi-companion\n", 0o600);
+
+	cleanLegacyTwinDebris(root);
+
+	const gitignorePath = join(root, ".gitignore");
+	if (
+		!existsSync(gitignorePath) ||
+		!readFileSync(gitignorePath, "utf8").includes("twin-index-v4.sqlite") ||
+		!readFileSync(gitignorePath, "utf8").includes(".companion-root")
+	) {
+		writeAtomic(gitignorePath, COMPANION_V4_GITIGNORE, 0o600);
+	}
+
+	ensureGitRepo(root);
+	const hadHead = Boolean(readGitHead(root));
+	commitIfDirtyUnlocked(root, hadHead ? "Upgrade digital twin store to V4" : "Initialize digital twin V4 mind store", {
+		includeGitignore: true,
+	});
+	syncTwinIndex(root);
+	return root;
+}
+
+// --- Doc & Git Operations ---
+
+export function normalizeTwinDocPath(docPath) {
+	const raw = String(docPath ?? "").trim().replace(/^\/+/, "");
+	if (!raw) throw new Error("Document path is required");
+	if (ALLOWED_DOC_RE.test(raw)) return raw;
+	if (SLUG_RE.test(raw)) return `notes/${raw}.md`;
+	const mdMatch = raw.match(/^([a-z0-9][a-z0-9-]{0,63})\.md$/);
+	if (mdMatch && SLUG_RE.test(mdMatch[1])) return `notes/${mdMatch[1]}.md`;
+	throw new Error(`Invalid twin document path: ${raw} (allowed: MIND.md, THREADS.md, notes/<slug>.md, or <slug>)`);
+}
+
+function assertMindWriteAllowed(root, relPath, authorRole) {
+	if (relPath !== "MIND.md") return;
+	const settings = readTwinSettings(root);
+	if (settings.initiative.approvals.mindEdits === "always_ask" && BACKGROUND_MIND_BLOCKED_ROLES.has(authorRole)) {
+		throw new Error(
+			"Background agents cannot directly overwrite MIND.md when approvals.mindEdits is always_ask. Emit a mind_proposal action card via twin_cards / twin_propose_card instead.",
+		);
+	}
+}
+
+export function readTwinDoc(root, docPath) {
+	ensureTwinFiles(root);
+	const relPath = normalizeTwinDocPath(docPath);
+	const abs = join(root, relPath);
+	if (!existsSync(abs)) {
+		return {
+			path: relPath,
+			exists: false,
+			content: "",
+			sha256: null,
+			frontmatter: {},
+			body: "",
+			updatedAt: null,
+		};
+	}
+	const content = readFileSync(abs, "utf8");
+	const parsed = parseNoteFrontmatter(content);
+	return {
+		path: relPath,
+		exists: true,
+		content,
+		sha256: sha256(content),
+		frontmatter: parsed.frontmatter,
+		body: parsed.body,
+		updatedAt: statSync(abs).mtime.toISOString(),
+	};
+}
+
+export async function writeTwinDoc(root, docPath, content, { message, author = "twin", authorRole = "user" } = {}) {
+	ensureTwinFiles(root);
+	const relPath = normalizeTwinDocPath(docPath);
+	assertMindWriteAllowed(root, relPath, authorRole);
+
+	let text = typeof content === "string" ? content : String(content ?? "");
+	// Enforce LDPC confidence cap when writing a note with YAML frontmatter.
+	if (NOTE_DOC_RE.test(relPath)) {
+		const parsed = parseNoteFrontmatter(text);
+		if (parsed.hasFrontmatter) {
+			const fm = { ...parsed.frontmatter };
+			fm.confidence = computeEffectiveConfidence(fm);
+			if (fm.status && !VALID_NOTE_STATUSES.has(fm.status)) {
+				throw new Error(`Invalid note status: ${fm.status}`);
+			}
+			if (fm.kind && !VALID_NOTE_KINDS.has(fm.kind)) {
+				throw new Error(`Invalid note kind: ${fm.kind}`);
+			}
+			text = serializeNoteDocument(fm, parsed.body);
+		} else {
+			const slug = relPath.slice(6, -3);
+			const fm = inferNoteFrontmatter(slug, parsed.body);
+			text = serializeNoteDocument(fm, parsed.body);
+		}
+	}
+
+	const commitMsg = String(message ?? "").trim() || `Update ${relPath} (${author})`;
+	return await withOwnerFileLock(lockPath(root), async () => {
+		const abs = join(root, relPath);
+		writeAtomic(abs, text, 0o600);
+		const gitRes = commitIfDirtyUnlocked(root, commitMsg);
+		syncTwinIndex(root);
+		return {
+			path: relPath,
+			bytes: Buffer.byteLength(text, "utf8"),
+			sha256: sha256(text),
+			committed: gitRes.committed,
+			commit: gitRes.commit,
+		};
+	});
+}
+
+function replaceMarkdownSection(body, heading, newContent) {
+	const target = `## ${String(heading ?? "").trim()}`;
+	const clean = String(newContent ?? "").trimEnd();
+	const lines = String(body ?? "").replace(/\r\n/g, "\n").split("\n");
+	const startIdx = lines.findIndex((l) => l.trim() === target);
+	if (startIdx === -1) {
+		const base = String(body ?? "").trimEnd();
+		return `${base ? base + "\n\n" : ""}${target}\n${clean ? clean + "\n" : ""}`;
+	}
+	let endIdx = lines.length;
+	for (let i = startIdx + 1; i < lines.length; i += 1) {
+		if (/^##\s+/.test(lines[i])) {
+			endIdx = i;
+			break;
+		}
+	}
+	const before = lines.slice(0, startIdx + 1);
+	const after = lines.slice(endIdx);
+	const secLines = clean ? [...clean.split("\n"), ""] : [""];
+	return [...before, ...secLines, ...after].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+}
+
+function appendDatedEvolution(body, entry, date = todayIsoDate()) {
+	const target = "## 后续演化";
+	const cleanEntry = String(entry ?? "").trim();
+	if (!cleanEntry) return body;
+	const bullet = cleanEntry.startsWith("-") ? cleanEntry : `- [${date}] ${cleanEntry}`;
+	const lines = String(body ?? "").replace(/\r\n/g, "\n").split("\n");
+	const startIdx = lines.findIndex((l) => l.trim() === target);
+	if (startIdx === -1) {
+		const base = String(body ?? "").trimEnd();
+		return `${base ? base + "\n\n" : ""}${target}\n${bullet}\n`;
+	}
+	let endIdx = lines.length;
+	for (let i = startIdx + 1; i < lines.length; i += 1) {
+		if (/^##\s+/.test(lines[i])) {
+			endIdx = i;
+			break;
+		}
+	}
+	const before = lines.slice(0, endIdx);
+	while (before.length && before[before.length - 1].trim() === "") before.pop();
+	const after = lines.slice(endIdx);
+	return [...before, bullet, ...(after.length ? ["", ...after] : [])].join("\n").trimEnd() + "\n";
+}
+
+function upsertThreadBullet(markdown, { id, status = "open", projects = [], text, date = todayIsoDate() }) {
+	const cleanText = String(text ?? "").trim();
+	if (!cleanText) throw new Error("upsert_thread requires non-empty text");
+	const threadId = String(id ?? "").trim() || `th-${sha256(cleanText).slice(0, 6)}`;
+	const projTag = Array.isArray(projects) && projects.length ? projects.join("/") : "";
+	const suffix = [projTag, date, `id:${threadId}`].filter(Boolean).join("，");
+	const newLine = `- [${status}] ${cleanText}（${suffix}）`;
+
+	const lines = String(markdown ?? THREADS_TEMPLATE).replace(/\r\n/g, "\n").split("\n");
+	const idx = lines.findIndex((l) => l.includes(`id:${threadId}`));
+	if (idx !== -1) {
+		lines[idx] = newLine;
+		return lines.join("\n").trimEnd() + "\n";
+	}
+	const inProgIdx = lines.findIndex((l) => l.trim() === "## 进行中");
+	if (inProgIdx !== -1) {
+		lines.splice(inProgIdx + 1, 0, newLine);
+		return lines.join("\n").trimEnd() + "\n";
+	}
+	return `${lines.join("\n").trimEnd()}\n\n## 进行中\n${newLine}\n`;
+}
+
+function applyMindOp(markdown, op) {
+	const targetSection = op.section ? `## ${String(op.section).trim()}` : "## 核心研究品味与方法论原则";
+	const mindId = String(op.targetId ?? "").trim() || `m-${randomBytes(3).toString("hex")}`;
+	const pinned = op.pinned === true;
+	const originAttr = op.originRef ? ` origin=${String(op.originRef).trim()}` : "";
+	const anchor = `<!-- mind:id=${mindId} pinned=${pinned}${originAttr} verified=${todayIsoDate()} -->`;
+	const lines = String(markdown ?? MIND_TEMPLATE).replace(/\r\n/g, "\n").split("\n");
+
+	const existingIdx = lines.findIndex((l) => l.includes(`mind:id=${mindId}`));
+	if (existingIdx !== -1) {
+		const isExistingPinned = /pinned=true\b/.test(lines[existingIdx]);
+		if (isExistingPinned && !op.allowUnpin) {
+			throw new Error(`MIND item ${mindId} is pinned; pass allowUnpin=true to modify or retire it.`);
+		}
+		if (op.op === "retire") {
+			lines.splice(existingIdx, 1);
+			return lines.join("\n").trimEnd() + "\n";
+		}
+		const cleanText = String(op.proposedMarkdown ?? op.content ?? "").trim();
+		lines[existingIdx] = `- ${cleanText.replace(/^-+\s*/, "")} ${anchor}`;
+		return lines.join("\n").trimEnd() + "\n";
+	}
+
+	if (op.op === "retire") return markdown;
+	const cleanText = String(op.proposedMarkdown ?? op.content ?? "").trim();
+	const newLine = `- ${cleanText.replace(/^-+\s*/, "")} ${anchor}`;
+	const secIdx = lines.findIndex((l) => l.trim() === targetSection);
+	if (secIdx !== -1) {
+		lines.splice(secIdx + 1, 0, newLine);
+		return lines.join("\n").trimEnd() + "\n";
+	}
+	return `${lines.join("\n").trimEnd()}\n\n${targetSection}\n${newLine}\n`;
+}
+
+export async function patchTwinDoc(root, { path: rawPath, baseSha256, ops = [], message, author = "twin", authorRole = "background" } = {}) {
+	ensureTwinFiles(root);
+	const relPath = normalizeTwinDocPath(rawPath);
+	assertMindWriteAllowed(root, relPath, authorRole);
+	if (!Array.isArray(ops) || !ops.length) {
+		throw new Error("patchTwinDoc requires non-empty ops array");
+	}
+
+	return await withOwnerFileLock(lockPath(root), async () => {
+		const abs = join(root, relPath);
+		const existed = existsSync(abs);
+		const raw = existed ? readFileSync(abs, "utf8") : (relPath === "THREADS.md" ? THREADS_TEMPLATE : relPath === "MIND.md" ? MIND_TEMPLATE : "");
+		const currentSha = existed ? sha256(raw) : null;
+		if (baseSha256 && currentSha && baseSha256 !== currentSha) {
+			throw new Error(`Optimistic lock conflict on ${relPath}: expected sha256=${baseSha256}, current=${currentSha}`);
+		}
+
+		let nextContent = raw;
+		const appliedOps = [];
+		const isNote = NOTE_DOC_RE.test(relPath);
+		let parsed = isNote ? parseNoteFrontmatter(raw) : { frontmatter: {}, body: raw, hasFrontmatter: false };
+		if (isNote && !parsed.hasFrontmatter) {
+			const slug = relPath.slice(6, -3);
+			parsed = { frontmatter: inferNoteFrontmatter(slug, parsed.body), body: parsed.body, hasFrontmatter: true };
+		}
+
+		for (const item of ops) {
+			if (!item || typeof item !== "object") throw new Error("Each patch op must be an object");
+			const op = String(item.op ?? "").trim();
+			if (op === "patch_frontmatter") {
+				if (!isNote) throw new Error("patch_frontmatter is only supported on notes/*.md");
+				const patch = item.patch && typeof item.patch === "object" ? item.patch : {};
+				if (patch.status && !VALID_NOTE_STATUSES.has(patch.status)) throw new Error(`Invalid note status: ${patch.status}`);
+				if (patch.kind && !VALID_NOTE_KINDS.has(patch.kind)) throw new Error(`Invalid note kind: ${patch.kind}`);
+				const merged = { ...parsed.frontmatter, ...patch };
+				if (Array.isArray(patch.append_origin_refs)) {
+					const existingRefs = Array.isArray(merged.origin_refs) ? [...merged.origin_refs] : [];
+					for (const ref of patch.append_origin_refs) existingRefs.push(ref);
+					merged.origin_refs = existingRefs;
+					delete merged.append_origin_refs;
+				}
+				merged.confidence = computeEffectiveConfidence(merged);
+				if (!merged.last_verified) merged.last_verified = todayIsoDate();
+				parsed.frontmatter = merged;
+				appliedOps.push(op);
+			} else if (op === "replace_section") {
+				if (!item.heading) throw new Error("replace_section requires heading");
+				if (isNote) {
+					parsed.body = replaceMarkdownSection(parsed.body, item.heading, item.content);
+				} else {
+					nextContent = replaceMarkdownSection(nextContent, item.heading, item.content);
+				}
+				appliedOps.push(`${op}:${item.heading}`);
+			} else if (op === "append_evolution") {
+				if (isNote) {
+					parsed.body = appendDatedEvolution(parsed.body, item.entry, item.date);
+					parsed.frontmatter.last_verified = item.date || todayIsoDate();
+				} else {
+					nextContent = appendDatedEvolution(nextContent, item.entry, item.date);
+				}
+				appliedOps.push(op);
+			} else if (op === "upsert_thread") {
+				if (relPath !== "THREADS.md") throw new Error("upsert_thread is only valid on THREADS.md");
+				nextContent = upsertThreadBullet(nextContent, item);
+				appliedOps.push(`upsert_thread:${item.id ?? "new"}`);
+			} else if (op === "supersede_note") {
+				if (!isNote) throw new Error("supersede_note is only valid on notes/*.md");
+				parsed.frontmatter.status = "superseded";
+				parsed.frontmatter.superseded_by = item.supersededBy ? String(item.supersededBy) : null;
+				if (item.reason) {
+					parsed.body = appendDatedEvolution(parsed.body, `Superseded: ${item.reason}`, todayIsoDate());
+				}
+				appliedOps.push("supersede_note");
+			} else if (op === "apply_mind_proposal" || op === "add" || op === "update" || op === "retire") {
+				if (relPath !== "MIND.md") throw new Error(`${op} is only valid on MIND.md`);
+				nextContent = applyMindOp(nextContent, item);
+				appliedOps.push(op);
+			} else {
+				throw new Error(`Unsupported patch op: ${op}`);
+			}
+		}
+
+		if (isNote) {
+			nextContent = serializeNoteDocument(parsed.frontmatter, parsed.body);
+		}
+		writeAtomic(abs, nextContent, 0o600);
+		const commitMsg = String(message ?? "").trim() || `Patch ${relPath} (${appliedOps.join(", ")}) [${author}]`;
+		const gitRes = commitIfDirtyUnlocked(root, commitMsg);
+		syncTwinIndex(root);
+		return {
+			path: relPath,
+			sha256: sha256(nextContent),
+			appliedOps,
+			committed: gitRes.committed,
+			commit: gitRes.commit,
+		};
+	});
+}
+
+export async function deleteTwinNote(root, slugOrPath, { hard, supersededBy = null, message, author = "twin", authorRole = "user" } = {}) {
+	ensureTwinFiles(root);
+	const relPath = normalizeTwinDocPath(slugOrPath);
+	const match = relPath.match(NOTE_DOC_RE);
+	if (!match) {
+		throw new Error(`Only notes/<slug>.md can be deleted/archived (got ${relPath})`);
+	}
+	const settings = readTwinSettings(root);
+	const shouldHardDelete = typeof hard === "boolean"
+		? hard
+		: settings.initiative.approvals.noteDeletion === "allow_hard_delete" || authorRole === "user-hard";
+
+	if (!shouldHardDelete) {
+		return await patchTwinDoc(root, {
+			path: relPath,
+			ops: [{ op: "supersede_note", supersededBy, reason: message || "Archived by twin policy" }],
+			message: message || `Archive ${relPath} as superseded (${author})`,
+			author,
+			authorRole,
+		});
+	}
+
+	const commitMsg = String(message ?? "").trim() || `Delete ${relPath} (${author})`;
+	return await withOwnerFileLock(lockPath(root), async () => {
+		const abs = join(root, relPath);
+		if (!existsSync(abs)) {
+			return { path: relPath, deleted: false, committed: false, commit: readGitHead(root) };
+		}
+		unlinkSync(abs);
+		const gitRes = commitIfDirtyUnlocked(root, commitMsg);
+		syncTwinIndex(root);
+		return {
+			path: relPath,
+			deleted: true,
+			committed: gitRes.committed,
+			commit: gitRes.commit,
+		};
+	});
+}
+
+export async function commitTwinWorkspaceIfDirty(root, message = "Update twin memory", options = {}) {
+	ensureTwinFiles(root);
+	return await withOwnerFileLock(lockPath(root), async () => {
+		const res = commitIfDirtyUnlocked(root, message, options);
+		if (res.committed) syncTwinIndex(root);
+		return res;
+	});
+}
+
+export function listTwinGitLog(root, { limit = 20 } = {}) {
+	ensureTwinFiles(root);
+	const cap = Math.max(1, Math.min(100, Number(limit) || 20));
+	const raw = runGit(
+		root,
+		[
+			"log",
+			"-n", String(cap),
+			"--format=%x1e%H%x1f%h%x1f%aI%x1f%an%x1f%s",
+			"--name-only",
+			"--",
+			"MIND.md", "THREADS.md", "notes", "routines.json", "skills",
+		],
+		{ allowFailure: true },
+	);
+	if (!raw || !raw.trim()) return [];
+	const entries = [];
+	for (const chunk of raw.split("\x1e")) {
+		const trimmed = chunk.trim();
+		if (!trimmed) continue;
+		const lines = trimmed.split("\n");
+		const [hash, shortHash, at, author, subject] = lines[0].split("\x1f");
+		const files = lines.slice(1).map((l) => l.trim()).filter(Boolean);
+		if (!hash) continue;
+		entries.push({ hash, shortHash, at, author, subject, files });
+	}
+	return entries;
+}
+
+export function readTwinCommitDiff(root, hash) {
+	ensureTwinFiles(root);
+	const clean = String(hash ?? "").trim();
+	if (!GIT_HASH_RE.test(clean)) {
+		throw new Error(`Invalid commit hash: ${clean}`);
+	}
+	const raw = runGit(root, ["show", "--stat", "--patch", clean, "--", "MIND.md", "THREADS.md", "notes", "routines.json", "skills"]);
+	const buf = Buffer.from(raw, "utf8");
+	if (buf.length > DIFF_MAX_BYTES) {
+		return {
+			hash: clean,
+			diff: buf.subarray(0, DIFF_MAX_BYTES).toString("utf8") + "\n... [diff truncated at 32KB]",
+			truncated: true,
+		};
+	}
+	return { hash: clean, diff: raw, truncated: false };
+}
+
+export async function revertTwinCommit(root, hash) {
+	ensureTwinFiles(root);
+	const clean = String(hash ?? "").trim();
+	if (!GIT_HASH_RE.test(clean)) {
+		throw new Error(`Invalid commit hash: ${clean}`);
+	}
+	return await withOwnerFileLock(lockPath(root), async () => {
+		try {
+			runGit(root, ["revert", "--no-edit", clean]);
+			syncTwinIndex(root);
+			return { reverted: true, hash: clean, commit: readGitHead(root) };
+		} catch (error) {
+			runGit(root, ["revert", "--abort"], { allowFailure: true });
+			throw new Error(`Failed to revert ${clean}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	});
+}
+
+// --- Monotonic Sequence Signals (locked via .signals.lock) ---
+
+function readSignalCursor(root) {
+	const data = readJson(join(root, "signals-cursor.json"), {});
+	const nextSeq = Number.isInteger(data?.nextSeq) ? data.nextSeq : null;
+	const lastAckedSeq = Number.isInteger(data?.lastAckedSeq) ? data.lastAckedSeq : 0;
+	const ackedSeqs = Array.isArray(data?.ackedSeqs) ? data.ackedSeqs.filter(Number.isInteger) : [];
+	const ackedIds = Array.isArray(data?.ackedIds) ? data.ackedIds.map(String) : [];
+	return { nextSeq, lastAckedSeq, ackedSeqs, ackedIds, updatedAt: data?.updatedAt ?? null };
+}
+
+function getNormalizedSignals(root) {
+	const rows = readJsonl(join(root, "signals.jsonl"));
+	let maxSeq = 0;
+	return rows.map((row, idx) => {
+		const seq = Number.isInteger(row?.seq) ? row.seq : (maxSeq + 1);
+		if (seq > maxSeq) maxSeq = seq;
+		return { ...row, seq: row?.seq ?? (idx + 1) };
+	});
+}
+
+function getPendingSignalRows(root) {
+	const rows = getNormalizedSignals(root);
+	const cursor = readSignalCursor(root);
+	const ackedSeqSet = new Set(cursor.ackedSeqs);
+	const ackedIdSet = new Set(cursor.ackedIds);
+	return rows
+		.filter((row) => row?.id && row.seq > cursor.lastAckedSeq && !ackedSeqSet.has(row.seq) && !ackedIdSet.has(row.id))
+		.sort((a, b) => (a.seq - b.seq) || String(a.at ?? "").localeCompare(String(b.at ?? "")));
+}
+
+function maybeRotateAckedSignalsUnlocked(root) {
+	const signalsPath = join(root, "signals.jsonl");
+	if (!existsSync(signalsPath)) return;
+	const rows = getNormalizedSignals(root);
+	const cursor = readSignalCursor(root);
+	if (rows.length <= SIGNAL_ROTATE_THRESHOLD) return;
+
+	const ackedSeqSet = new Set(cursor.ackedSeqs);
+	const ackedIdSet = new Set(cursor.ackedIds);
+	const archived = [];
+	const kept = [];
+	for (const row of rows) {
+		const isAcked = row.seq <= cursor.lastAckedSeq || ackedSeqSet.has(row.seq) || ackedIdSet.has(row.id);
+		if (isAcked && rows.length - archived.length > 300) {
+			archived.push(row);
+		} else {
+			kept.push(row);
+		}
+	}
+	if (!archived.length) return;
+	const archiveFile = join(root, "archive", `signals-${todayIsoDate().slice(0, 7)}.jsonl`);
+	appendJsonl(archiveFile, archived);
+	writeJsonl(signalsPath, kept);
+	const maxArchivedSeq = archived.reduce((m, r) => Math.max(m, r.seq), cursor.lastAckedSeq);
+	writeJson(join(root, "signals-cursor.json"), {
+		nextSeq: Math.max(cursor.nextSeq ?? 1, maxArchivedSeq + 1),
+		lastAckedSeq: Math.max(cursor.lastAckedSeq, maxArchivedSeq),
+		ackedSeqs: cursor.ackedSeqs.filter((s) => s > maxArchivedSeq),
+		ackedIds: cursor.ackedIds.slice(-300),
+		updatedAt: new Date().toISOString(),
+	});
+}
+
+export async function captureTwinSignal(root, signal = {}) {
+	ensureDir(root);
+	const rawKind = VALID_KINDS.has(signal.kind) ? signal.kind : "note";
+	let proposer = VALID_PROPOSERS.has(signal.proposer) ? signal.proposer : "model";
+	const source = String(signal.source ?? "unknown").trim() || "unknown";
+	const rawText = signal.text ?? signal.hint ?? "";
+	const text = truncateText(redactConversationText(String(rawText)), EVENT_TEXT_MAX_CHARS);
+	if (!text) return { captured: false };
+
+	const quote = signal.quote
+		? truncateText(redactConversationText(String(signal.quote)), EVENT_TEXT_MAX_CHARS)
+		: undefined;
+
+	// Epistemic invariant: LLM calls from Project Leaders cannot claim proposer="user" without a verbatim quote.
+	let kind = rawKind;
+	if (source === "leader" && proposer === "user" && !quote) {
+		proposer = "leader";
+		if (["user_thought", "taste", "correction"].includes(kind)) kind = "note";
+	}
+
+	const refs = Array.isArray(signal.refs)
+		? [...new Set(signal.refs.map((r) => String(r ?? "").trim()).filter(Boolean))]
+		: [];
+	const pointer = signal.pointer
+		? String(signal.pointer).trim()
+		: (refs.length ? refs.join(", ") : undefined);
+	const highTension = typeof signal.highTension === "boolean"
+		? signal.highTension
+		: HIGH_TENSION_KINDS.has(kind);
+
+	const hash = sha256([kind, proposer, source, text, pointer ?? ""].join("\0"));
+
+	return await withOwnerFileLock(signalsLockPath(root), async () => {
+		const signalsPath = join(root, "signals.jsonl");
+		const existing = getNormalizedSignals(root);
+		const tail = existing.slice(-SIGNAL_DEDUP_WINDOW);
+		if (tail.some((row) => row?.hash === hash)) {
+			return { captured: false, duplicate: true };
+		}
+
+		const cursor = readSignalCursor(root);
+		const prevMaxSeq = existing.length ? existing[existing.length - 1].seq : 0;
+		const seq = Math.max(cursor.nextSeq ?? 1, prevMaxSeq + 1);
+		writeJson(join(root, "signals-cursor.json"), {
+			nextSeq: seq + 1,
+			lastAckedSeq: cursor.lastAckedSeq,
+			ackedSeqs: cursor.ackedSeqs,
+			ackedIds: cursor.ackedIds,
+			updatedAt: new Date().toISOString(),
+		});
+
+		const row = {
+			id: generateId("sig"),
+			seq,
+			at: new Date().toISOString(),
+			hash,
+			kind,
+			proposer,
+			source,
+			highTension,
+			text,
+			...(quote ? { quote } : {}),
+			...(pointer ? { pointer } : {}),
+			...(refs.length ? { refs } : {}),
+			...(signal.relatedNote ? { relatedNote: String(signal.relatedNote).trim() } : {}),
+			...(signal.projectKey ? { projectKey: String(signal.projectKey) } : {}),
+			...(signal.projectName ? { projectName: String(signal.projectName) } : {}),
+			...(signal.branchName ? { branchName: String(signal.branchName) } : {}),
+			...(signal.workspaceRoot ? { workspaceRoot: String(signal.workspaceRoot) } : {}),
+		};
+		appendJsonl(signalsPath, [row]);
+		return { captured: true, id: row.id, seq, kind, proposer, highTension };
+	});
+}
+
+export const captureTwinEvent = captureTwinSignal;
+
+export async function evaluateTwinStaleness(root, { eventKind, projectKey, projectName, text = "", hypothesisIds = [], ref } = {}) {
+	if (!existsSync(root)) return [];
+	const matches = findStaleWatchMatches(root, { eventKind, projectKey, projectName, text, hypothesisIds, ref });
+	if (!matches.length) return [];
+
+	const flagged = [];
+	for (const hit of matches) {
+		try {
+			await patchTwinDoc(root, {
+				path: hit.path,
+				ops: [
+					{
+						op: "patch_frontmatter",
+						patch: { stale_flag: true, stale_reason: hit.reason },
+					},
+					{
+						op: "append_evolution",
+						entry: `[stale-watch] ${hit.reason}`,
+					},
+				],
+				message: `Mark ${hit.path} stale (${eventKind})`,
+				author: "staleness-watch",
+				authorRole: "staleness-watch",
+			});
+			flagged.push(hit);
+			if (hit.pinned || hit.status === "validated" || hit.status === "diagnostic") {
+				await recordTwinActionCard(root, {
+					kind: "stale_warning",
+					source: "staleness-watch",
+					title: `前提可能已失活：${hit.title}`,
+					summary: `${hit.path} 所依赖的假设或研究路线刚刚发生变化：${hit.reason}`,
+					projects: [projectKey || projectName].filter(Boolean),
+					relatedNotes: [hit.path],
+					originRefs: ref ? [ref] : [],
+					actionPayload: {
+						type: "mark_note_refuted",
+						params: { path: hit.path, reason: hit.reason },
+					},
+				});
+			}
+		} catch {
+			// Ignore individual watch patch failures without breaking project flow.
+		}
+	}
+	return flagged;
+}
+
+export async function captureFrontierChange(root, { projectKey, branchId, projectName, branchName, workspaceRoot, state, source = "compact", ref } = {}) {
 	if (!state || typeof state !== "object") return { captured: false };
 	const researchQuestion = String(state.researchQuestion ?? "").trim();
 	const currentClaim = String(state.currentClaim ?? "").trim();
 	const hypotheses = Array.isArray(state.hypotheses)
 		? state.hypotheses
-			.filter(h => h && typeof h === "object")
-			.map(h => ({
+			.filter((h) => h && typeof h === "object")
+			.map((h) => ({
 				id: String(h.id ?? ""),
 				status: String(h.status ?? ""),
 				statement: String(h.statement ?? ""),
@@ -482,118 +1205,196 @@ export function captureFrontierChange(root, { projectKey, branchId, projectName,
 
 	ensureDir(root);
 	const statePath = join(root, "frontier-state.json");
-	const allStates = readJson(statePath, {});
-	const prev = allStates[key];
-	if (prev?.hash === hash) return { captured: false };
+	const { prev, lines, shiftedHypothesisIds } = await withOwnerFileLock(signalsLockPath(root), async () => {
+		const allStates = readJson(statePath, {});
+		const prior = allStates[key];
+		if (prior?.hash === hash) return { prev: prior, lines: [], shiftedHypothesisIds: [] };
 
-	const lines = [];
-	if (!prev) {
-		lines.push("初次记录");
-		if (researchQuestion) lines.push(`问题: ${researchQuestion}`);
-		if (currentClaim) lines.push(`主张: ${currentClaim}`);
-		if (hypotheses.length) {
-			lines.push(`假设: ${hypotheses.map(h => `${h.id}[${h.status}] ${h.statement}`).join("；")}`);
-		}
-	} else {
-		if (prev.researchQuestion !== researchQuestion) {
-			lines.push(`问题: ${prev.researchQuestion || "(空)"} → ${researchQuestion || "(空)"}`);
-		}
-		if (prev.currentClaim !== currentClaim) {
-			lines.push(`主张: ${prev.currentClaim || "(空)"} → ${currentClaim || "(空)"}`);
-		}
-		const prevHypMap = new Map((prev.hypotheses ?? []).map(h => [h.id, h]));
-		const nextHypMap = new Map(hypotheses.map(h => [h.id, h]));
-		const hypDiffs = [];
-		for (const h of hypotheses) {
-			const old = prevHypMap.get(h.id);
-			if (!old) hypDiffs.push(`+${h.id}[${h.status}] ${h.statement}`);
-			else if (old.status !== h.status || old.statement !== h.statement) {
-				hypDiffs.push(`${h.id}: ${old.status}→${h.status} (${h.statement})`);
+		const diffLines = [];
+		const shiftedIds = [];
+		if (!prior) {
+			diffLines.push("初次记录");
+			if (researchQuestion) diffLines.push(`问题: ${researchQuestion}`);
+			if (currentClaim) diffLines.push(`主张: ${currentClaim}`);
+			if (hypotheses.length) {
+				diffLines.push(`假设: ${hypotheses.map((h) => `${h.id}[${h.status}] ${h.statement}`).join("；")}`);
 			}
+		} else {
+			if (prior.researchQuestion !== researchQuestion) {
+				diffLines.push(`问题: ${prior.researchQuestion || "(空)"} → ${researchQuestion || "(空)"}`);
+			}
+			if (prior.currentClaim !== currentClaim) {
+				diffLines.push(`主张: ${prior.currentClaim || "(空)"} → ${currentClaim || "(空)"}`);
+			}
+			const prevHypMap = new Map((prior.hypotheses ?? []).map((h) => [h.id, h]));
+			const nextHypMap = new Map(hypotheses.map((h) => [h.id, h]));
+			const hypDiffs = [];
+			for (const h of hypotheses) {
+				const old = prevHypMap.get(h.id);
+				if (!old) {
+					hypDiffs.push(`+${h.id}[${h.status}] ${h.statement}`);
+					shiftedIds.push(h.id);
+				} else if (old.status !== h.status || old.statement !== h.statement) {
+					hypDiffs.push(`${h.id}: ${old.status}→${h.status} (${h.statement})`);
+					if (["rejected", "weakened", "inconclusive"].includes(h.status)) shiftedIds.push(h.id);
+				}
+			}
+			for (const [id, old] of prevHypMap) {
+				if (!nextHypMap.has(id)) {
+					hypDiffs.push(`-${id}[${old.status}]`);
+					shiftedIds.push(id);
+				}
+			}
+			if (hypDiffs.length) diffLines.push(`假设状态变化: ${hypDiffs.join("；")}`);
 		}
-		for (const [id, old] of prevHypMap) {
-			if (!nextHypMap.has(id)) hypDiffs.push(`-${id}[${old.status}]`);
-		}
-		if (hypDiffs.length) lines.push(`假设状态变化: ${hypDiffs.join("；")}`);
-	}
+		allStates[key] = { hash, ...snapshot };
+		writeJson(statePath, allStates);
+		return { prev: prior, lines: diffLines, shiftedHypothesisIds: shiftedIds };
+	});
 
-	allStates[key] = { hash, ...snapshot };
-	writeJson(statePath, allStates);
-
-	return captureTwinEvent(root, {
+	if (!lines.length && prev?.hash === hash) return { captured: false };
+	const summaryText = lines.join("\n");
+	const sigRes = await captureTwinSignal(root, {
 		kind: "frontier",
 		proposer: "leader",
-		source: "compact",
+		source,
+		highTension: shiftedHypothesisIds.length > 0,
 		projectKey,
 		projectName,
 		branchName,
-		text: lines.join("\n"),
+		workspaceRoot,
+		...(ref ? { pointer: ref, refs: [ref] } : {}),
+		text: summaryText,
 	});
+	if (shiftedHypothesisIds.length > 0 || source === "amend_project_state") {
+		await evaluateTwinStaleness(root, {
+			eventKind: source,
+			projectKey,
+			projectName,
+			text: summaryText,
+			hypothesisIds: shiftedHypothesisIds,
+			ref,
+		});
+	}
+	return sigRes;
 }
 
-// --- Batch Lease ---
-
-export async function claimPending(root, { holder, limit = 40, leaseMinutes = 30, peek = false } = {}) {
+export function peekPendingSignals(root) {
 	ensureDir(root);
-	const leaseFile = join(root, "inbox-lease.json");
-	if (peek) {
-		const pending = getPendingEvents(root);
-		const lease = readJson(leaseFile, null);
-		const activeLease = isLeaseActive(lease) ? { holder: lease.holder, expiresAt: lease.expiresAt } : null;
-		return {
-			pendingCount: pending.length,
-			oldestAt: pending[0]?.at ?? null,
-			lease: activeLease,
-		};
-	}
+	const pending = getPendingSignalRows(root);
+	const lease = readJson(join(root, "signals-lease.json"), null);
+	const activeLease = isLeaseActive(lease) ? { batchId: lease.batchId, holder: lease.holder, expiresAt: lease.expiresAt } : null;
+	return {
+		pendingCount: pending.length,
+		highTensionCount: pending.filter((s) => Boolean(s.highTension)).length,
+		oldestAt: pending[0]?.at ?? null,
+		lease: activeLease,
+	};
+}
+
+export function readPendingSignals(root, { limit = 30 } = {}) {
+	const peek = peekPendingSignals(root);
+	const cap = Math.max(1, Number(limit) || 30);
+	const signals = getPendingSignalRows(root).slice().reverse().slice(0, cap);
+	return { ...peek, signals };
+}
+
+export async function claimPendingSignals(root, { holder, limit = 40, leaseMinutes = 30, peek = false } = {}) {
+	ensureDir(root);
+	if (peek) return peekPendingSignals(root);
 
 	const owner = String(holder ?? "").trim();
-	if (!owner) throw new Error("claimPending requires a holder");
+	if (!owner) throw new Error("claimPendingSignals requires a holder");
 
-	return await withOwnerFileLock(lockPath(root), async () => {
-		const pending = getPendingEvents(root);
-		const pendingById = new Map(pending.map(ev => [ev.id, ev]));
+	const leaseFile = join(root, "signals-lease.json");
+	return await withOwnerFileLock(signalsLockPath(root), async () => {
+		const pending = getPendingSignalRows(root);
+		const pendingById = new Map(pending.map((s) => [s.id, s]));
 		const existingLease = readJson(leaseFile, null);
 
 		if (isLeaseActive(existingLease)) {
 			if (existingLease.holder === owner) {
-				const events = (existingLease.eventIds ?? []).map(id => pendingById.get(id)).filter(Boolean);
-				return {
-					batchId: existingLease.batchId,
-					events,
-					pendingCount: pending.length,
-				};
+				const signals = (existingLease.signalIds ?? []).map((id) => pendingById.get(id)).filter(Boolean);
+				return { batchId: existingLease.batchId, signals, pendingCount: pending.length };
 			}
 			return {
 				leased: true,
 				holder: existingLease.holder,
 				expiresAt: existingLease.expiresAt,
-				events: [],
+				signals: [],
+				pendingCount: pending.length,
 			};
 		}
 
 		if (!pending.length) {
-			return { batchId: null, events: [], pendingCount: 0 };
+			return { batchId: null, signals: [], pendingCount: 0 };
 		}
 
 		const cap = Math.max(1, Number(limit) || 40);
-		const events = pending.slice(0, cap);
+		const signals = pending.slice(0, cap);
 		const batchId = generateId("batch");
 		const expiresAt = new Date(Date.now() + Math.max(1, Number(leaseMinutes) || 30) * 60_000).toISOString();
 		writeJson(leaseFile, {
 			batchId,
 			holder: owner,
-			eventIds: events.map(ev => ev.id),
+			signalIds: signals.map((s) => s.id),
+			signalSeqs: signals.map((s) => s.seq),
 			expiresAt,
 		});
-		return { batchId, events, pendingCount: pending.length };
+		return { batchId, signals, pendingCount: pending.length };
 	});
 }
 
-export async function releaseLease(root, batchId) {
+export async function ackSignalBatch(root, batchId, { holder } = {}) {
 	ensureDir(root);
-	const leaseFile = join(root, "inbox-lease.json");
-	return await withOwnerFileLock(lockPath(root), async () => {
+	const targetBatch = String(batchId ?? "").trim();
+	if (!targetBatch) throw new Error("batchId is required");
+	const leaseFile = join(root, "signals-lease.json");
+	const cursorFile = join(root, "signals-cursor.json");
+	return await withOwnerFileLock(signalsLockPath(root), async () => {
+		const lease = readJson(leaseFile, null);
+		if (!isLeaseActive(lease)) {
+			throw new Error(`Lease for batchId ${targetBatch} is missing or expired`);
+		}
+		if (lease.batchId !== targetBatch) {
+			throw new Error(`batchId mismatch: expected ${lease.batchId}, got ${targetBatch}`);
+		}
+		if (holder && lease.holder !== holder) {
+			throw new Error(`Lease holder mismatch: leased by ${lease.holder}, caller is ${holder}`);
+		}
+		const cursor = readSignalCursor(root);
+		const allSignals = getNormalizedSignals(root);
+		const maxSeq = allSignals.reduce((m, s) => Math.max(m, s.seq), 0);
+		const newlyAcked = new Set([...cursor.ackedSeqs, ...(lease.signalSeqs ?? [])]);
+		let lastContiguous = cursor.lastAckedSeq;
+		const minUnackedExisting = allSignals
+			.filter((s) => s.seq > lastContiguous && !newlyAcked.has(s.seq) && !(lease.signalIds ?? []).includes(s.id))
+			.reduce((m, s) => Math.min(m, s.seq), Infinity);
+
+		if (minUnackedExisting === Infinity) {
+			lastContiguous = Math.max(lastContiguous, ...(lease.signalSeqs ?? [0]));
+		} else {
+			lastContiguous = Math.max(lastContiguous, minUnackedExisting - 1);
+		}
+		const remainingAckedSeqs = [...newlyAcked].filter((s) => s > lastContiguous);
+
+		writeJson(cursorFile, {
+			nextSeq: Math.max(cursor.nextSeq ?? 1, maxSeq + 1),
+			lastAckedSeq: lastContiguous,
+			ackedSeqs: remainingAckedSeqs,
+			ackedIds: [],
+			updatedAt: new Date().toISOString(),
+		});
+		if (existsSync(leaseFile)) unlinkSync(leaseFile);
+		maybeRotateAckedSignalsUnlocked(root);
+		return { acked: true, batchId: targetBatch, count: (lease.signalIds ?? []).length };
+	});
+}
+
+export async function releaseSignalLease(root, batchId) {
+	ensureDir(root);
+	const leaseFile = join(root, "signals-lease.json");
+	return await withOwnerFileLock(signalsLockPath(root), async () => {
 		if (!existsSync(leaseFile)) return { released: false };
 		const lease = readJson(leaseFile, null);
 		if (!batchId || lease?.batchId === batchId) {
@@ -604,781 +1405,432 @@ export async function releaseLease(root, batchId) {
 	});
 }
 
-// --- Claims Folding (shared by readClaims and applyTwinEdits validation) ---
+// --- Episode Tap Watermarks (Tier 0, Zero LLM on agent_end) ---
 
-function readRevertedChangeIds(root) {
-	const reverted = new Set();
-	for (const row of readJsonl(join(root, "changes.jsonl"))) {
-		if (row?.reverted && row?.changeId) reverted.add(row.changeId);
-	}
-	return reverted;
-}
-
-function foldClaims(rows, revertedIds) {
-	const map = new Map();
-	for (const row of rows) {
-		if (!row?.id) continue;
-		if (row.changeId && revertedIds.has(row.changeId)) continue;
-		const existing = map.get(row.id) ?? {
-			id: row.id,
-			text: "",
-			proposer: "model",
-			status: "open",
-			projects: [],
-			evidence: [],
-			sourceEvents: [],
-			restates: null,
-			supersededBy: null,
-			createdAt: row.at ?? null,
-			updatedAt: row.at ?? null,
+export async function recordEpisodeTapWatermark(
+	root,
+	{ sessionId, sessionFile, projectKey, projectName, branchName, workspaceRoot, isCompanion = false } = {},
+) {
+	if (!sessionId || !sessionFile) return { recorded: false };
+	ensureDir(root);
+	const file = join(root, "episode-cursors.json");
+	return await withOwnerFileLock(join(root, ".episodes.lock"), async () => {
+		const cursors = readJson(file, {});
+		const existing = cursors[sessionId] ?? { lastTappedByteOffset: 0, pendingTurns: 0 };
+		let currentSize = 0;
+		try {
+			currentSize = statSync(sessionFile).size;
+		} catch {
+			return { recorded: false };
+		}
+		cursors[sessionId] = {
+			sessionId,
+			sessionFile,
+			projectKey: projectKey ?? existing.projectKey ?? null,
+			projectName: projectName ?? existing.projectName ?? null,
+			branchName: branchName ?? existing.branchName ?? null,
+			workspaceRoot: workspaceRoot ?? existing.workspaceRoot ?? null,
+			isCompanion: Boolean(isCompanion || existing.isCompanion),
+			lastTappedByteOffset: existing.lastTappedByteOffset ?? 0,
+			latestSizeBytes: currentSize,
+			lastTurnAt: new Date().toISOString(),
+			pendingTurns: (existing.pendingTurns ?? 0) + 1,
 		};
-		if (row.op === "add" || !map.has(row.id)) {
-			if (row.text !== undefined) existing.text = row.text;
-			if (row.proposer !== undefined) existing.proposer = row.proposer;
-			if (row.status !== undefined) existing.status = row.status;
-			if (Array.isArray(row.projects)) existing.projects = [...new Set([...existing.projects, ...row.projects])];
-			if (Array.isArray(row.evidence)) existing.evidence = [...new Set([...existing.evidence, ...row.evidence])];
-			if (Array.isArray(row.sourceEvents)) existing.sourceEvents = [...new Set([...existing.sourceEvents, ...row.sourceEvents])];
-			if (row.restates !== undefined) existing.restates = row.restates || null;
-			if (row.supersededBy !== undefined) existing.supersededBy = row.supersededBy || null;
-			if (!existing.createdAt && row.at) existing.createdAt = row.at;
-		} else if (row.op === "update") {
-			if (row.text !== undefined) existing.text = row.text;
-			if (row.status !== undefined) existing.status = row.status;
-			if (Array.isArray(row.evidence)) existing.evidence = [...new Set([...existing.evidence, ...row.evidence])];
-			if (Array.isArray(row.projects)) existing.projects = [...new Set([...existing.projects, ...row.projects])];
-			if (Array.isArray(row.sourceEvents)) existing.sourceEvents = [...new Set([...existing.sourceEvents, ...row.sourceEvents])];
-			if (row.supersededBy !== undefined) existing.supersededBy = row.supersededBy || null;
-		}
-		if (row.at) existing.updatedAt = row.at;
-		map.set(row.id, existing);
-	}
-
-	const restatedBy = new Map();
-	for (const claim of map.values()) {
-		if (claim.restates && map.has(claim.restates)) {
-			if (!restatedBy.has(claim.restates)) restatedBy.set(claim.restates, []);
-			restatedBy.get(claim.restates).push(claim.id);
-		}
-	}
-
-	const findRoot = id => {
-		let cur = id;
-		const seen = new Set();
-		while (cur && !seen.has(cur)) {
-			seen.add(cur);
-			const next = map.get(cur)?.restates;
-			if (!next || !map.has(next)) break;
-			cur = next;
-		}
-		return cur;
-	};
-
-	const expByRoot = new Map();
-	for (const claim of map.values()) {
-		const rootId = findRoot(claim.id);
-		if (!expByRoot.has(rootId)) expByRoot.set(rootId, new Set());
-		const set = expByRoot.get(rootId);
-		for (const ev of claim.evidence ?? []) {
-			if (String(ev).startsWith("exp:")) set.add(ev);
-		}
-	}
-
-	return [...map.values()].map(claim => {
-		const rootId = findRoot(claim.id);
-		return {
-			...claim,
-			supportCount: expByRoot.get(rootId)?.size ?? 0,
-			restatedBy: restatedBy.get(claim.id) ?? [],
-		};
+		writeJson(file, cursors);
+		return { recorded: true, untappedBytes: Math.max(0, currentSize - (existing.lastTappedByteOffset ?? 0)) };
 	});
 }
 
-export function readClaims(root) {
-	const reverted = readRevertedChangeIds(root);
-	const rows = readJsonl(join(root, "claims.jsonl"));
-	return foldClaims(rows, reverted);
+export function readUntappedEpisodes(root, { idleMinutes = 10, forceAll = false, nowMs = Date.now() } = {}) {
+	ensureDir(root);
+	const cursors = readJson(join(root, "episode-cursors.json"), {});
+	const idleMs = Math.max(0, Number(idleMinutes) || 0) * 60_000;
+	const due = [];
+	for (const entry of Object.values(cursors)) {
+		if (!entry?.sessionFile || !existsSync(entry.sessionFile)) continue;
+		let currentSize = 0;
+		try {
+			currentSize = statSync(entry.sessionFile).size;
+		} catch {
+			continue;
+		}
+		const offset = Number(entry.lastTappedByteOffset ?? 0);
+		if (currentSize <= offset) continue;
+		const lastTurnMs = Date.parse(entry.lastTurnAt ?? "");
+		const isIdle = forceAll || !Number.isFinite(lastTurnMs) || (nowMs - lastTurnMs >= idleMs);
+		if (isIdle) {
+			due.push({ ...entry, latestSizeBytes: currentSize, untappedBytes: currentSize - offset });
+		}
+	}
+	return due.sort((a, b) => String(a.lastTurnAt ?? "").localeCompare(String(b.lastTurnAt ?? "")));
 }
 
-// --- Apply Edits (locked, validate ALL before writing ANY) ---
-
-export async function applyTwinEdits(root, payload, { holder } = {}) {
-	ensureTwinFiles(root);
-	const owner = String(holder ?? "").trim();
-	if (!owner) throw new Error("applyTwinEdits requires a holder");
-
-	return await withOwnerFileLock(lockPath(root), async () => {
-		if (!payload || typeof payload !== "object") throw new Error("Invalid payload object");
-		const reason = String(payload.reason ?? "").trim();
-		if (!reason || reason.length > 500) {
-			throw new Error("reason must be a string of 1..500 characters");
+export async function advanceEpisodeCursors(root, updates = []) {
+	if (!updates.length) return;
+	const file = join(root, "episode-cursors.json");
+	await withOwnerFileLock(join(root, ".episodes.lock"), async () => {
+		const cursors = readJson(file, {});
+		for (const u of updates) {
+			if (!u?.sessionId || !cursors[u.sessionId]) continue;
+			cursors[u.sessionId].lastTappedByteOffset = Math.max(
+				Number(cursors[u.sessionId].lastTappedByteOffset ?? 0),
+				Number(u.byteOffset ?? 0),
+			);
+			cursors[u.sessionId].pendingTurns = 0;
+			cursors[u.sessionId].lastDreamedAt = new Date().toISOString();
 		}
-
-		// Lease check if batchId provided
-		const leaseFile = join(root, "inbox-lease.json");
-		let activeLease = null;
-		if (payload.batchId !== undefined && payload.batchId !== null && payload.batchId !== "") {
-			const lease = readJson(leaseFile, null);
-			if (!isLeaseActive(lease)) throw new Error(`Lease for batchId ${payload.batchId} is missing or expired`);
-			if (lease.batchId !== payload.batchId) {
-				throw new Error(`batchId mismatch: expected ${lease.batchId}, got ${payload.batchId}`);
-			}
-			if (lease.holder !== owner) {
-				throw new Error(`Lease holder mismatch: leased by ${lease.holder}, caller is ${owner}`);
-			}
-			activeLease = lease;
-		}
-
-		// Validate file edits and compute final contents in memory
-		const edits = Array.isArray(payload.edits) ? payload.edits : [];
-		const stagedFiles = new Map(); // relPath -> { existed, oldContent, deleted, newContent }
-		for (const edit of edits) {
-			if (!edit || typeof edit !== "object") throw new Error("Each edit must be an object");
-			const relPath = String(edit.path ?? "").trim();
-			if (!ALLOWED_PATH_RE.test(relPath)) {
-				throw new Error(`Invalid edit path: ${relPath}`);
-			}
-			const action = String(edit.action ?? "").trim();
-			if (!VALID_ACTIONS.has(action)) {
-				throw new Error(`Invalid edit action: ${action}`);
-			}
-			if (action === "delete" && !relPath.startsWith("CASEBOOK/")) {
-				throw new Error(`delete action is only allowed for CASEBOOK/*, got ${relPath}`);
-			}
-			if (action === "replace_section" && !String(edit.section ?? "").trim()) {
-				throw new Error(`replace_section requires a non-empty section for ${relPath}`);
-			}
-
-			let state = stagedFiles.get(relPath);
-			if (!state) {
-				const abs = join(root, relPath);
-				const existed = existsSync(abs);
-				const oldContent = existed ? readFileSync(abs, "utf8") : "";
-				state = { existed, oldContent, deleted: false, newContent: oldContent };
-				stagedFiles.set(relPath, state);
-			}
-			if (action === "delete") {
-				state.deleted = true;
-				state.newContent = "";
-			} else {
-				const next = applyEditToContent(state.deleted ? "" : state.newContent, edit);
-				const max = maxCharsForPath(relPath);
-				if (next.length > max) {
-					throw new Error(`${relPath} would exceed max length (${next.length} > ${max})`);
-				}
-				state.deleted = false;
-				state.newContent = next;
-			}
-		}
-
-		// Validate claims against inbox and existing claims
-		const claimOps = Array.isArray(payload.claims) ? payload.claims : [];
-		const inboxRows = readJsonl(join(root, "inbox.jsonl"));
-		const inboxById = new Map(inboxRows.filter(r => r?.id).map(r => [r.id, r]));
-		const allRefs = new Set();
-		for (const ev of inboxRows) {
-			for (const ref of ev?.refs ?? []) allRefs.add(ref);
-		}
-
-		const revertedIds = readRevertedChangeIds(root);
-		const existingClaimRows = readJsonl(join(root, "claims.jsonl"));
-		const tempRows = [...existingClaimRows];
-		const existingClaimIds = new Set(foldClaims(existingClaimRows, revertedIds).map(c => c.id));
-		const nowIso = new Date().toISOString();
-		const claimRowsToWrite = [];
-		const pendingWarnings = [];
-		let claimsAdded = 0;
-		let claimsUpdated = 0;
-
-		for (const opItem of claimOps) {
-			if (!opItem || typeof opItem !== "object") throw new Error("Each claim operation must be an object");
-			const op = String(opItem.op ?? "").trim();
-			if (op !== "add" && op !== "update") {
-				throw new Error(`Invalid claim op: ${op}`);
-			}
-
-			const evRefs = Array.isArray(opItem.evidence)
-				? [...new Set(opItem.evidence.map(e => String(e ?? "").trim()).filter(Boolean))]
-				: [];
-			for (const ref of evRefs) {
-				if (!EVIDENCE_REF_RE.test(ref)) {
-					throw new Error(`Invalid evidence ref format (must start with exp: or transition:): ${ref}`);
-				}
-				if (!allRefs.has(ref)) {
-					throw new Error(`Evidence ref not found in any inbox event: ${ref}`);
-				}
-			}
-
-			if (op === "add") {
-				const text = String(opItem.text ?? "").trim();
-				if (!text) throw new Error("claim add requires non-empty text");
-				const proposer = String(opItem.proposer ?? "").trim();
-				if (!VALID_PROPOSERS.has(proposer)) {
-					throw new Error(`Invalid claim proposer: ${proposer}`);
-				}
-				const sourceEvents = Array.isArray(opItem.sourceEvents)
-					? [...new Set(opItem.sourceEvents.map(s => String(s ?? "").trim()).filter(Boolean))]
-					: [];
-				if (!sourceEvents.length) {
-					throw new Error("claim add requires non-empty sourceEvents");
-				}
-				for (const evId of sourceEvents) {
-					if (!inboxById.has(evId)) {
-						throw new Error(`sourceEvent not found in inbox: ${evId}`);
-					}
-				}
-				if (proposer === "user" && !sourceEvents.some(id => inboxById.get(id)?.proposer === "user")) {
-					throw new Error("claim with proposer:\"user\" requires at least one sourceEvent with proposer:\"user\"");
-				}
-				const restates = opItem.restates ? String(opItem.restates).trim() : null;
-				if (restates && !existingClaimIds.has(restates)) {
-					throw new Error(`restates target claim does not exist: ${restates}`);
-				}
-				const status = opItem.status ? String(opItem.status).trim() : "open";
-				if (!VALID_CLAIM_STATUS.has(status)) {
-					throw new Error(`Invalid claim status: ${status}`);
-				}
-				const id = opItem.id ? String(opItem.id).trim() : generateId("cl");
-				const row = {
-					op: "add",
-					id,
-					text,
-					proposer,
-					status,
-					projects: Array.isArray(opItem.projects) ? opItem.projects.map(String).filter(Boolean) : [],
-					evidence: evRefs,
-					sourceEvents,
-					restates,
-					at: nowIso,
-				};
-				existingClaimIds.add(id);
-				claimRowsToWrite.push(row);
-				tempRows.push(row);
-				claimsAdded++;
-			} else {
-				const id = String(opItem.id ?? "").trim();
-				if (!id || !existingClaimIds.has(id)) {
-					throw new Error(`claim update target does not exist: ${id}`);
-				}
-				const row = { op: "update", id, at: nowIso };
-				if (opItem.status !== undefined) {
-					const status = String(opItem.status).trim();
-					if (!VALID_CLAIM_STATUS.has(status)) {
-						throw new Error(`Invalid claim status: ${status}`);
-					}
-					row.status = status;
-				}
-				if (evRefs.length) row.evidence = evRefs;
-				if (opItem.supersededBy !== undefined) row.supersededBy = String(opItem.supersededBy || "");
-				if (opItem.text !== undefined && String(opItem.text).trim()) row.text = String(opItem.text).trim();
-				claimRowsToWrite.push(row);
-				tempRows.push(row);
-				claimsUpdated++;
-			}
-		}
-
-		// Compute supportCount and downgrade unsupported "supported" claims with warning
-		const foldedAfter = foldClaims(tempRows, revertedIds);
-		const afterById = new Map(foldedAfter.map(c => [c.id, c]));
-		for (const row of claimRowsToWrite) {
-			if (row.status === "supported") {
-				const folded = afterById.get(row.id);
-				if (!folded || folded.supportCount === 0) {
-					row.status = "open";
-					if (folded) folded.status = "open";
-					pendingWarnings.push(`Claim ${row.id} downgraded from supported to open (supportCount=0)`);
-				}
-			}
-		}
-
-		// --- All validations passed: commit atomically ---
-		const now = new Date();
-		const changeId = makeChangeId(now);
-		const historyDir = join(root, "history", changeId);
-		const fileRecords = [];
-
-		for (const [relPath, state] of stagedFiles) {
-			const backupPath = join(historyDir, relPath);
-			if (state.existed) {
-				writeAtomic(backupPath, state.oldContent, 0o600);
-			}
-			const abs = join(root, relPath);
-			if (state.deleted) {
-				if (existsSync(abs)) unlinkSync(abs);
-			} else {
-				writeAtomic(abs, state.newContent, 0o600);
-			}
-			fileRecords.push({ path: relPath, existed: state.existed });
-		}
-
-		const finalClaimRows = claimRowsToWrite.map(row => ({ ...row, changeId }));
-		appendJsonl(join(root, "claims.jsonl"), finalClaimRows);
-
-		const journalNote = typeof payload.journal === "string" ? payload.journal.trim() : "";
-		if (journalNote) {
-			const journalFile = join(root, "journal", `${todayIsoDate(now)}.md`);
-			ensureDir(dirname(journalFile));
-			const section = `## ${nowTimeHM(now)} · ${changeId}\n${journalNote}\n\n`;
-			appendFileSync(journalFile, section, { mode: 0o600 });
-		}
-
-		const consolidatedEventIds = activeLease ? [...(activeLease.eventIds ?? [])] : [];
-		if (consolidatedEventIds.length) {
-			const doneRows = consolidatedEventIds.map(eventId => ({ eventId, changeId, at: nowIso }));
-			appendJsonl(join(root, "inbox-done.jsonl"), doneRows);
-		}
-		if (activeLease && existsSync(leaseFile)) unlinkSync(leaseFile);
-
-		const changeRecord = {
-			changeId,
-			at: nowIso,
-			holder: owner,
-			...(activeLease ? { batchId: activeLease.batchId } : {}),
-			reason,
-			files: fileRecords,
-			claimIds: finalClaimRows.map(r => r.id),
-			eventIds: consolidatedEventIds,
-		};
-		appendJsonl(join(root, "changes.jsonl"), [changeRecord]);
-
-		const changelogEntry = [
-			`## ${changeId} · ${nowIso} · ${owner}`,
-			`- 原因: ${reason}`,
-			`- 文件: ${fileRecords.length ? fileRecords.map(f => f.path).join(", ") : "(无)"}`,
-			`- 论断: +${claimsAdded} ~${claimsUpdated}`,
-			`- 事件: ${consolidatedEventIds.length}`,
-			"",
-		].join("\n") + "\n";
-		appendFileSync(join(root, "CHANGELOG.md"), changelogEntry, { mode: 0o600 });
-
-		return {
-			changeId,
-			files: fileRecords.map(f => f.path),
-			claimsAdded,
-			claimsUpdated,
-			eventsConsolidated: consolidatedEventIds.length,
-			warnings: pendingWarnings,
-		};
+		writeJson(file, cursors);
 	});
 }
 
-// --- Revert ---
+// --- V4 Typed Action Cards & Taste Calibration ---
 
-export async function revertTwinChange(root, changeId) {
-	ensureTwinFiles(root);
-	const targetId = String(changeId ?? "").trim();
-	if (!targetId) throw new Error("changeId is required");
+function computeCardFingerprint(input) {
+	const core = [
+		String(input.kind ?? "insight"),
+		String(input.title ?? "").trim().toLowerCase(),
+		...(Array.isArray(input.projects) ? [...input.projects].sort() : []),
+		...(Array.isArray(input.relatedNotes) ? [...input.relatedNotes].sort() : []),
+	].join("|");
+	return sha256(core).slice(0, 24);
+}
 
-	return await withOwnerFileLock(lockPath(root), async () => {
-		const rows = readJsonl(join(root, "changes.jsonl"));
-		const revertedIds = new Set(rows.filter(r => r?.reverted).map(r => r.changeId));
-		const changeIdx = rows.findIndex(r => !r?.reverted && r?.changeId === targetId);
-		if (changeIdx === -1) throw new Error(`Unknown changeId: ${targetId}`);
-		if (revertedIds.has(targetId)) throw new Error(`Change already reverted: ${targetId}`);
+function cardRequiresApproval(settings, kind, explicitRequires) {
+	if (typeof explicitRequires === "boolean") return explicitRequires;
+	const app = settings?.initiative?.approvals ?? {};
+	if (kind === "mind_proposal") return app.mindEdits !== "auto_apply";
+	if (kind === "leader_proposal") return app.leaderProposals !== "always_allow";
+	if (kind === "routine_suggestion") return app.newRoutines !== "auto_enable";
+	return false;
+}
 
-		const target = rows[changeIdx];
-		const targetFiles = new Set((target.files ?? []).map(f => f.path));
-		const conflicts = [];
-		for (let i = changeIdx + 1; i < rows.length; i++) {
-			const later = rows[i];
-			if (later?.reverted || !later?.changeId || revertedIds.has(later.changeId)) continue;
-			if ((later.files ?? []).some(f => targetFiles.has(f.path))) {
-				conflicts.push(later.changeId);
-			}
-		}
-		if (conflicts.length) {
-			throw new Error(`Cannot revert ${targetId}; later un-reverted changes touched the same files: ${conflicts.join(", ")}`);
-		}
+export async function recordTwinActionCard(root, input = {}) {
+	ensureDir(root);
+	const title = String(input.title ?? "").trim();
+	const summary = String(input.summary ?? "").trim();
+	if (!title) throw new Error("Action card title is required");
+	if (!summary) throw new Error("Action card summary is required");
 
-		const historyDir = join(root, "history", targetId);
-		for (const fileInfo of target.files ?? []) {
-			const abs = join(root, fileInfo.path);
-			if (fileInfo.existed) {
-				const backup = join(historyDir, fileInfo.path);
-				if (!existsSync(backup)) {
-					throw new Error(`Missing backup file for revert: ${backup}`);
-				}
-				writeAtomic(abs, readFileSync(backup, "utf8"), 0o600);
-			} else if (existsSync(abs)) {
-				unlinkSync(abs);
-			}
-		}
+	const kind = VALID_CARD_KINDS.has(input.kind) ? input.kind : "insight";
+	const settings = readTwinSettings(root);
+	const projects = Array.isArray(input.projects) ? [...new Set(input.projects.map(String).map((s) => s.trim()).filter(Boolean))].slice(0, 12) : [];
+	const relatedNotes = Array.isArray(input.relatedNotes) ? [...new Set(input.relatedNotes.map(String).map((s) => s.trim()).filter(Boolean))].slice(0, 12) : [];
+	const originRefs = Array.isArray(input.originRefs) ? [...new Set(input.originRefs.map(String).map((s) => s.trim()).filter(Boolean))].slice(0, 16) : [];
+	const fingerprint = computeCardFingerprint({ kind, title, projects, relatedNotes });
 
-		const nowIso = new Date().toISOString();
-		appendJsonl(join(root, "changes.jsonl"), [{ changeId: targetId, reverted: true, at: nowIso }]);
-		appendFileSync(
-			join(root, "CHANGELOG.md"),
-			`## revert:${targetId} · ${nowIso}\n- 已撤销 ${targetId} 的文件与论断变更（事件保留已处理状态）\n\n`,
-			{ mode: 0o600 },
+	if (!input.force && isCardFingerprintSuppressed(root, fingerprint)) {
+		return { created: false, suppressed: true, reason: "prior_dismiss_feedback", fingerprint };
+	}
+
+	return await withOwnerFileLock(cardsLockPath(root), async () => {
+		const filePath = join(root, "briefings.jsonl");
+		const existing = readJsonl(filePath);
+		const dup = existing.find(
+			(c) => c?.cardFingerprint === fingerprint && ["unread", "pending_approval"].includes(c?.status),
 		);
-		return { reverted: true, changeId: targetId, files: (target.files ?? []).map(f => f.path) };
+		if (dup && !input.force) {
+			return { created: false, duplicate: true, card: dup };
+		}
+
+		// Check daily cap for unsolicited cards unless approval-gated or forced
+		const today = todayIsoDate();
+		const todayCount = existing.filter((c) => String(c?.at ?? "").startsWith(today)).length;
+		const maxCards = settings.initiative.maxCardsPerDay ?? 5;
+		const needsApproval = cardRequiresApproval(settings, kind, input.requiresApproval);
+		if (!input.force && maxCards > 0 && todayCount >= maxCards && kind !== "stale_warning" && !needsApproval) {
+			return { created: false, capped: true, reason: `daily_cap_${maxCards}` };
+		}
+
+		const card = {
+			id: generateId("card"),
+			at: new Date().toISOString(),
+			kind,
+			status: needsApproval ? "pending_approval" : "unread",
+			cardFingerprint: fingerprint,
+			source: String(input.source ?? "synthesis").trim() || "synthesis",
+			title: truncateText(redactConversationText(title), 240),
+			summary: truncateText(redactConversationText(summary), 2500),
+			...(input.reason ? { reason: truncateText(redactConversationText(String(input.reason)), 600) } : {}),
+			...(input.suggestedDiagnostic ? { suggestedDiagnostic: truncateText(redactConversationText(String(input.suggestedDiagnostic)), 1200) } : {}),
+			projects,
+			relatedNotes,
+			originRefs,
+			...(input.actionPayload ? { actionPayload: input.actionPayload } : {}),
+			resolution: null,
+		};
+		appendJsonl(filePath, [card]);
+		return { created: true, ...card };
 	});
 }
 
-// --- Reading & Search ---
+export const recordTwinBriefing = recordTwinActionCard;
 
-function parseCaseMeta(slug, absPath, content) {
-	const lines = content.replace(/\r\n/g, "\n").split("\n");
-	const titleLine = lines.find(l => l.startsWith("# "));
-	const title = titleLine ? titleLine.slice(2).trim() : slug;
-	const statusLine = lines.find(l => /^-\s*状态[:：]/.test(l.trim()));
-	const status = statusLine ? statusLine.replace(/^-\s*状态[:：]\s*/, "").trim() : "unknown";
-	const structIdx = lines.findIndex(l => l.trim() === "## 去名词后的结构");
-	let oneLine = "";
-	if (structIdx !== -1) {
-		for (let i = structIdx + 1; i < lines.length; i++) {
-			if (/^##\s+/.test(lines[i])) break;
-			if (lines[i].trim()) {
-				oneLine = lines[i].trim().slice(0, 160);
-				break;
-			}
+export function listTwinActionCards(root, { status, kind, projectKey, includeResolved = false, limit = 25 } = {}) {
+	ensureDir(root);
+	const rows = readJsonl(join(root, "briefings.jsonl"));
+	const filtered = rows.filter((row) => {
+		if (!row?.id) return false;
+		if (status && row.status !== status) return false;
+		if (!status && !includeResolved && !["unread", "pending_approval"].includes(row.status)) return false;
+		if (kind && row.kind !== kind) return false;
+		if (projectKey && !(row.projects ?? []).includes(projectKey)) return false;
+		return true;
+	});
+	const cap = Math.max(1, Math.min(100, Number(limit) || 25));
+	return filtered.slice().reverse().slice(0, cap);
+}
+
+export const listTwinBriefings = listTwinActionCards;
+
+export async function resolveTwinActionCard(
+	root,
+	{ id, decision = "dismiss", editedPayload, category, reason, executeAction } = {},
+) {
+	ensureDir(root);
+	const targetId = String(id ?? "").trim();
+	if (!targetId) throw new Error("Card id is required");
+	const filePath = join(root, "briefings.jsonl");
+
+	let targetCard = null;
+	const rows = await withOwnerFileLock(cardsLockPath(root), async () => {
+		const list = readJsonl(filePath);
+		const found = list.find((r) => r?.id === targetId);
+		if (!found) throw new Error(`Unknown card id: ${targetId}`);
+		targetCard = found;
+		return list;
+	});
+
+	let nextStatus = "dismissed";
+	let receipt = null;
+	const effectivePayload = editedPayload ?? targetCard.actionPayload;
+
+	if (["approve", "edit_and_approve", "always_allow_project"].includes(decision)) {
+		if (decision === "always_allow_project" && targetCard.kind === "leader_proposal") {
+			writeTwinSettings(root, { initiative: { approvals: { leaderProposals: "always_allow" } } });
 		}
-	}
-	const updatedAt = statSync(absPath).mtime.toISOString();
-	return { slug, title, status, updatedAt, oneLine };
-}
-
-export function readCase(root, slug) {
-	const clean = String(slug ?? "").trim();
-	if (!SLUG_RE.test(clean)) throw new Error(`Invalid case slug: ${clean}`);
-	const abs = join(root, "CASEBOOK", `${clean}.md`);
-	if (!existsSync(abs)) throw new Error(`Unknown case: ${clean}`);
-	return readFileSync(abs, "utf8");
-}
-
-function listCasebookSummaries(root) {
-	const dir = join(root, "CASEBOOK");
-	if (!existsSync(dir)) return [];
-	return readdirSync(dir)
-		.filter(name => name.endsWith(".md"))
-		.map(name => name.slice(0, -3))
-		.filter(slug => SLUG_RE.test(slug))
-		.sort()
-		.map(slug => {
-			const abs = join(dir, `${slug}.md`);
-			return parseCaseMeta(slug, abs, readFileSync(abs, "utf8"));
-		});
-}
-
-export function readTwinCore(root) {
-	ensureTwinFiles(root);
-	const profile = readFileSync(join(root, "PROFILE.md"), "utf8");
-	const threads = readFileSync(join(root, "THREADS.md"), "utf8");
-	const casebook = listCasebookSummaries(root);
-	const pendingList = getPendingEvents(root);
-	const lease = readJson(join(root, "inbox-lease.json"), null);
-	const pending = {
-		pendingCount: pendingList.length,
-		oldestAt: pendingList[0]?.at ?? null,
-		lease: isLeaseActive(lease) ? { holder: lease.holder, expiresAt: lease.expiresAt } : null,
-	};
-	const rootClaims = readClaims(root).filter(c => !c.restates);
-	const claims = {
-		open: rootClaims.filter(c => c.status === "open").length,
-		supported: rootClaims.filter(c => c.status === "supported").length,
-		refuted: rootClaims.filter(c => c.status === "refuted").length,
-		total: rootClaims.length,
-	};
-	return { profile, threads, casebook, pending, claims };
-}
-
-function extractSearchTerms(query) {
-	const lower = String(query ?? "").trim().toLowerCase();
-	if (!lower) return { full: "", phrases: [], tokens: [] };
-	const phrases = lower.split(/\s+/).filter(Boolean);
-	const tokenSet = new Set();
-	for (const m of lower.matchAll(/[a-z0-9_.-]{2,}/g)) tokenSet.add(m[0]);
-	for (const m of lower.matchAll(/[a-z0-9]+/g)) if (m[0].length === 1 && phrases.includes(m[0])) tokenSet.add(m[0]);
-	for (const m of lower.matchAll(/[\u4e00-\u9fff]+/g)) {
-		const seq = m[0];
-		if (seq.length === 1) tokenSet.add(seq);
-		else for (let i = 0; i < seq.length - 1; i++) tokenSet.add(seq.slice(i, i + 2));
-	}
-	return { full: lower, phrases, tokens: [...tokenSet] };
-}
-
-function scoreUnit(title, content, parsed) {
-	const titleText = String(title ?? "").toLowerCase();
-	const bodyText = `${title}\n${content}`.toLowerCase();
-	let score = 0;
-	if (parsed.full && bodyText.includes(parsed.full)) score += 10;
-	if (parsed.full && titleText.includes(parsed.full)) score += 6;
-	for (const phrase of parsed.phrases) {
-		if (phrase !== parsed.full && bodyText.includes(phrase)) score += 5;
-	}
-	for (const tok of parsed.tokens) {
-		if (titleText.includes(tok)) score += 2;
-		else if (bodyText.includes(tok)) score += 1;
-	}
-	return score;
-}
-
-function splitMarkdownSections(content, defaultTitle) {
-	const lines = String(content ?? "").replace(/\r\n/g, "\n").split("\n");
-	const sections = [];
-	let currentTitle = defaultTitle;
-	let currentLines = [];
-	for (const line of lines) {
-		if (/^##\s+/.test(line)) {
-			const body = currentLines.join("\n").trim();
-			if (body) sections.push({ title: currentTitle, content: body });
-			currentTitle = line.replace(/^##\s+/, "").trim();
-			currentLines = [];
-		} else {
-			currentLines.push(line);
-		}
-	}
-	const tail = currentLines.join("\n").trim();
-	if (tail) sections.push({ title: currentTitle, content: tail });
-	return sections;
-}
-
-export function searchTwin(root, query, { limit = 6 } = {}) {
-	ensureTwinFiles(root);
-	const cap = Math.max(1, Number(limit) || 6);
-	const cleanQuery = String(query ?? "").trim();
-	if (!cleanQuery) {
-		return listCasebookSummaries(root).slice(0, cap).map(meta => ({
-			type: "casebook",
-			path: `CASEBOOK/${meta.slug}.md`,
-			title: meta.title,
-			score: 0,
-			content: readCase(root, meta.slug).slice(0, CASEBOOK_MAX_CHARS),
-		}));
-	}
-
-	const units = [];
-	for (const rel of ["PROFILE.md", "THREADS.md"]) {
-		const content = readFileSync(join(root, rel), "utf8");
-		for (const sec of splitMarkdownSections(content, rel)) {
-			units.push({
-				type: rel === "PROFILE.md" ? "profile" : "threads",
-				path: rel,
-				title: sec.title,
-				content: sec.content.slice(0, 3000),
-			});
-		}
-	}
-
-	for (const meta of listCasebookSummaries(root)) {
-		const content = readCase(root, meta.slug);
-		units.push({
-			type: "casebook",
-			path: `CASEBOOK/${meta.slug}.md`,
-			title: meta.title,
-			content: content.slice(0, CASEBOOK_MAX_CHARS),
-		});
-	}
-
-	const journalDir = join(root, "journal");
-	if (existsSync(journalDir)) {
-		const cutoffMs = Date.now() - JOURNAL_SEARCH_DAYS * 86_400_000;
-		for (const file of readdirSync(journalDir).filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort().reverse()) {
-			const dateMs = Date.parse(`${file.slice(0, 10)}T00:00:00Z`);
-			if (Number.isFinite(dateMs) && dateMs < cutoffMs) continue;
-			const content = readFileSync(join(journalDir, file), "utf8");
-			for (const sec of splitMarkdownSections(content, file)) {
-				units.push({
-					type: "journal",
-					path: `journal/${file}`,
-					title: sec.title,
-					content: sec.content.slice(0, 3000),
+		if (effectivePayload && typeof effectivePayload === "object") {
+			if (effectivePayload.type === "patch_mind_doc") {
+				const p = effectivePayload.params ?? {};
+				receipt = await patchTwinDoc(root, {
+					path: "MIND.md",
+					ops: Array.isArray(p.ops) ? p.ops : [{ op: "apply_mind_proposal", ...p }],
+					message: p.message || `Approve MIND proposal: ${targetCard.title}`,
+					author: "user-approval",
+					authorRole: "approval",
 				});
+			} else if (effectivePayload.type === "mark_note_refuted") {
+				const p = effectivePayload.params ?? {};
+				receipt = await patchTwinDoc(root, {
+					path: p.path,
+					ops: [
+						{ op: "patch_frontmatter", patch: { status: "refuted", stale_flag: false } },
+						{ op: "append_evolution", entry: `Confirmed refuted: ${p.reason || targetCard.summary}` },
+					],
+					message: `Mark ${p.path} refuted after review`,
+					author: "user-approval",
+					authorRole: "approval",
+				});
+			} else if (typeof executeAction === "function") {
+				receipt = await executeAction(effectivePayload, targetCard);
 			}
 		}
+		nextStatus = receipt ? "executed" : "approved";
+	} else if (decision === "discuss") {
+		nextStatus = "discussed";
+	} else {
+		nextStatus = "dismissed";
 	}
 
-	for (const claim of readClaims(root)) {
-		units.push({
-			type: "claim",
-			path: "claims.jsonl",
-			title: `${claim.id} [${claim.status}]`,
-			content: `${claim.text}\nproposer=${claim.proposer} supportCount=${claim.supportCount}${claim.projects.length ? ` projects=${claim.projects.join(",")}` : ""}`.slice(0, 3000),
-		});
+	const cleanCategory = category && VALID_DISMISS_CATEGORIES.has(category) ? category : null;
+	const cleanReason = reason ? truncateText(redactConversationText(String(reason)), 400) : null;
+	const nowIso = new Date().toISOString();
+	const resolution = {
+		by: "user",
+		at: nowIso,
+		decision,
+		category: cleanCategory,
+		reason: cleanReason,
+		receipt,
+	};
+
+	await withOwnerFileLock(cardsLockPath(root), async () => {
+		const latestRows = readJsonl(filePath);
+		const updated = latestRows.map((row) => (row?.id === targetId ? { ...row, status: nextStatus, resolution } : row));
+		writeJsonl(filePath, updated);
+	});
+
+	const feedbackEntry = {
+		id: targetId,
+		at: nowIso,
+		cardKind: targetCard.kind,
+		title: targetCard.title,
+		decision,
+		category: cleanCategory,
+		reason: cleanReason,
+		fingerprint: targetCard.cardFingerprint,
+		projects: targetCard.projects ?? [],
+		motifs: [],
+	};
+	appendJsonl(join(root, "taste-calibration.jsonl"), [feedbackEntry]);
+	recordFeedbackInIndex(root, feedbackEntry);
+
+	// If user marked false_analogy on a single related note, annotate it cleanly.
+	if (decision === "dismiss" && cleanCategory === "false_analogy" && (targetCard.relatedNotes?.length ?? 0) === 1) {
+		try {
+			await patchTwinDoc(root, {
+				path: targetCard.relatedNotes[0],
+				ops: [{
+					op: "append_evolution",
+					entry: `[user-dismissed: false_analogy] ${cleanReason || targetCard.title}`,
+				}],
+				message: `Log false analogy feedback on ${targetCard.relatedNotes[0]}`,
+				author: "taste-calibration",
+				authorRole: "calibration",
+			});
+		} catch {}
 	}
 
-	const parsed = extractSearchTerms(cleanQuery);
-	return units
-		.map(u => ({ ...u, score: scoreUnit(u.title, u.content, parsed) }))
-		.filter(u => u.score > 0)
-		.sort((a, b) => b.score - a.score)
-		.slice(0, cap);
+	return { id: targetId, status: nextStatus, decision, receipt };
 }
 
-export function listTwinChanges(root, { limit = 20 } = {}) {
-	const rows = readJsonl(join(root, "changes.jsonl"));
-	const reverted = new Set(rows.filter(r => r?.reverted).map(r => r.changeId));
-	return rows
-		.filter(r => !r?.reverted && r?.changeId)
-		.reverse()
-		.slice(0, Math.max(1, Number(limit) || 20))
-		.map(r => ({ ...r, reverted: reverted.has(r.changeId) }));
+export async function dismissTwinBriefing(root, id, opts = {}) {
+	return await resolveTwinActionCard(root, { id, decision: "dismiss", ...opts });
 }
 
-// --- Legacy Migration (reads twin-store.json read-only, never modifies it) ---
-
-function slugForLegacyCard(card) {
-	const ascii = String(card.title ?? "")
-		.toLowerCase()
-		.replace(/[^a-z0-9]+/g, "-")
-		.replace(/^-+|-+$/g, "")
-		.slice(0, 48);
-	if (ascii && ascii.length >= 3 && SLUG_RE.test(ascii)) return ascii;
-	const suffix = String(card.id ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 8) || randomBytes(4).toString("hex");
-	return `case-${suffix}`;
+export function readTasteCalibrationSummary(root, { limit = 15 } = {}) {
+	ensureDir(root);
+	const rows = readJsonl(join(root, "taste-calibration.jsonl"));
+	return rows.slice(-Math.max(1, limit)).reverse();
 }
 
-export async function migrateLegacyTwinStore(root, { dryRun = false } = {}) {
+// --- Synthesis & Scheduler State ---
+
+export function readSynthesisState(root) {
+	ensureDir(root);
+	const file = join(root, "synthesis-state.json");
+	const existed = existsSync(file);
+	const raw = readJson(file, {});
+	const state = {
+		initializedAt: raw?.initializedAt ?? new Date().toISOString(),
+		lastRunAt: raw?.lastRunAt ?? null,
+		lastStage1At: raw?.lastStage1At ?? null,
+		lastStage2At: raw?.lastStage2At ?? null,
+		lastAttemptAt: raw?.lastAttemptAt ?? null,
+		lastTrigger: raw?.lastTrigger ?? null,
+		lastStage: raw?.lastStage ?? null,
+		lastStatus: raw?.lastStatus ?? "idle",
+		lastSummary: raw?.lastSummary ?? null,
+		lastCommit: raw?.lastCommit ?? null,
+		lastSignalsCount: Number(raw?.lastSignalsCount ?? 0) || 0,
+		lastBriefingsCount: Number(raw?.lastBriefingsCount ?? 0) || 0,
+		lastError: raw?.lastError ?? null,
+		consecutiveErrors: Number(raw?.consecutiveErrors ?? 0) || 0,
+	};
+	if (!existed || !raw?.initializedAt) writeJson(file, state);
+	return state;
+}
+
+export function writeSynthesisState(root, patch = {}) {
+	ensureDir(root);
+	const file = join(root, "synthesis-state.json");
+	const current = readSynthesisState(root);
+	const next = { ...current, ...patch };
+	writeJson(file, next);
+	return next;
+}
+
+export function readSchedulerState(root) {
+	return readJson(join(root, "scheduler-state.json"), {
+		hostKind: null,
+		pid: null,
+		startedAt: null,
+		heartbeatAt: null,
+		activeRun: null,
+		lastTickAt: null,
+	});
+}
+
+export function readSchedulerLogs(root, { limit = 25 } = {}) {
+	const dir = join(root, "scheduler-logs");
+	if (!existsSync(dir)) return [];
+	const files = readdirSync(dir).filter((f) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).sort().reverse();
+	const out = [];
+	const cap = Math.max(1, Math.min(100, Number(limit) || 25));
+	for (const f of files) {
+		const rows = readJsonl(join(dir, f)).reverse();
+		for (const row of rows) {
+			out.push(row);
+			if (out.length >= cap) return out;
+		}
+	}
+	return out;
+}
+
+export function appendSchedulerLog(root, entry) {
+	const dir = join(root, "scheduler-logs");
+	ensureDir(dir);
+	appendJsonl(join(dir, `${todayIsoDate()}.jsonl`), [{ at: new Date().toISOString(), ...entry }]);
+}
+
+export async function acquireSynthesisLease(root, { holder = "synthesis-agent", leaseMinutes = 15 } = {}) {
+	ensureDir(root);
+	const leaseFile = join(root, "synthesis-lease.json");
+	return await withOwnerFileLock(lockPath(root), async () => {
+		const existing = readJson(leaseFile, null);
+		if (isLeaseActive(existing)) {
+			return { acquired: false, holder: existing.holder, expiresAt: existing.expiresAt };
+		}
+		const batchId = generateId("synth");
+		const expiresAt = new Date(Date.now() + Math.max(1, Number(leaseMinutes) || 15) * 60_000).toISOString();
+		writeJson(leaseFile, { batchId, holder, expiresAt });
+		return { acquired: true, batchId, holder, expiresAt };
+	});
+}
+
+export async function releaseSynthesisLease(root, batchId) {
+	ensureDir(root);
+	const leaseFile = join(root, "synthesis-lease.json");
+	return await withOwnerFileLock(lockPath(root), async () => {
+		if (!existsSync(leaseFile)) return { released: false };
+		const existing = readJson(leaseFile, null);
+		if (!batchId || existing?.batchId === batchId) {
+			unlinkSync(leaseFile);
+			return { released: true };
+		}
+		return { released: false };
+	});
+}
+
+// --- Overview (SQLite-backed, zero O(N) full-file scan) ---
+
+export function readTwinOverview(root) {
 	ensureTwinFiles(root);
-	const markerPath = join(root, ".migrated-from-twin-store");
-	if (existsSync(markerPath)) {
-		return { skipped: true, reason: "already migrated" };
-	}
-	const legacyPath = join(root, "twin-store.json");
-	if (!existsSync(legacyPath)) {
-		return { skipped: true, reason: "no twin-store.json found" };
-	}
+	const mind = readFileSync(join(root, "MIND.md"), "utf8");
+	const threads = readFileSync(join(root, "THREADS.md"), "utf8");
+	const notes = listIndexedNotes(root);
+	const pending = peekPendingSignals(root);
+	const untappedEpisodes = readUntappedEpisodes(root, { forceAll: true });
+	const activeCards = listTwinActionCards(root, { includeResolved: false, limit: 25 });
+	const recentResolvedCards = listTwinActionCards(root, { includeResolved: true, limit: 15 })
+		.filter((c) => !["unread", "pending_approval"].includes(c.status))
+		.slice(0, 6);
+	const settings = readTwinSettings(root);
+	const synthesisState = readSynthesisState(root);
+	const schedulerState = readSchedulerState(root);
 
-	const parsed = loadJSON(legacyPath, {});
-	const store = {
-		lenses: Array.isArray(parsed?.lenses) ? parsed.lenses : [],
-		mappings: Array.isArray(parsed?.mappings) ? parsed.mappings : [],
-		insights: Array.isArray(parsed?.insights) ? parsed.insights : [],
+	return {
+		mind,
+		threads,
+		notes,
+		pending,
+		untappedEpisodesCount: untappedEpisodes.length,
+		unreadBriefings: activeCards.filter((c) => c.status === "unread").length,
+		pendingApprovalCount: activeCards.filter((c) => c.status === "pending_approval").length,
+		recentCards: [...activeCards.slice(0, 8), ...recentResolvedCards.slice(0, 4)],
+		tasteSummary: readTasteCalibrationSummary(root, { limit: 8 }),
+		settings,
+		synthesisState,
+		schedulerState,
+		gitHead: readGitHead(root),
 	};
-	const allCards = [
-		...(store.lenses ?? []).map(c => ({ ...c, layer: c.layer || "lens" })),
-		...(store.mappings ?? []).map(c => ({ ...c, layer: c.layer || "mapping" })),
-		...(store.insights ?? []).map(c => ({ ...c, layer: c.layer || "insight" })),
-	].filter(c => !c.archived);
-
-	if (!allCards.length) {
-		if (!dryRun) writeAtomic(markerPath, new Date().toISOString() + "\n", 0o600);
-		return { skipped: true, reason: "no active legacy cards" };
-	}
-
-	const today = todayIsoDate();
-	const edits = [];
-	const claims = [];
-	const journalLines = [];
-	const usedSlugs = new Set();
-
-	for (const [idx, card] of allCards.entries()) {
-		const cardText = [
-			`[${card.layer}/${card.stage}] ${card.title}`,
-			card.summary,
-			card.coreRelation ? `结构: ${card.coreRelation}` : "",
-			card.externalField || card.principle ? `外部理论: ${[card.externalField, card.principle].filter(Boolean).join(" / ")}` : "",
-			card.mismatch ? `失配: ${card.mismatch}` : "",
-			card.diagnostic ? `检验: ${card.diagnostic}` : "",
-		].filter(Boolean).join("\n");
-
-		let sourceEventId = `preview-ev-${idx + 1}`;
-		if (!dryRun) {
-			const res = captureTwinEvent(root, {
-				kind: "note",
-				proposer: "model",
-				source: "legacy-twin-store",
-				text: cardText,
-				projectName: card.projects?.[0],
-			});
-			if (res.captured) {
-				sourceEventId = res.id;
-			} else {
-				// Duplicate already in inbox: look up matching id by text/source.
-				const inbox = readJsonl(join(root, "inbox.jsonl"));
-				const match = [...inbox].reverse().find(r => r.source === "legacy-twin-store" && r.text === truncateText(redactConversationText(cardText), EVENT_TEXT_MAX_CHARS));
-				sourceEventId = match?.id ?? sourceEventId;
-			}
-		}
-
-		const claimId = `cl-legacy-${String(card.id ?? idx).replace(/[^a-zA-Z0-9-]/g, "").slice(0, 12) || idx}`;
-		claims.push({
-			op: "add",
-			id: claimId,
-			text: `${card.title}: ${card.summary ?? ""}`.trim(),
-			proposer: "model",
-			projects: Array.isArray(card.projects) ? card.projects : [],
-			sourceEvents: [sourceEventId],
-			status: card.stage === "refuted" ? "refuted" : "open",
-		});
-
-		if (card.layer === "lens") {
-			edits.push({
-				path: "PROFILE.md",
-				action: "replace_section",
-				section: "近期关注",
-				content: [
-					...edits
-						.filter(e => e.path === "PROFILE.md" && e.section === "近期关注")
-						.map(e => e.content),
-					`- ${card.title}：${card.summary ?? ""}（迁移，待确认，claim:${claimId}）`,
-				].join("\n"),
-			});
-		} else if (card.layer === "mapping" && ["mapped", "diagnostic", "validated", "refuted"].includes(card.stage)) {
-			let slug = slugForLegacyCard(card);
-			if (usedSlugs.has(slug)) slug = `${slug.slice(0, 56)}-${idx}`;
-			usedSlugs.add(slug);
-			const md = [
-				`# ${card.title}`,
-				`- 状态: ${card.stage}`,
-				`- 项目: ${(card.projects ?? []).join(", ") || "未标注"}`,
-				`- 更新: ${today}`,
-				"",
-				"## 原始困惑",
-				card.summary ?? "",
-				"",
-				"## 去名词后的结构",
-				card.coreRelation ?? "待补充",
-				"",
-				"## 对应的学科与理论",
-				[card.externalField, card.principle].filter(Boolean).join(" · ") || "待补充",
-				"",
-				"## 关键失配",
-				card.mismatch ?? "待补充",
-				"",
-				"## 可判别的检验",
-				card.diagnostic ?? "待补充",
-				"",
-				"## 后来发生了什么",
-				card.evolutionNote ?? "由旧 twin-store.json 迁移，待继续验证。",
-				"",
-				"## 来源",
-				`- claim:${claimId}`,
-				"",
-			].join("\n");
-			edits.push({ path: `CASEBOOK/${slug}.md`, action: "write", content: md });
-		} else if (card.layer === "mapping") {
-			edits.push({
-				path: "THREADS.md",
-				action: "append",
-				content: `- [spark] ${card.title}：${card.summary ?? ""}（${(card.projects ?? []).join("/") || "未标注"}，${today}，claim:${claimId}）`,
-			});
-		} else {
-			journalLines.push(`- ${card.title}：${card.summary ?? ""}（迁移，claim:${claimId}）`);
-		}
-	}
-
-	// Keep only the last combined replace_section for PROFILE.md 近期关注
-	const dedupedEdits = [];
-	let lastProfileFocus = null;
-	for (const e of edits) {
-		if (e.path === "PROFILE.md" && e.section === "近期关注") lastProfileFocus = e;
-		else dedupedEdits.push(e);
-	}
-	if (lastProfileFocus) dedupedEdits.unshift(lastProfileFocus);
-
-	const payload = {
-		reason: "迁移旧 twin-store",
-		edits: dedupedEdits,
-		claims,
-		...(journalLines.length ? { journal: journalLines.join("\n") } : {}),
-	};
-
-	if (dryRun) {
-		return { dryRun: true, cardsCount: allCards.length, payload };
-	}
-
-	const applied = await applyTwinEdits(root, payload, { holder: "migration" });
-	writeAtomic(markerPath, new Date().toISOString() + "\n", 0o600);
-	return { skipped: false, cardsCount: allCards.length, ...applied };
 }

@@ -224,7 +224,7 @@
   min-width: 0;
 }
 
-#companion-page :where(input, textarea) {
+#companion-page :where(input, textarea, select) {
   background: var(--surface);
   color: var(--ink);
   font: inherit;
@@ -233,7 +233,7 @@
   border: 1px solid var(--line);
   border-radius: 8px;
 }
-#companion-page :where(input, textarea):focus {
+#companion-page :where(input, textarea, select):focus {
   outline: 2px solid var(--primary);
   outline-offset: 1px;
 }
@@ -349,6 +349,10 @@
   font-size: 13px;
   font-weight: 600;
   overflow-wrap: anywhere;
+}
+.cp-item-top small {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .cp-item-actions {
   display: flex;
@@ -540,6 +544,83 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+.cp-briefing {
+  border-color: color-mix(in srgb, var(--warning-ink) 35%, var(--line));
+}
+.cp-headings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.cp-tag {
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+.cp-note-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.cp-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.cp-grid-2 .cp-item-top {
+  flex-wrap: wrap;
+}
+.cp-grid-2 .cp-item-top strong {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+.cp-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  padding-top: 18px;
+}
+.cp-diff-pre {
+  max-height: 60dvh;
+}
+.cp-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.cp-filter-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.cp-scope-select {
+  font: inherit;
+  font-size: 11px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface, transparent);
+  color: inherit;
+}
+.cp-approval-card {
+  border-color: var(--accent);
+}
+.cp-btn.warn {
+  border-color: var(--warn, #b45309);
+  color: var(--warn, #b45309);
+}
+.cp-btn.danger {
+  border-color: var(--danger, #b91c1c);
+  color: var(--danger, #b91c1c);
 }
 
 @media (max-width: 720px) {

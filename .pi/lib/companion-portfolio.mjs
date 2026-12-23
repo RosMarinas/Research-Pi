@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { canonicalProjectRootForPath, readTwinSettings, resolveProjectEntryForCwd } from "./companion-settings.mjs";
 import { loadJSON } from "./companion-twin.mjs";
 import { readProjectAnchor } from "./project-view.mjs";
 import { listResearchBranches, researchBranchContext } from "./research-branches.mjs";
@@ -44,18 +46,6 @@ function isExistingDirectory(path) {
 	} catch {
 		return false;
 	}
-}
-
-function canonicalProjectRootForPath(dir) {
-	const norm = normalizePath(dir);
-	if (!norm) return dir;
-	const marker = `${sep}.worktrees${sep}`;
-	const idx = norm.indexOf(marker);
-	if (idx > 0) {
-		const repoRoot = norm.slice(0, idx);
-		if (isExistingDirectory(repoRoot)) return repoRoot;
-	}
-	return norm;
 }
 
 function isWorktreePath(dir) {
@@ -135,10 +125,30 @@ function parseTimestampMs(value) {
 
 export function discoverPortfolioWorkspaces(paths, { includeDiscovered = true } = {}) {
 	const { stateRoot, compRoot, runtimeRoot } = resolvePortfolioPaths(paths);
-	const registered = extractWorkspaceList(loadJSON(join(compRoot, "workspaces.json"), []));
-	const excluded = extractWorkspaceList(loadJSON(join(compRoot, "excluded-workspaces.json"), []));
+	const settings = readTwinSettings(compRoot);
+	const projectMap = settings?.scope?.projects ?? {};
+	const registered = [];
+	const excluded = [];
+	const workspaceModes = {};
+
+	for (const [rawPath, entry] of Object.entries(projectMap)) {
+		const norm = normalizePath(rawPath);
+		if (!norm) continue;
+		const mode = entry?.mode ?? "full";
+		workspaceModes[norm] = mode;
+		if (mode === "excluded") excluded.push(norm);
+		else registered.push(norm);
+	}
 	const registeredSet = new Set(registered);
 	const excludedSet = new Set(excluded);
+	const isExcludedPath = (p) => {
+		if (!p) return false;
+		if (excludedSet.has(p)) return true;
+		const canon = canonicalProjectRootForPath(p);
+		if (canon && excludedSet.has(canon)) return true;
+		const matched = resolveProjectEntryForCwd(settings, p);
+		return matched?.entry?.mode === "excluded";
+	};
 
 	const discovered = [];
 	const discoveredSeen = new Set();
@@ -164,9 +174,10 @@ export function discoverPortfolioWorkspaces(paths, { includeDiscovered = true } 
 				if (!norm || discoveredSeen.has(norm)) continue;
 				if (!isExistingDirectory(norm)) continue;
 				if (existsSync(join(norm, ".companion-root"))) continue;
-				if (excludedSet.has(norm)) continue;
+				if (isExcludedPath(norm)) continue;
 				if (isTempTestDir(norm) && !registeredSet.has(norm)) continue;
 				discoveredSeen.add(norm);
+				if (!workspaceModes[norm]) workspaceModes[norm] = settings.scope.defaultDiscoveredMode ?? "read_only";
 				discovered.push(norm);
 			}
 		}
@@ -175,20 +186,46 @@ export function discoverPortfolioWorkspaces(paths, { includeDiscovered = true } 
 	const active = [];
 	const activeSeen = new Set();
 	for (const candidate of registered) {
-		if (activeSeen.has(candidate) || excludedSet.has(candidate) || !isExistingDirectory(candidate)) continue;
+		if (activeSeen.has(candidate) || isExcludedPath(candidate) || !isExistingDirectory(candidate)) continue;
 		if (existsSync(join(candidate, ".companion-root"))) continue;
 		activeSeen.add(candidate);
 		active.push(candidate);
 	}
 	for (const candidate of discovered) {
-		if (activeSeen.has(candidate) || excludedSet.has(candidate) || !isExistingDirectory(candidate)) continue;
+		if (activeSeen.has(candidate) || isExcludedPath(candidate) || !isExistingDirectory(candidate)) continue;
 		if (existsSync(join(candidate, ".companion-root"))) continue;
 		if (isTempTestDir(candidate) && !registeredSet.has(candidate)) continue;
 		activeSeen.add(candidate);
 		active.push(candidate);
 	}
 
-	return { registered, discovered, excluded, active };
+	return { registered, discovered, excluded, active, workspaceModes };
+}
+
+function statSignature(filePath) {
+	try {
+		const st = statSync(filePath);
+		return `${Math.floor(st.mtimeMs)}:${st.size}`;
+	} catch {
+		return "missing";
+	}
+}
+
+export function computePortfolioFingerprint(paths) {
+	const { active, workspaceModes } = discoverPortfolioWorkspaces(paths);
+	const items = [];
+	for (const dir of active) {
+		if (workspaceModes[dir] === "excluded") continue;
+		const sig = [
+			dir,
+			statSignature(join(dir, ".pi", "research", "ANCHOR.md")),
+			statSignature(join(dir, ".pi", "research", "experiments.jsonl")),
+			statSignature(join(dir, ".git", "HEAD")),
+		].join("|");
+		items.push({ workspaceRoot: dir, signature: sig });
+	}
+	const fingerprint = createHash("sha256").update(JSON.stringify(items)).digest("hex").slice(0, 24);
+	return { fingerprint, count: items.length, items };
 }
 
 function summarizeBranch(scope, snapshot, fallbackRoot) {

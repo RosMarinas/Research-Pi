@@ -302,7 +302,9 @@ async function spawnCore(argv, { background = false, preparedConfig } = {}) {
 	args.push(
 		"--theme", join(packageRoot, ".pi", "themes"),
 		"--session-dir", paths.sessionDir,
-		"--append-system-prompt", join(packageRoot, ".pi", "APPEND_SYSTEM.md"),
+		...(existsSync(join(process.cwd(), ".companion-root"))
+			? []
+			: ["--append-system-prompt", join(packageRoot, ".pi", "APPEND_SYSTEM.md")]),
 	);
 	for (const extension of researchPiExtensions(packageRoot, {
 		web: web.enabled || nativeRuntime,

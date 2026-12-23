@@ -110,56 +110,48 @@ Extension 在 Pi 宿主进程内运行，不属于模型 shell，因此只加载
 
 退出使用 `/quit`，也可以连续按两次 `Ctrl+C`。
 
-### 个人科研助理（本地记忆层 + dots 接入）
+### 个人科研数字孪生（V4 Vault：SQLite FTS5 + 两阶段做梦 + Action Cards + Dots 对等接入）
 
 定位：
-- **Research Pi** 是本机记忆层与项目数据接口：负责零成本事件捕获、Markdown 记忆文件、论断来源图、检索、项目脉络与只读影子 Leader 会诊。
-- **Web Hub 双栏 Companion**（侧边栏 Compass 入口）提供左栏 **Companion Host** 对话工作台与右栏 **Companion Inspector**（`Memory`、`Inbox & Projects`、`Dots` 三标签页），可直接浏览/编辑记忆、查看各项目脉络、手动整编或回滚变更。
-- **dots**（或任意 MCP 客户端）是远程推理、心跳整编和主动提醒入口；Pi 本地仅在超过阈值且无人租用时兜底整编。
-- **项目 Leader** 不再常驻注入孪生摘要，仅在需要时按需调用 `research_companion_brief` / `research_portfolio_pulse` / `consult_project_leader`，并在研究者亲口表达品味或类比时用 `twin_capture`（或 `/twin <内容>`）提交事件。
+- **V4 Agent 原生数字孪生**：细节留在各项目工作区，孪生聚焦**抽象涌现、跨项目结构映射、失效类比边界、外信息独立性与研究者品味演化**。
+- **双脑对等**：本地 **Companion Host + 调度器** 与 **OpenAI Dots（stdio MCP v4.0.0 + `SKILL.md`）** 共享完全相同的 15 个工具。
+- **Web Hub 双栏 Companion**（侧边栏 Compass 入口）提供左栏持久对话工作台与右栏四标签页（`Inbox & Cards`、`Memory Vault`、`Routines & Scope`、`Settings & Dots`），支持 SQLite trigram FTS5 实时检索、`MIND.md` 审批保护、Git Diff 与回滚、手动触发快速做梦 / 深度综合，以及按项目设置 `full | read_only | excluded` 范围权限。
+- **项目 Leader** 自动获得紧凑且只读的 `<research_twin_ambient_recall>` 环境召回（`<15ms`、`<=1400` 字符）；独立形成 `preliminaryHypothesis` 后可调用 `ask_research_twin(depth="quick"|"deep")` 挑战盲区，或使用 `/twin [recall|cards|approve|dismiss|dream|mute|scope|forget|<想法>]`。
 
-**本地文件布局**（位于 `pi companion status` 显示的目录）
+**本地文件布局**（位于 `pi companion status` 显示的独立 Git Vault）
 
-- `PROFILE.md`：研究者画像（品味、透镜与张力、母问题、近期关注、纠正与禁忌，上限 4000 字）
-- `THREADS.md`：开放问题与火花（上限 8000 字）
-- `CASEBOOK/<slug>.md`：完整抽象与迁移案例（含去名词后的结构、对应学科、关键失配、可判别检验及失败类比，上限 12000 字）
-- `journal/YYYY-MM-DD.md`：每日认知演化日志
-- `claims.jsonl`：论断与来源图（落实外信息原则：`restates` 不新增独立来源，无 `exp:` 证据自动降级为 `open`）
-- `inbox.jsonl` / `inbox-done.jsonl` / `inbox-lease.json`：待整编原始事件与租约
-- `changes.jsonl` / `history/` / `CHANGELOG.md`：每次整编的审计与一键回滚备份
+- `MIND.md`：研究者的母问题、研究哲学与硬性护栏（受写入锁保护：后台代理不可直接改写，须经 `mind_proposal` Action Card 或用户明确指令审批更新）
+- `THREADS.md`：跨项目活跃前沿、假说与待解张力
+- `notes/<slug>.md`：带 YAML frontmatter 的结构化笔记（记录 `origin_refs` 独立信源根哈希以落实 LDPC 外信息原则；纯模型猜测未获独立用户/实验信源前有效置信度封顶 `0.50`）
+- 本地状态：`twin-index-v4.sqlite`、`twin-settings.json`、`routines.json`、`signals.jsonl`、`briefings.jsonl`、`episode-cursors.json`
 
-**四种节奏**
+**两阶段算力与可配置后台例行任务（Routines）**
 
-1. **捕获（实时，零 LLM）**：`record_experiment`（仅 invalid / validity_failure / valid+confirmatory|diagnostic）、`record_research_transition`（全部）、`session_compact`（仅前沿状态变化）、`/twin` 与 `twin_capture`、`companion chat` 均只追加写入 `inbox.jsonl`。
-2. **整编（批量）**：默认由 dots 在心跳任务中调用 `twin_pending` 领取批次并用 `twin_apply_edits` 原子提交；Pi 仅在超过阈值且无人租用时在本地兜底（可通过 `RESEARCH_PI_TWIN_LOCAL_AFTER_HOURS` 设置，默认 `24` 小时，`0` 表示关闭；`RESEARCH_PI_DISABLE_AUTO_TWIN=1` 禁用后台调度）。
-3. **推理（低频）**：由 dots 结合 `twin_core`、`twin_search`（检索 CASEBOOK 作为少样本抽象范例）、`project_pulse` 与 `project_consult` 完成。
-4. **提醒（高门槛）**：只在会改变近期研究决策、推翻关键前提或使搁置方案变得可检验时主动提醒。
+- **Stage 1 快速做梦（Fast Dreamer）**：低思考快筛（默认超时 `180s` / 3 分钟），执行 5 条噪声过滤后消化待处理信号与多项目会话增量，高张力时唤醒 Stage 2。
+- **Stage 2 深度综合（Deep Synthesis & Routines）**：高思考多步巡检（默认预算 `600s` / 10 分钟、上限 `20` 步），内置 5 套例行技能（`episodic-dream`、`cross-project-patrol`、`staleness-and-calibration`、`memory-defrag`、`taste-and-mind-review`）。
+- 环境变量 `RESEARCH_PI_DISABLE_AUTO_TWIN=1` 可完全禁用后台自动调度。
 
 **接入 dots 与常用命令**
 
 使用源码时可把 `pi` 换成 `./run-pi.sh`。
 
 ```bash
-pi companion dots --zip ~/Desktop/research-pi-companion.zip   # 导出本机 dots 插件包
-pi companion dots                                             # 查看启动说明、心跳指令与 MCP 配置
-pi companion core                                             # 查看画像、火花、CASEBOOK 索引与待整编计数
-pi companion search '信用分配'                                 # 检索记忆（CASEBOOK 返回全文）
-pi companion case <slug>                                      # 读取单个案例
-pi companion capture --proposer user '一条研究直觉'             # 手动写入原始事件
-pi companion pending --peek                                   # 查看待整编事件与租约状态
-pi companion consolidate --if-due                             # 手动触发本地兜底整编
-pi companion changes && pi companion revert <changeId>        # 查看或撤销整编变更
-pi companion migrate-twin --dry-run                           # 预览从旧 twin-store.json 迁移
-pi companion pulse                                            # 查看跨项目现场脉络
-pi companion recent                                           # 查看各项目近期去重实验证据
-pi companion consult <project> '问题'                          # 只读呼叫项目影子 Leader
+pi companion status                                            # 初始化/清理旧版遗留文件并同步 SQLite 索引
+pi companion overview                                          # 查看 MIND/THREADS、笔记索引、Action Cards 与例行任务
+pi companion search "LDPC"                                     # 使用本地 SQLite trigram FTS5 检索记忆
+pi companion doc notes/ldpc-kv.md                              # 读取完整 YAML+Markdown 笔记（含 sha256）
+pi companion signal --proposer user '一条研究直觉'              # 追加高张力信号（保留原话 quote）
+pi companion dream [--deep]                                    # 手动运行 Stage 1 快速做梦（加 --deep 运行 Stage 2 深度综合）
+pi companion cards [list|approve <id>|dismiss <id>]            # 审批或驳回 Action Cards（驳回理由记入品味校准）
+pi companion routines [list|enable <id>|disable <id>]          # 查看或开关后台例行任务
+pi companion scope set /path/to/project full|read_only|excluded
+pi companion mute 2h                                           # 临时开启隐身暂停（2h / 24h / off）
+pi companion history [--diff <hash>] && pi companion revert <hash>
+pi companion ask '问题' --hypothesis '我当前的独立判断' --depth deep
+pi companion dots                                              # 查看 Dots / Claude / Codex MCP 配置与启动说明
 ```
 
-在支持个人 ZIP 导入的账号上，打开 [ChatGPT 网页端的 Plugins](https://chatgpt.com/plugins)，点 **Add ZIP file**，选择导出的 ZIP，再点 **Add plugin**。插件内已配好本机 stdio MCP，无需再添加自定义 MCP 服务器。若提示缺少 `interface`，请用新版命令重新导出，点 **Choose file** 重新选择文件。见 [OpenAI 的插件导入说明](https://help.openai.com/en/articles/20001256-plugins-in-chatgpt)。
-
-在同一账号的 ChatGPT 桌面端安装或启用 **Research Pi Companion**，按[连接电脑说明](https://learn.chatgpt.com/docs/dots/computers-and-apps)授权运行 Pi 的这台电脑。先请 dot 在本机任务里调用 `twin_core` 和 `twin_pending({"peek":true})`，核对待整编数量。再发送 `pi companion dots` 输出的启动说明。需要定期写入科研记忆时，再发送心跳指令。
-
-MCP 服务 `pi companion mcp` 提供 11 个工具，包括 `twin_core`、`twin_search`、`twin_case`、`twin_capture`、`twin_pending`、`twin_apply_edits`、`twin_changes`、`twin_revert`、`project_pulse`、`project_recent`、`project_consult`。
+MCP 服务 `pi companion mcp`（v4.0.0）提供 15 个对等工具：`twin_overview`、`twin_search`、`twin_read_doc`、`twin_patch_doc`、`twin_write_doc`、`twin_delete_note`、`twin_signal`、`twin_pending_signals`、`twin_cards`、`twin_routines`、`twin_settings`、`twin_history`、`project_pulse`、`project_inspect`、`project_consult`。
 
 ## 2. 怎样描述科研任务
 

@@ -17,9 +17,9 @@ import { redactConversationText } from "./sensitive-text.mjs";
 const DEFAULT_HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const CROSS_PROJECT_ACTOR_ID = "twin:cross-project";
 const MAX_DIR_ENTRIES = 80;
-const MAX_READ_LINES = 160;
-const MAX_READ_BYTES = 12 * 1024;
-const MAX_SEARCH_HITS = 30;
+const MAX_READ_LINES = 260;
+const MAX_READ_BYTES = 24 * 1024;
+const MAX_SEARCH_HITS = 40;
 const MAX_SEARCH_FILE_BYTES = 1024 * 1024;
 const MAX_SEARCH_FILES = 500;
 const VALID_STATUSES = new Set(["verified", "open_bottleneck", "partial"]);
@@ -131,7 +131,7 @@ function createReadOnlySandbox(workspaceRoot) {
 			.join("\n");
 		let truncated = end < allLines.length;
 		if (content.length > MAX_READ_BYTES) {
-			content = content.slice(0, MAX_READ_BYTES) + "\n... [truncated at 12KB]";
+			content = content.slice(0, MAX_READ_BYTES) + "\n... [truncated at 24KB]";
 			truncated = true;
 		}
 		return {
@@ -225,6 +225,80 @@ function normalizeStringList(value, limit = 20) {
 		.slice(0, limit);
 }
 
+export async function inspectPortfolioProject(
+	paths,
+	{ project, branch, op = "list_dir", path = ".", startLine, endLine, query, limit = 8, workspaces } = {},
+) {
+	const target = await resolvePortfolioTarget(paths, { project, branch, workspaces });
+	const cleanOp = String(op ?? "list_dir").trim();
+
+	if (cleanOp === "recent_evidence") {
+		let anchor = null;
+		try {
+			anchor = await readProjectAnchor(target.workspaceRoot);
+		} catch {
+			anchor = null;
+		}
+		let experiments = [];
+		try {
+			experiments = await readRecentExperiments(join(target.workspaceRoot, ".pi", "research", "experiments.jsonl"));
+		} catch {
+			experiments = [];
+		}
+		const view = buildProjectView({
+			runtime: target.runtime,
+			snapshot: target.snapshot,
+			anchor,
+			experiments,
+		});
+		const renderedView = redactConversationText(
+			renderProjectView(view, { snapshot: true, includeDirectedMessages: false }),
+		);
+		const cap = Math.max(1, Math.min(30, Number(limit) || 8));
+		const mergedById = new Map();
+		for (const item of experiments ?? []) {
+			if (!item?.id || item.origin) continue;
+			mergedById.set(item.id, item);
+		}
+		for (const item of Array.isArray(target.snapshot?.evidence) ? target.snapshot.evidence : []) {
+			if (!item?.id || item.origin) continue;
+			mergedById.set(item.id, item);
+		}
+		const recentExperiments = [...mergedById.values()]
+			.slice(-cap)
+			.reverse()
+			.map((exp) => ({
+				id: exp.id ?? null,
+				timestamp: exp.timestamp ?? null,
+				evidenceMode: exp.evidenceMode ?? null,
+				validityJudgment: exp.validityJudgment ?? null,
+				question: redactConversationText(String(exp.question ?? "").slice(0, 400)),
+				observation: redactConversationText(String(exp.observation ?? "").slice(0, 600)),
+				conclusion: redactConversationText(String(exp.conclusion ?? "").slice(0, 600)),
+				artifacts: Array.isArray(exp.artifacts) ? exp.artifacts.slice(0, 8) : [],
+			}));
+		return {
+			op: "recent_evidence",
+			project: target.projectName,
+			projectKey: target.projectKey,
+			branch: target.branchName,
+			workspaceRoot: target.workspaceRoot,
+			projectView: renderedView.slice(0, MAX_READ_BYTES),
+			recentExperiments,
+		};
+	}
+
+	const sandbox = createReadOnlySandbox(target.workspaceRoot);
+	const result = sandbox.exec({ op: cleanOp, path, startLine, endLine, query });
+	return {
+		project: target.projectName,
+		projectKey: target.projectKey,
+		branch: target.branchName,
+		workspaceRoot: target.workspaceRoot,
+		...result,
+	};
+}
+
 export async function consultProjectLeader(
 	paths,
 	{ project, branch, question, callerCwd, complete, settings, maxSteps = 4, workspaces } = {},
@@ -299,7 +373,7 @@ export async function consultProjectLeader(
 		"A colleague Leader from another project is asking a technical or conceptual question.",
 		"Answer accurately from this project's real code, docs, experiments, and transitions. Never fabricate measurements or file contents.",
 		"You have NO shell, NO writes, and NO recursive consultations. You may only request bounded read-only file/dir/search inspections.",
-		'Return JSON only: either {"action":"inspect","reads":[{"op":"list_dir","path":"."},{"op":"read_file","path":"...","startLine":1,"endLine":160},{"op":"search_text","query":"...","path":"."}]} (at most 3 reads per step) OR {"action":"answer","answer":"...","citedFiles":["..."],"citedRecords":["..."],"status":"verified"|"open_bottleneck"|"partial"}.',
+		'Return JSON only: either {"action":"inspect","reads":[{"op":"list_dir","path":"."},{"op":"read_file","path":"...","startLine":1,"endLine":260},{"op":"search_text","query":"...","path":"."}]} (at most 3 reads per step) OR {"action":"answer","answer":"...","citedFiles":["..."],"citedRecords":["..."],"status":"verified"|"open_bottleneck"|"partial"}.',
 	].join("\n");
 
 	const evidenceLog = [];

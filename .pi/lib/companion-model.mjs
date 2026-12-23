@@ -32,7 +32,7 @@ function lookupModel(runtime, spec) {
 // coding agent, load instructions, tools, user profiles or reuse a session ID.
 export function createCompletion(paths) {
 	let runtime;
-	return async ({ systemPrompt, input }, { model, thinking, preferredModel, fallbackModel }) => {
+	return async ({ systemPrompt, input }, { model, thinking, preferredModel, fallbackModel, signal }) => {
 		const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
 		runtime ??= await ModelRuntime.create({
 			authPath: join(paths.agentDir, "auth.json"), modelsPath: join(paths.agentDir, "models.json"),
@@ -50,7 +50,12 @@ export function createCompletion(paths) {
 		}
 		const reply = await runtime.completeSimple(target, {
 			systemPrompt, messages: [{ role: "user", content: input, timestamp: Date.now() }],
-		}, { reasoning: thinking === "off" ? undefined : thinking, maxTokens: Math.min(target.maxTokens, 16384), maxRetries: 0 });
+		}, {
+			reasoning: thinking === "off" ? undefined : thinking,
+			maxTokens: Math.min(target.maxTokens, 16384),
+			maxRetries: 0,
+			...(signal ? { signal } : {}),
+		});
 		if (reply.stopReason !== "stop") {
 			throw new Error(redactConversationText(`${target.provider}/${target.id} stopped (${reply.stopReason}): ${reply.errorMessage ?? "No complete response"}`));
 		}

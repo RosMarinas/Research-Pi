@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { CONFIG_DIR_NAME, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { captureTwinEvent, resolveAutoCaptureTwinRoot, shouldCaptureExperiment } from "../lib/companion-twin.mjs";
+import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
+import { captureTwinSignal, evaluateTwinStaleness, shouldCaptureExperiment } from "../lib/companion-twin.mjs";
 import {
 	readRuntimeSnapshot,
 	recordRuntimeEvidence,
@@ -275,17 +276,29 @@ export default function (pi: ExtensionAPI) {
 					pi.appendEntry<ExperimentRecord>("research-experiment", record);
 					try {
 						if (shouldCaptureExperiment(record)) {
-							const twinRoot = resolveAutoCaptureTwinRoot(HARNESS_ROOT, { cwd: runtime.workspaceRoot || ctx.cwd });
-							if (twinRoot) {
-								captureTwinEvent(twinRoot, {
-									kind: "experiment",
+							const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: runtime.workspaceRoot || ctx.cwd });
+							if (policy?.canCapture) {
+								const isFailure = record.validityJudgment === "invalid" || record.evidenceMode === "validity_failure";
+								const signalText = [record.question, record.observation, record.conclusion].filter(Boolean).join("\n");
+								await captureTwinSignal(policy.root, {
+									kind: isFailure ? "validity_failure" : "experiment",
 									proposer: "experiment",
 									source: "record_experiment",
+									highTension: isFailure,
 									projectKey: runtime.projectKey,
 									projectName: basename(runtime.workspaceRoot || ctx.cwd),
 									branchName: runtime.branchName ?? undefined,
+									workspaceRoot: runtime.workspaceRoot || ctx.cwd,
+									pointer: `exp:${runtime.projectKey}:${record.id}`,
 									refs: [`exp:${runtime.projectKey}:${record.id}`],
-									text: [record.question, record.observation, record.conclusion].filter(Boolean).join("\n"),
+									text: signalText,
+								});
+								await evaluateTwinStaleness(policy.root, {
+									eventKind: isFailure ? "validity_failure" : "experiment",
+									projectKey: runtime.projectKey,
+									projectName: basename(runtime.workspaceRoot || ctx.cwd),
+									text: signalText,
+									ref: `exp:${runtime.projectKey}:${record.id}`,
 								});
 							}
 						}
@@ -312,17 +325,29 @@ export default function (pi: ExtensionAPI) {
 			}
 			try {
 				if (shouldCaptureExperiment(record)) {
-					const twinRoot = resolveAutoCaptureTwinRoot(HARNESS_ROOT, { cwd: runtime?.workspaceRoot || ctx.cwd });
-					if (twinRoot) {
-						captureTwinEvent(twinRoot, {
-							kind: "experiment",
+					const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: runtime?.workspaceRoot || ctx.cwd });
+					if (policy?.canCapture) {
+						const isFailure = record.validityJudgment === "invalid" || record.evidenceMode === "validity_failure";
+						const signalText = [record.question, record.observation, record.conclusion].filter(Boolean).join("\n");
+						await captureTwinSignal(policy.root, {
+							kind: isFailure ? "validity_failure" : "experiment",
 							proposer: "experiment",
 							source: "record_experiment",
+							highTension: isFailure,
 							projectKey: runtime.projectKey,
 							projectName: basename(runtime.workspaceRoot || ctx.cwd),
 							branchName: runtime.branchName ?? undefined,
+							workspaceRoot: runtime?.workspaceRoot || ctx.cwd,
+							pointer: `exp:${runtime.projectKey}:${record.id}`,
 							refs: [`exp:${runtime.projectKey}:${record.id}`],
-							text: [record.question, record.observation, record.conclusion].filter(Boolean).join("\n"),
+							text: signalText,
+						});
+						await evaluateTwinStaleness(policy.root, {
+							eventKind: isFailure ? "validity_failure" : "experiment",
+							projectKey: runtime.projectKey,
+							projectName: basename(runtime.workspaceRoot || ctx.cwd),
+							text: signalText,
+							ref: `exp:${runtime.projectKey}:${record.id}`,
 						});
 					}
 				}
