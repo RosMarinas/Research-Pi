@@ -43,6 +43,7 @@
     "docs/subagent-conversations.md",
     "integrations/vscode-terminal/",
     "integrations/antigravity/",
+    "integrations/dots/",
     "scripts/package-vscode-terminal.py",
     "scripts/prepare-web.mjs",
     "scripts/prepare-pi.mjs",

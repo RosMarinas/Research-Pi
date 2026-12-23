@@ -204,6 +204,55 @@ hint.hidden = true;
 canvas.append(hint);
 board.append(canvas);
 $("main").replaceWith(board);
+// Keep the live panes mounted underneath the personal view, including editor drafts.
+const companionButton = $("#companion-open");
+icon(companionButton.firstElementChild, "compass");
+const companionPage = make("section", "");
+companionPage.id = "companion-page";
+companionPage.hidden = true;
+shell.append(companionPage);
+let companionClient;
+function closeCompanion() {
+  if (companionPage.hidden) return;
+  companionPage.hidden = true;
+  board.inert = false;
+  shell.classList.remove("view-companion");
+  companionButton.setAttribute("aria-pressed", "false");
+  companionClient?.hide();
+  const url = new URL(location.href);
+  for (const k of ["companion", "tab", "run", "item"]) url.searchParams.delete(k);
+  history.replaceState(null, "", url);
+  draw();
+}
+async function showCompanion() {
+  document.body.classList.remove("open");
+  companionPage.hidden = false;
+  board.inert = true;
+  shell.classList.add("view-companion");
+  companionButton.setAttribute("aria-pressed", "true");
+  try {
+    const { mountCompanion } = await import("./companion.js");
+    if (companionPage.hidden) return;
+    companionClient ??= mountCompanion(companionPage, {
+      home: closeCompanion,
+      menu: toggleSidebar,
+      needsMenu,
+      poller,
+      workspaces: () => projects,
+      openProject: (p) => { closeCompanion(); switchProject(p); },
+      canPick: sessionInfo.localCapabilities.folderPicker,
+      canReveal: sessionInfo?.localCapabilities?.revealInFinder !== false,
+    });
+    await companionClient.show();
+  } catch (e) {
+    companionPage.textContent = e.message;
+    const back = make("button", "ui-btn ui-btn-ghost", "Back to workspace");
+    back.onclick = closeCompanion;
+    companionPage.append(back);
+    companionClient = undefined;
+  }
+}
+companionButton.onclick = () => void showCompanion();
 const title = (id) =>
   id === runtimePane
     ? "Runtime"
@@ -294,6 +343,7 @@ function closePane(id) {
   nav();
 }
 function openTile(p, actor, source) {
+  closeCompanion();
   if (p !== project) switchProject(p);
   const existing = leaves(state.tree).find((n) => n.actor === actor);
   if (existing) {
@@ -1157,7 +1207,7 @@ const nav = createSidebar({
   stopHost,
   actorListState,
   treeName,
-  activate,
+  activate: id => { closeCompanion(); activate(id); },
   frames,
   place,
   bindDrag,
@@ -1224,6 +1274,7 @@ async function refreshActors() {
   }
 }
 function switchProject(p) {
+  closeCompanion();
   if (p.id === project?.id) {
     document.body.classList.remove("open");
     return;
@@ -1537,6 +1588,8 @@ async function bootWorkspace() {
       starterCards((text) => openDialog("", text), "Start with a question"));
     error.replaceChildren(page);
   }
+  companionButton.hidden = false;
+  if (new URLSearchParams(location.search).has("companion")) await showCompanion();
 }
 function renderRemoteAuth() {
   const form = make("form", "remote-auth-card");

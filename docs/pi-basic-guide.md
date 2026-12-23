@@ -110,6 +110,49 @@ Extension 在 Pi 宿主进程内运行，不属于模型 shell，因此只加载
 
 退出使用 `/quit`，也可以连续按两次 `Ctrl+C`。
 
+### 个人科研数字孪生（V4 Vault：SQLite FTS5 + 两阶段做梦 + Action Cards + Dots 对等接入）
+
+定位：
+- **V4 Agent 原生数字孪生**：细节留在各项目工作区，孪生聚焦**抽象涌现、跨项目结构映射、失效类比边界、外信息独立性与研究者品味演化**。
+- **双脑对等**：本地 **Companion Host + 调度器** 与 **OpenAI Dots（stdio MCP v4.0.0 + `SKILL.md`）** 共享完全相同的 15 个工具。
+- **Web Hub 双栏 Companion**（侧边栏 Compass 入口）提供左栏持久对话工作台与右栏四标签页（`Inbox & Cards`、`Memory Vault`、`Routines & Scope`、`Settings & Dots`），支持 SQLite trigram FTS5 实时检索、`MIND.md` 审批保护、Git Diff 与回滚、手动触发快速做梦 / 深度综合，以及按项目设置 `full | read_only | excluded` 范围权限。
+- **项目 Leader** 自动获得紧凑且只读的 `<research_twin_ambient_recall>` 环境召回（`<15ms`、`<=1400` 字符）；独立形成 `preliminaryHypothesis` 后可调用 `ask_research_twin(depth="quick"|"deep")` 挑战盲区，或使用 `/twin [recall|cards|approve|dismiss|dream|mute|scope|forget|<想法>]`。
+
+**本地文件布局**（位于 `pi companion status` 显示的独立 Git Vault）
+
+- `MIND.md`：研究者的母问题、研究哲学与硬性护栏（受写入锁保护：后台代理不可直接改写，须经 `mind_proposal` Action Card 或用户明确指令审批更新）
+- `THREADS.md`：跨项目活跃前沿、假说与待解张力
+- `notes/<slug>.md`：带 YAML frontmatter 的结构化笔记（记录 `origin_refs` 独立信源根哈希以落实 LDPC 外信息原则；纯模型猜测未获独立用户/实验信源前有效置信度封顶 `0.50`）
+- 本地状态：`twin-index-v4.sqlite`、`twin-settings.json`、`routines.json`、`signals.jsonl`、`briefings.jsonl`、`episode-cursors.json`
+
+**两阶段算力与可配置后台例行任务（Routines）**
+
+- **Stage 1 快速做梦（Fast Dreamer）**：低思考快筛（默认超时 `180s` / 3 分钟），执行 5 条噪声过滤后消化待处理信号与多项目会话增量，高张力时唤醒 Stage 2。
+- **Stage 2 深度综合（Deep Synthesis & Routines）**：高思考多步巡检（默认预算 `600s` / 10 分钟、上限 `20` 步），内置 5 套例行技能（`episodic-dream`、`cross-project-patrol`、`staleness-and-calibration`、`memory-defrag`、`taste-and-mind-review`）。
+- 环境变量 `RESEARCH_PI_DISABLE_AUTO_TWIN=1` 可完全禁用后台自动调度。
+
+**接入 dots 与常用命令**
+
+使用源码时可把 `pi` 换成 `./run-pi.sh`。
+
+```bash
+pi companion status                                            # 初始化/清理旧版遗留文件并同步 SQLite 索引
+pi companion overview                                          # 查看 MIND/THREADS、笔记索引、Action Cards 与例行任务
+pi companion search "LDPC"                                     # 使用本地 SQLite trigram FTS5 检索记忆
+pi companion doc notes/ldpc-kv.md                              # 读取完整 YAML+Markdown 笔记（含 sha256）
+pi companion signal --proposer user '一条研究直觉'              # 追加高张力信号（保留原话 quote）
+pi companion dream [--deep]                                    # 手动运行 Stage 1 快速做梦（加 --deep 运行 Stage 2 深度综合）
+pi companion cards [list|approve <id>|dismiss <id>]            # 审批或驳回 Action Cards（驳回理由记入品味校准）
+pi companion routines [list|enable <id>|disable <id>]          # 查看或开关后台例行任务
+pi companion scope set /path/to/project full|read_only|excluded
+pi companion mute 2h                                           # 临时开启隐身暂停（2h / 24h / off）
+pi companion history [--diff <hash>] && pi companion revert <hash>
+pi companion ask '问题' --hypothesis '我当前的独立判断' --depth deep
+pi companion dots                                              # 查看 Dots / Claude / Codex MCP 配置与启动说明
+```
+
+MCP 服务 `pi companion mcp`（v4.0.0）提供 15 个对等工具：`twin_overview`、`twin_search`、`twin_read_doc`、`twin_patch_doc`、`twin_write_doc`、`twin_delete_note`、`twin_signal`、`twin_pending_signals`、`twin_cards`、`twin_routines`、`twin_settings`、`twin_history`、`project_pulse`、`project_inspect`、`project_consult`。
+
 ## 2. 怎样描述科研任务
 
 不需要写成固定表单。至少让 Pi 知道研究目标、现象或已有证据，以及什么结果会改变判断。例如：

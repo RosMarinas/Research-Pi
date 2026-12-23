@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { basename, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { getGitSnapshot } from "../lib/codex-jobs.mjs";
+import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
+import { captureTwinSignal, evaluateTwinStaleness } from "../lib/companion-twin.mjs";
 import {
 	RESEARCH_LEADER_ACTOR_ID,
 	readRuntimeSnapshot,
@@ -9,6 +13,8 @@ import {
 	resolveResearchRuntime,
 	runtimeActorAttachment,
 } from "../lib/research-runtime.mjs";
+
+const HARNESS_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 export default function researchTransitionExtension(pi: ExtensionAPI) {
 	pi.registerTool({
@@ -61,6 +67,34 @@ export default function researchTransitionExtension(pi: ExtensionAPI) {
 				git: { root: git.root, branch: git.branch, commit: git.commit, dirty: git.dirty },
 			});
 			pi.appendEntry("research-transition", transition);
+			try {
+				const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: runtime.workspaceRoot || ctx.cwd });
+				if (policy?.canCapture) {
+					const signalText = `${transition.from ?? "previous route"} -> ${transition.to} (${transition.oldDisposition}): ${transition.reason}`;
+					await captureTwinSignal(policy.root, {
+						kind: "transition",
+						proposer: "leader",
+						source: "record_research_transition",
+						highTension: true,
+						projectKey: runtime.projectKey,
+						projectName: basename(runtime.workspaceRoot || ctx.cwd),
+						branchName: runtime.branchName ?? undefined,
+						workspaceRoot: runtime.workspaceRoot || ctx.cwd,
+						pointer: `transition:${runtime.projectKey}:${transition.id}`,
+						refs: [`transition:${runtime.projectKey}:${transition.id}`],
+						text: signalText,
+					});
+					await evaluateTwinStaleness(policy.root, {
+						eventKind: "transition",
+						projectKey: runtime.projectKey,
+						projectName: basename(runtime.workspaceRoot || ctx.cwd),
+						text: signalText,
+						ref: `transition:${runtime.projectKey}:${transition.id}`,
+					});
+				}
+			} catch {
+				// Twin capture must never affect transition recording.
+			}
 			return {
 				content: [{
 					type: "text",

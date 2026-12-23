@@ -108,6 +108,8 @@ ZAI_API_KEY=你的key
 | `/models` | 设置其他工作模型和分工 |
 | `/actors` | 查看参与项目的助手 |
 | `/watch` | 查看其他助手的工作 |
+| `/memory <query>` · `/runtime-memory` | 检索项目历史 Session 与实验记录（`/runtime-memory` 查看 Host 内存与缓存限额） |
+| `pi companion` | [V4 个人科研数字孪生（Git Vault + SQLite FTS5 + Dots 对等接入）](docs/pi-basic-guide.md#个人科研数字孪生git-markdown-思维库--dots-对等接入)：`MIND.md`/`THREADS.md`/`notes/`、Stage 1 快速做梦（3m）+ Stage 2 深度综合例行任务（10m）、Action Cards 审批、Leader 环境召回与 15 工具 Dots stdio MCP |
 
 先用一个模型就可以。需要并行工作时，再配置 Codex 或 Antigravity。**Codex 需要单独安装 CLI 并运行 `codex login`；Pi 的登录不会替它登录。**
 

@@ -1,4 +1,4 @@
-import { bindWebTree } from "./web-tree.mjs";
+import { bindWebTree, webTree } from "./web-tree.mjs";
 import { runtimePerformance } from "./runtime-performance.mjs";
 import { chmod, unlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -111,6 +111,7 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
     return inputSocket ?? desktop?.activeClient?.();
   };
   desktop = await createDesktopTerminal({path:terminalSocket,instance,
+    reconnectWeb: () => webTree()?.reconnectWeb?.(),
     terminal:{
       write:(data,socket)=>{recordInputSocket(socket);terminal.input(data)},
       resize:(c,r,socket)=>{if(socket)recordInputSocket(socket);terminal.resize(c,r)},

@@ -1,7 +1,10 @@
+import { basename } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createHash } from "node:crypto";
-import { getGitSnapshot } from "../lib/codex-jobs.mjs";
+import { HARNESS_ROOT, getGitSnapshot } from "../lib/codex-jobs.mjs";
+import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
+import { captureFrontierChange, evaluateTwinStaleness } from "../lib/companion-twin.mjs";
 import {
 	RESEARCH_LEADER_ACTOR_ID,
 	amendRuntimeProjectState,
@@ -126,6 +129,30 @@ export default function amendProjectStateExtension(pi: ExtensionAPI) {
 				patchKeys: amendment.amendment.patchKeys,
 				contentHash: amendment.source.contentHash,
 			});
+			try {
+				const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: runtime.workspaceRoot || ctx.cwd });
+				if (policy?.canCapture) {
+					await captureFrontierChange(policy.root, {
+						projectKey: runtime.projectKey,
+						branchId: runtime.branchId,
+						projectName: basename(runtime.workspaceRoot || ctx.cwd),
+						branchName: runtime.branchName ?? undefined,
+						workspaceRoot: runtime.workspaceRoot || ctx.cwd,
+						state: amendment.projectState ?? {},
+						source: "amend_project_state",
+						ref: `amend:${runtime.projectKey}:${amendment.amendment.id}`,
+					});
+					await evaluateTwinStaleness(policy.root, {
+						eventKind: "amendment",
+						projectKey: runtime.projectKey,
+						projectName: basename(runtime.workspaceRoot || ctx.cwd),
+						text: `${amendment.amendment.reason || ""} ${Object.values(amendment.projectState ?? {}).join(" ")}`,
+						ref: `amend:${runtime.projectKey}:${amendment.amendment.id}`,
+					});
+				}
+			} catch {
+				// Twin capture must never affect project state amendment.
+			}
 			return {
 				content: [{
 					type: "text",

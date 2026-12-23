@@ -106,6 +106,8 @@ Describe your research question directly. For example:
 | `/models` | Configure other models and their roles |
 | `/actors` | See the assistants working on the project |
 | `/watch` | View another assistant's work |
+| `/memory <query>` · `/runtime-memory` | Search project history and experiment ledger records (`/runtime-memory` inspects Host RSS/cache stats) |
+| `pi companion` | [V4 Personal Research Digital Twin](docs/pi-basic-guide.md#个人科研数字孪生git-markdown-思维库--dots-对等接入): Git-backed YAML+Markdown Vault (`MIND.md`, `THREADS.md`, `notes/`), local SQLite trigram FTS5 index, two-stage Dreamer (3m) + Deep Synthesis Routines (10m), Action Cards, Leader ambient recall, and a 15-tool Dots stdio MCP server |
 
 One model is enough to get started. Add Codex or Antigravity when you need parallel work. **Codex requires its own CLI installation and `codex login`; signing in through Pi does not sign in to Codex.**
 

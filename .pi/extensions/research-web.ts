@@ -431,7 +431,6 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		connected = false;
 		reconnectDelayMs = RECONNECT_MIN_MS;
 		unsubscribeTurn?.();
-		unsubscribeTurn = webTree()?.observeTurn(() => sendState());
 		const connect = () => {
 			if (!context || socket) return;
 			clearTimeout(reconnectTimer);
@@ -476,6 +475,25 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				}
 			});
 		};
+		// The terminal control socket survives a lost Web connection. Reopen
+		// only this transport, keeping the session, drafts and active turn.
+		const tree = webTree();
+		if (tree) {
+			const stopObserving = tree.observeTurn(() => sendState());
+			tree.reconnectWeb = () => {
+				if (!context) return false;
+				socket?.destroy();
+				socket = undefined;
+				connected = false;
+				reconnectDelayMs = RECONNECT_MIN_MS;
+				connect();
+				return true;
+			};
+			unsubscribeTurn = () => {
+				delete tree.reconnectWeb;
+				stopObserving();
+			};
+		}
 		socketWatcher?.close();
 		socketWatcher = undefined;
 		try {

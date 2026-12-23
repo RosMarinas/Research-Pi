@@ -82,7 +82,7 @@ export function createNdjsonReader({
 	};
 }
 
-export async function createDesktopTerminal({ path, instance, terminal, state, stop, onObserversChanged = () => {} }) {
+export async function createDesktopTerminal({ path, instance, terminal, state, stop, reconnectWeb, onObserversChanged = () => {} }) {
 	const clients = new Set(), actions = new Map();
 	const observersChanged = () =>
 		onObserversChanged([...clients].filter((s) => (s.attached || s.attaching) && !s.destroyed).length);
@@ -119,6 +119,7 @@ export async function createDesktopTerminal({ path, instance, terminal, state, s
 						return false;
 					}
 					if (input.type === "status") send(socket, { type: "status", instance, state: state() });
+					else if (input.type === "web.reconnect") send(socket, { type: "web.reconnect", instance, accepted: reconnectWeb?.() === true });
 					else if (input.type === "stop") { send(socket, { type: "stopping" }); stop(); }
 					else if (input.type === "attach") {
 						socket.observer = input.observer === true;

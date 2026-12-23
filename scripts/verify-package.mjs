@@ -18,13 +18,14 @@ try {
 const manifest = JSON.parse(output)[0];
 const files = manifest.files.map((entry) => entry.path);
 const forbidden = files.filter((path) =>
-	/(?:^|\/)(?:\.env|auth\.json|models-store\.json|sessions|subagents|traces|memory\.sqlite|codex\/jobs|capabilities)(?:$|\/)/.test(path),
+	/(?:^|\/)(?:\.env|auth\.json|models-store\.json|sessions|subagents|traces|memory(?:-v\d+)?\.sqlite|codex\/jobs|capabilities)(?:$|\/)/.test(path),
 );
 assert.deepEqual(forbidden, [], `Sensitive runtime files would enter the npm package: ${forbidden.join(", ")}`);
 assert.ok(!files.includes(".pi/config.json"), "The user-local Research Pi config would enter the npm package");
 assert.ok(!files.some((path) => path.startsWith(".pi/agent/")), "Generated Pi agent state would enter the npm package");
 assert.ok(!files.some((path) => path.startsWith(".pi/web/")), "Private resident Web access records would enter the npm package");
 assert.ok(!files.some((path) => path.startsWith(".pi/web-ui/")), "Private Web UI access records would enter the npm package");
+assert.ok(!files.some((path) => path.startsWith(".pi/memory/")), "Local personal memory would enter the npm package");
 assert.ok(!files.some((path) => path.startsWith("web/.local/")), "Local Web UI scratch artifacts would enter the npm package");
 for (const required of [
 	"integrations/ghostty-ssh/bridge.py",
@@ -125,6 +126,29 @@ for (const required of [
 	".pi/skills/research-html/runtime/fonts/JetBrainsMono-OFL.txt",
 	".pi/skills/research-html/runtime/math/LICENSE",
 	".pi/lib/research-prompts.mjs",
+	".pi/lib/companion-twin.mjs",
+	".pi/lib/companion-settings.mjs",
+	".pi/lib/companion-index.mjs",
+	".pi/lib/companion-recall.mjs",
+	".pi/lib/companion-routines.mjs",
+	".pi/lib/companion-scheduler.mjs",
+	".pi/lib/companion-agent.mjs",
+	".pi/lib/companion-consult.mjs",
+	".pi/lib/companion-portfolio.mjs",
+	".pi/lib/companion-mcp.mjs",
+	".pi/lib/companion-cli.mjs",
+	".pi/lib/companion-model.mjs",
+	".pi/lib/companion-prompts.mjs",
+	".pi/skills/twin-routines/episodic-dream/SKILL.md",
+	".pi/skills/twin-routines/cross-project-patrol/SKILL.md",
+	".pi/skills/twin-routines/staleness-and-calibration/SKILL.md",
+	".pi/skills/twin-routines/memory-defrag/SKILL.md",
+	".pi/skills/twin-routines/taste-and-mind-review/SKILL.md",
+	"web/companion.js",
+	"web/companion-server.mjs",
+	"web/companion.css",
+	"web/dots-plugin.mjs",
+	"integrations/dots/skills/research-pi/SKILL.md",
 	"LICENSE",
 	"SECURITY.md",
 	"THIRD_PARTY_NOTICES.md",

@@ -1,3 +1,4 @@
+import { sessionLines } from "./session-lines.mjs";
 import { realpath, open, readdir, stat } from "node:fs/promises";
 import {
   basename,
@@ -21,62 +22,6 @@ const LINK_RE =
   /!?\[[^\]\n]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)|<(?:img|video|source)\b[^>]*?\bsrc=["']([^"']+)["']/gi;
 const CODE_PATH_RE =
   /`([^`\n]{1,384}\.[\w]{1,10})`|(?:^|\n)(tmp\/research-pi-uploads\/[^\n]+)/g;
-
-// Track byte offsets while scanning so opening an inline image only rereads
-// its own JSONL entry. The cache holds references, never decoded images.
-async function* lines(file, startOffset = 0) {
-  let offset = startOffset,
-    len = 0,
-    parts = [];
-  for await (const chunk of file.createReadStream({
-    start: startOffset,
-    autoClose: false,
-  })) {
-    let start = 0;
-    for (
-      let end = chunk.indexOf(10);
-      end >= 0;
-      end = chunk.indexOf(10, start)
-    ) {
-      const part = chunk.subarray(start, end);
-      parts.push(part);
-      len += part.length;
-      const lineLen = len;
-      const text =
-        parts.length === 1
-          ? parts[0].toString("utf8")
-          : Buffer.concat(parts, lineLen).toString("utf8");
-      yield {
-        offset,
-        length: lineLen,
-        nextOffset: offset + lineLen + 1,
-        terminated: true,
-        text,
-      };
-      offset += lineLen + 1;
-      start = end + 1;
-      len = 0;
-      parts = [];
-    }
-    if (start < chunk.length) {
-      const tail = chunk.subarray(start);
-      parts.push(tail);
-      len += tail.length;
-    }
-  }
-  if (len) {
-    yield {
-      offset,
-      length: len,
-      nextOffset: offset,
-      terminated: false,
-      text:
-        parts.length === 1
-          ? parts[0].toString("utf8")
-          : Buffer.concat(parts, len).toString("utf8"),
-    };
-  }
-}
 
 async function resolveCandidates(base, entries, seenPaths) {
   const resolved = [];
@@ -163,7 +108,7 @@ async function scanIncremental(path, cwd, sessionId, projectId, source, existing
       else if (!extraPaths.has(rel)) extraPaths.set(rel, { entryId, path: rel });
     };
 
-    for await (const { offset, length, nextOffset, terminated, text } of lines(
+    for await (const { offset, length, nextOffset, terminated, text } of sessionLines(
       file,
       state.offset,
     )) {

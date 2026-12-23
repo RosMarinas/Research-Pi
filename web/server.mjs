@@ -10,6 +10,8 @@ import { actorEventMetadata } from "./research-events.js";
 import { actorToolOutput, toolArgs, memoryHits, researchReceipt } from "./tool-activity.js";
 import { listSessions, resumeSession } from "./resume.mjs";
 import { createHostBridgePool } from "./host-bridge.mjs";
+import { createCompanionApi } from "./companion-server.mjs";
+import { buildDotsPlugin } from "./dots-plugin.mjs";
 import { residentRequest } from "../.pi/lib/web-terminal.mjs";
 import { createSubagentWatchClient, subagentWatchTranscript } from "../.pi/lib/subagent-watch.mjs";
 import { stopNativeRuntime } from "../.pi/lib/native-runtime-launcher.mjs";
@@ -73,6 +75,8 @@ const unzip = promisify(gunzip);
 const here = dirname(fileURLToPath(import.meta.url));
 const install = await resolveInstallRoot(here);
 const root = process.env.RESEARCH_PI_STATE_DIR || join(install, ".pi");
+const companionDir = join(root, "memory", "companion");
+const companion = createCompanionApi({ install, stateRoot: root });
 const highlightCode = createShikiService(install);
 const bridges = createHostBridgePool({ stateRoot: root });
 
@@ -232,7 +236,12 @@ async function projects({ fresh = false } = {}) {
       .sort((a, b) => a.name.localeCompare(b.name));
     await bridges.prune(new Set(live.map((h) => h.id))).catch(() => {});
     await Promise.all(live.map((h) => bridges.ensure(h).catch(() => {})));
-    const result = live.filter((host) => !host.id.endsWith("-analysis"));
+    const companionReal = await realpath(companionDir).catch(() => null);
+    const result = live.filter(
+      (host) =>
+        !host.id.endsWith("-analysis") &&
+        (!companionReal || host.cwd !== companionReal),
+    );
     projectsCache = { at: Date.now(), value: result };
     return result;
   })().finally(() => {
@@ -385,6 +394,7 @@ const files = bundleManifest
         "image-compare",
         "diff-preview",
         "workspace",
+        "companion",
         "entry",
         "api",
         "drafts",
@@ -467,7 +477,7 @@ for (const path of [...files.keys(), ...vendors.keys()].sort()) {
   assets.set(path, { bytes, packed });
 }
 // Keep source styles modular, but deliver one render-blocking sheet to the shell.
-const styleSources = ["base.css", "material.css"];
+const styleSources = ["base.css", "material.css", "companion.css"];
 const css = bundleManifest?.cssFile
   ? await readFile(join(here, "dist", bundleManifest.cssFile))
   : Buffer.from(
@@ -645,6 +655,50 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST") {
       input = await readJsonBody(req);
     }
+    if (req.method === "POST" && path === "/api/companion")
+      return output(200, await companion(input));
+    if (path === "/api/companion/host" && ["POST", "GET"].includes(req.method)) {
+      const twinApi = await import(
+        pathToFileURL(join(install, ".pi/lib/companion-twin.mjs")).href
+      );
+      twinApi.ensureTwinFiles(companionDir);
+      const canonical = await realpath(companionDir);
+      const id = createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+      let host = await projectById(id);
+      const reconnect = req.method === "POST" && input?.reconnect === true;
+      if (!host && req.method === "POST" && !reconnect) {
+        await runHostCommand(["runtime", "start", "--workspace", canonical]);
+        invalidateWorkspaceState();
+        host = await projectById(id);
+      }
+      if (!host || host.cwd !== canonical)
+        return output(404, { error: "Companion Host is offline" });
+      const bridge = await bridges.ensure(host);
+      let connected = await bridge.waitConnected();
+      if (req.method === "POST" && (reconnect ? input?.instance === host.instance : !connected)) {
+        const reply = await residentRequest(host, "web.reconnect").catch(() => null);
+        connected = reply?.accepted && reply.instance === host.instance
+          ? await bridge.waitConnected()
+          : false;
+      }
+      if (reconnect && !connected) {
+        return output(503, { error: "Companion is still disconnected. Restart the Companion Host when it is idle." });
+      }
+      return output(200, {
+        id,
+        cwd: host.cwd,
+        name: "Companion",
+        companion: true,
+        connected,
+        instance: host.instance,
+      });
+    }
+    if (req.method === "GET" && path === "/api/companion/plugin.zip") {
+      const bytes = await buildDotsPlugin(install, root);
+      res.writeHead(200, { "Content-Type": "application/zip",
+        "Content-Disposition": 'attachment; filename="research-pi-companion.zip"' });
+      return res.end(bytes);
+    }
     if (req.method === "POST" && path === "/api/highlight")
       return output(200, await highlightCode(input));
     if (req.method === "POST" && path === "/api/run-metrics")
@@ -683,15 +737,28 @@ const server = http.createServer(async (req, res) => {
       if (!leader) return output(404, { error: "Leader Host is offline" });
       const id = leader.id + "-analysis";
       let host = await projectById(id);
-      if (!host && req.method === "POST") {
+      const reconnect = req.method === "POST" && input.reconnect === true;
+      if (!host && req.method === "POST" && !reconnect) {
         // The terminal launcher serializes startup and reuses a concurrent launch.
         await runHostCommand(["runtime", "start", "--analysis", "--workspace", leader.cwd]);
         invalidateWorkspaceState();
         host = await projectById(id);
       }
       if (!host || host.cwd !== leader.cwd) return output(404, { error: "Analysis Host is offline" });
-      await bridges.ensure(host);
-      return output(200, { id, worktreeId: leader.id, cwd: host.cwd, name: host.name, connected: true, instance: host.instance });
+      const bridge = await bridges.ensure(host);
+      // An access record and a listening socket do not establish that the
+      // Analysis extension has actually connected to this Hub.
+      let connected = await bridge.waitConnected();
+      if (req.method === "POST" && (reconnect ? input.instance === host.instance : !connected)) {
+        const reply = await residentRequest(host, "web.reconnect").catch(() => null);
+        connected = reply?.accepted && reply.instance === host.instance
+          ? await bridge.waitConnected()
+          : false;
+      }
+      if (reconnect && !connected) {
+        return output(503, { error: "Analysis is still disconnected. When it is idle, run pi runtime restart --analysis --background in this worktree." });
+      }
+      return output(200, { id, worktreeId: leader.id, cwd: host.cwd, name: host.name, connected, instance: host.instance });
     }
     const lifecycleRoute = /^\/api\/projects\/([a-f0-9]{24})\/(stop|restart)$/.exec(
       path,
@@ -966,6 +1033,10 @@ const server = http.createServer(async (req, res) => {
       const directory = join(root, "sessions");
       if (req.method === "GET" && sessionRoute[2] === "sessions")
         return output(200, await listSessions(directory, project.cwd));
+      if (req.method === "POST" && sessionRoute[2] === "sessions") {
+        if (typeof input?.query !== "string") throw Error("Expected a session search query");
+        return output(200, await listSessions(directory, project.cwd, false, input.query));
+      }
       if (req.method === "POST" && sessionRoute[2] === "resume") {
         if (input.instance !== project.instance)
           throw Error("Worktree Host changed");
@@ -1528,6 +1599,7 @@ let closing = false;
 async function shutdown(signalName) {
   if (closing) return;
   closing = true;
+  await companion.stopScheduler?.().catch(() => {});
   await bridges.closeAll().catch(() => {});
   if (tailnetServe) await tailnetServe.stop().catch(() => {});
   server.closeAllConnections?.();
@@ -1575,4 +1647,7 @@ await writeUiState(root, {
 });
 console.log(localOrigin);
 if (tailnet) console.log(tailnet.origin + "/#token=" + uiToken);
+if (process.env.RESEARCH_PI_DISABLE_AUTO_TWIN !== "1" && !process.env.NODE_TEST_CONTEXT) {
+  companion.startScheduler?.();
+}
 void projects().catch(() => {});
