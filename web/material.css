@@ -211,6 +211,12 @@ header small { margin-left: auto; color: var(--muted); }
 #scroll { overflow: auto; flex: 1; overscroll-behavior: contain; scrollbar-width: thin; }
 .column, footer { width: min(760px, calc(100% - 56px)); margin-inline: auto; }
 #feed { padding: 4px 0 16px; }
+.feed-earlier:not([hidden]) {
+  display: block; margin: 10px auto 4px; min-height: 36px; padding: 6px 14px;
+  color: var(--primary); font-size: 13px; border-radius: var(--radius-md);
+}
+.feed-earlier:enabled:hover { background: var(--surface-low); }
+.feed-earlier:disabled { cursor: default; color: var(--muted); }
 #feed > article { padding-block: 11px 3px; }
 #feed > article.mine {
   position: relative;

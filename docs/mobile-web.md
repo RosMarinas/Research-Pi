@@ -11,6 +11,7 @@ pi web status
 从同一 tailnet 的手机打开状态输出中的私有链接，保留 `#token=…`。再启动另一个工作树时，使用同一网页的项目侧栏切换。源码版将 `pi` 替换为同一份仓库的 `run-pi.sh`。
 
 - 在 Leader 窗格顶部点击「打开 Analysis」，可在同一工作树分屏讨论。已有的 `pi --analysis` 会话会直接接入；首次打开时会启动一个独立的只读会话。关闭窗格后会话继续运行，再次打开即可回到原对话。
+- Leader 和 Analysis 的长会话先显示最近 160 条记录，包括工具调用结果。向上滚动接近顶部时会自动加载当前分支的更早消息，也可以点 **Load earlier messages**。点 **Jump to latest** 回到最新消息，查看其他分支可用 `/tree`。
 - 在会话菜单选择 **Resume session** 或输入 `/resume`。**Recent** 按最近活动排序，**Tree** 按父子关系列出可单独恢复的 Fork 和 Clone。会话内部的不同路径仍用 `/tree` 浏览。
 - 可搜索当前工作树的标题、ID 或用户和助手的对话正文。**Inherited match** 表示命中来自分叉前的共同历史。手动设置的 `/name` 优先，未命名的历史会话自动从提问中提取标题，分叉优先使用新增内容。首次打开时 Web Hub 在内存中建立索引，不会修改原始会话文件或调用模型。
 - 网页更新后执行 `pi web restart`，再刷新浏览器。切回本机访问用 `pi web restart --local`。

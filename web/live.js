@@ -589,6 +589,7 @@ export function mountConversation(
     previewCtrl?.resetSession?.();
     poller.cancel(paneId);
     transcriptVersion = "";
+    resetEarlier();
     project = p;
     actor = id;
     currentKey = null;
@@ -787,6 +788,79 @@ export function mountConversation(
   let readRevision = 0;
   let following = true;
   let previousMessages = new Set();
+  const earlier = el("button", "feed-earlier");
+  earlier.type = "button";
+  earlier.hidden = true;
+  feed.before(earlier);
+  let historyRequest = null, historyError = "";
+
+  function resetEarlier() {
+    historyRequest = null;
+    historyError = "";
+    earlier.hidden = true;
+  }
+
+  function showEarlier() {
+    earlier.hidden = actor !== "leader" || !(session?.canPageBack || session?.paged);
+    earlier.disabled = !!historyRequest || !session?.canPageBack;
+    earlier.title = historyError;
+    setText(earlier, historyRequest ? "Loading earlier messages…" :
+      historyError ? "Couldn’t load history · Retry" :
+      session?.canPageBack ? "Load earlier messages" : "Beginning of conversation");
+  }
+
+  // Retain the part above a rolling Host snapshot only if its first entry is
+  // on our current path. That entry has a single immutable chain of ancestors.
+  function acceptSnapshot(next, unchanged) {
+    if (unchanged && session?.sessionId === next.sessionId) {
+      next.entries = session.entries;
+      next.canPageBack = session.canPageBack;
+      next.paged = session.paged;
+      return;
+    }
+    const first = next.entries?.[0];
+    if (next.canPageBack && first && session?.sessionId === next.sessionId &&
+        (session.paged || historyRequest || !following)) {
+      const overlap = session.entries.findIndex(entry => entry.id === first.id);
+      if (overlap >= 0) {
+        next.entries = session.entries.slice(0, overlap).concat(next.entries);
+        next.canPageBack = session.canPageBack;
+        next.paged = session.paged;
+        return;
+      }
+    }
+    resetEarlier();
+  }
+
+  async function loadEarlier() {
+    if (actor !== "leader" || historyRequest || !session?.canPageBack || signal.aborted) return;
+    const before = session.entries[0].id, id = session.sessionId;
+    const request = historyRequest = { id, before };
+    historyError = "";
+    showEarlier();
+    try {
+      const params = new URLSearchParams({session:id, before});
+      const page = await api("/api/projects/" + project.id + "/history?" + params);
+      if (signal.aborted || historyRequest !== request || session?.sessionId !== id ||
+          session.entries[0]?.id !== before) return;
+      if (page.before !== before || page.sessionId !== id) throw Error("History changed");
+      session.entries = page.entries.concat(session.entries);
+      session.canPageBack = page.hasMore;
+      session.paged = true;
+      if (page.entries.length) {
+        if (scroll.scrollHeight <= scroll.clientHeight + 1) following = false;
+        render(leaderRows(session), true);
+      }
+    } catch (error) {
+      if (historyRequest === request) historyError = error.message;
+    } finally {
+      if (historyRequest === request) {
+        historyRequest = null;
+        showEarlier();
+      }
+    }
+  }
+  earlier.onclick = loadEarlier;
   function showLatest() {
     latest.hidden = following;
     if (following) {
@@ -809,6 +883,7 @@ export function mountConversation(
   scroll.addEventListener("scroll", () => {
     following = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 1;
     showLatest();
+    if (!following && scroll.scrollTop < 300 && !historyError) void loadEarlier();
   }, { passive: true, signal });
   let waitingForSelection = false,
     previousStatus,
@@ -856,7 +931,7 @@ export function mountConversation(
       else if (!seen.has(id) && !fromToolEvent && s.idle) liveTools.delete(id);
     return rows;
   }
-  function render(rows) {
+  function render(rows, prepending = false) {
     lastReply = rows.findLast(r => r.kind === "assistant" && r.text)?.text || "";
     rows = rows.filter(row => !["assistant", "user"].includes(row.kind) ||
       row.text?.trim() || row.error || row.isError || row.mail || row.event ||
@@ -877,11 +952,18 @@ export function mountConversation(
     }
     const messageIds = new Set();
     const atBottom = following;
-    // A sliding history window can drop entries above the reader.
+    // Keep the same message under the reader when earlier pages arrive.
     const top = scroll.getBoundingClientRect().top;
-    const anchor = !atBottom && [...rendered.values()].find(({node}) =>
-      node.getBoundingClientRect().bottom > top);
-    const anchorTop = anchor && anchor.node.getBoundingClientRect().top;
+    const anchors = [];
+    if (!atBottom) {
+      for (const {node} of rendered.values()) {
+        const rect = node.getBoundingClientRect();
+        if (rect.bottom > top) anchors.push({node, y: rect.top});
+        // The first activity group may merge with the preceding page.
+        if (anchors.length === 2) break;
+      }
+    }
+    const oldBottom = scroll.scrollHeight - scroll.scrollTop;
     const next = new Map();
     const expanded = new Map();
     for (const detail of feed.querySelectorAll("details[open][id]"))
@@ -905,7 +987,7 @@ export function mountConversation(
         m.timestamp === streamView.messageTimestamp;
       if (!isActivity(m) && !m.event?.receipt) {
         messageIds.add(identity);
-        if (!following && !previousMessages.has(identity) &&
+        if (!prepending && !following && !previousMessages.has(identity) &&
             !(replacesPreview && streamView.revision === readRevision)) unread++;
       }
       const version = group
@@ -927,7 +1009,7 @@ export function mountConversation(
         releaseImages(old.node);
         old.node.remove();
       }
-      if (!old && rendered.size && start >= renderedCount && !replacesPreview)
+      if (!prepending && !old && rendered.size && start >= renderedCount && !replacesPreview)
         node.classList.add("new-message");
       next.set(identity, { version, node });
     }
@@ -950,8 +1032,11 @@ export function mountConversation(
     syncMailboxCardStates(feed, runtimeMailbox);
     renderedCount = rows.length;
     if (atBottom) scroll.scrollTop = scroll.scrollHeight;
-    else if (anchor?.node.isConnected)
-      scroll.scrollTop += anchor.node.getBoundingClientRect().top - anchorTop;
+    else {
+      const anchor = anchors.find(a => a.node.isConnected);
+      if (anchor) scroll.scrollTop += anchor.node.getBoundingClientRect().top - anchor.y;
+      else if (prepending) scroll.scrollTop = scroll.scrollHeight - oldBottom;
+    }
     showLatest();
     refreshNav();
     return true;
@@ -1547,7 +1632,6 @@ export function mountConversation(
       const unchanged =
         (view || s).transcriptVersion === transcriptVersion &&
         (view ? !view.rows : !s.entries);
-      if (!view && unchanged) s.entries = session?.entries;
       if (!s.ready || !s.sessionId) throw Error("Host is connecting");
       const catalogId = s.webCatalogId || s.sessionId;
       if (catalogSession !== catalogId) {
@@ -1566,7 +1650,9 @@ export function mountConversation(
         project.connected = true;
       }
       const idleChanged = session?.idle !== s.idle;
+      if (!view) acceptSnapshot(s, unchanged);
       session = s;
+      showEarlier();
       if (["completed", "failed", "cancelled"].includes(view?.job?.status))
         delay = 15000;
       if (!reuseState) stateCheckedAt = Date.now();

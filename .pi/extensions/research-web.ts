@@ -3,6 +3,7 @@ import { modelCompactionPolicy, readResearchCompactionConfig } from "../lib/rese
 import { readModelConfig } from "../lib/model-context.mjs";
 import { isUploadPath } from "../lib/workspace-uploads.mjs";
 import { createHash, randomUUID } from "node:crypto";
+import { WEB_FEED_WINDOW, isWebFeedEntry } from "../lib/web-feed.mjs";
 import { webTree } from "../lib/web-tree.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createConnection } from "node:net";
@@ -20,10 +21,7 @@ const text = (value: any) => String(value ?? "").replace(/\x1b\[[0-9;]*m/g, "");
 const modelView = (model: any) => model ? { id: model.id, name: model.name, provider: model.provider, contextWindow: model.contextWindow } : null;
 
 export function publicWebEntries(entries: any[], options?: { blobsDir?: string | null }) {
-	const filtered = entries.filter((entry) =>
-		entry.type === "custom_message" ? entry.display !== false :
-		entry.type === "message" && ["user", "assistant", "toolResult", "bashExecution"].includes(entry.message?.role),
-	).slice(-160);
+	const filtered = entries.filter(isWebFeedEntry).slice(-WEB_FEED_WINDOW);
 	const blobsDir = options?.blobsDir;
 	if (!blobsDir) return filtered;
 	return filtered.map((entry) => {
