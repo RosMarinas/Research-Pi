@@ -1,5 +1,5 @@
 import { compactionLimits, validCompactionPolicy } from "./compaction-limits.js";
-import { actionIcon } from "./icons.js";
+import { iconLabel } from "./icons.js";
 import { openPaneDialog } from "./pane-dialog.js";
 import { h, reconcile, skeleton, waitFor } from "./ui.js";
 const configs = new Map();
@@ -20,6 +20,7 @@ export async function openModelPanel({
   focusWindow = false,
 }) {
   const dlg = root.querySelector("#models-panel"),
+    fields = dlg.querySelector(".model-body"),
     roles = dlg.querySelector(".roles"),
     list = dlg.querySelector(".models"),
     efforts = dlg.querySelector(".efforts"),
@@ -61,7 +62,7 @@ export async function openModelPanel({
         soft.oninput =
           null;
       dlg.querySelector(".reset-window").onclick = null;
-      dlg.querySelector("fieldset").disabled = false;
+      fields.inert = roles.inert = false;
     },
     { once: true },
   );
@@ -69,7 +70,11 @@ export async function openModelPanel({
   const summary = dlg.querySelector(".changes");
   let loading = true,
     applying = false,
+    saved = false,
     menuId = null;
+  function labelSave() {
+    iconLabel(save, "check", role === "leader" ? "Apply & close" : "Save");
+  }
   const rows = new Map(),
     headings = new Map(),
     effortNodes = new Map(),
@@ -81,8 +86,9 @@ export async function openModelPanel({
   roles.replaceChildren();
   efforts.replaceChildren();
   summary.textContent = "";
+  summary.classList.remove("saved");
   save.disabled = true;
-  actionIcon(save, "check", "Apply settings");
+  labelSave();
   search.value = "";
   note.textContent = "";
   openPaneDialog(dlg);
@@ -95,6 +101,12 @@ export async function openModelPanel({
     version = 0;
   const defaults = () => api("/api/projects/" + project.id + "/roles");
   const setNote = (t) => (note.textContent = t);
+  function showScope() {
+    const scope = role === "leader" ? "Current Leader session"
+      : original.backend + " · Install default for new jobs" +
+        (original.backend === "pi" ? "" : " · Window managed by backend");
+    setNote(scope + (session.idle ? "" : " · Leader busy"));
+  }
   const btn = (text, selected, onclick) =>
     h("button", { type: "button", className: selected ? "selected" : "", onclick }, text);
 
@@ -190,7 +202,9 @@ export async function openModelPanel({
     if (changed && !Number.isNaN(value))
       changes.push("Window " + (value ?? "default"));
     if (policyChanged(item)) changes.push("Compaction " + mode.value);
-    summary.textContent = changes.join(" · ");
+    if (changes.length) saved = false;
+    summary.classList.toggle("saved", saved);
+    summary.textContent = saved ? "Saved · " + role : changes.join(" · ");
   }
   limit.oninput = updateWindow;
   limit.onkeydown = (e) => {
@@ -409,6 +423,12 @@ export async function openModelPanel({
   }
   async function select(r) {
     role = r;
+    saved = false;
+    summary.classList.remove("saved");
+    summary.textContent = "";
+    setNote("");
+    labelSave();
+    fields.scrollTop = 0;
     contextId = null;
     menuId = null;
     showHidden = false;
@@ -501,16 +521,8 @@ export async function openModelPanel({
       list.removeAttribute("aria-busy");
       contextId = null;
       display(items);
-      if (!warm && !search.value && root.activeElement === search)
-        list.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
-      setNote(
-        (r === "leader"
-          ? "Current Leader session"
-          : meta.backend +
-            " · Install-level default, applies to new jobs" +
-            (meta.backend === "pi" ? "" : " · Window managed by backend")) +
-          (session.idle ? "" : " · Leader busy"),
-      );
+      if (!search.value) revealSelection();
+      showScope();
     } catch (e) {
       if (token === version && active()) {
         list.removeAttribute("aria-busy");
@@ -518,6 +530,13 @@ export async function openModelPanel({
         setNote(e.message);
       }
     }
+  }
+  function revealSelection() {
+    const selected = list.querySelector(".model-pick.selected");
+    if (!selected) return;
+    const offset = selected.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    if (offset < 24 || offset + selected.offsetHeight > list.clientHeight)
+      list.scrollTop += offset - (list.clientHeight - selected.offsetHeight) / 2;
   }
   dlg.onkeydown = (e) => {
     if (e.isComposing) return;
@@ -572,10 +591,12 @@ export async function openModelPanel({
   closeBtn.onclick = () => dlg.close();
   save.onclick = async () => {
     const r = role;
+    // A cached catalog can still be refreshing when the user saves.
+    ++version;
+    list.removeAttribute("aria-busy");
     applying = true;
-    save.textContent = "Waiting for Host…";
-    save.title = save.ariaLabel = "Waiting for Host confirmation";
-    dlg.querySelector("fieldset").disabled = true;
+    save.textContent = "Saving…";
+    fields.inert = roles.inert = true;
     save.disabled = true;
     try {
       const switchingLeader = r === "leader" && model !== original.model;
@@ -604,6 +625,7 @@ export async function openModelPanel({
             throw Error("Host did not confirm " + field + "; reload role settings");
         }
         original = { ...original, [field]: value };
+        if (r !== "leader") config[r] = original;
       }
       const item = contextItem(),
         value = windowValue();
@@ -637,7 +659,10 @@ export async function openModelPanel({
           const applied = await waitFor(async () => {
             const current = await activeModel();
             const expected = value ?? item.catalogWindow;
-            return current && current.windowOverride === value && (!expected || current.contextWindow === expected);
+            if (!current || current.windowOverride !== value || (expected && current.contextWindow !== expected)) return false;
+            item.windowOverride = current.windowOverride;
+            item.contextWindow = current.contextWindow;
+            return true;
           }, { signal, events: hostEvents, interval: 2000 });
           if (!applied) throw Error("Host did not confirm the new context window");
         }
@@ -649,7 +674,9 @@ export async function openModelPanel({
           });
           const applied = await waitFor(async () => {
             const current = (await activeModel())?.compaction;
-            return current && Object.keys(policy).every((k) => current[k] === policy[k]);
+            if (!current || !Object.keys(policy).every((k) => current[k] === policy[k])) return false;
+            item.compaction = current;
+            return true;
           }, { signal, events: hostEvents, interval: 2000 });
           if (!applied) throw Error("Host did not confirm compaction settings");
         }
@@ -659,7 +686,13 @@ export async function openModelPanel({
         recentKey,
         [recent, ...prefs(recentKey).filter((k) => k !== recent)].slice(0, 20),
       );
-      dlg.close();
+      if (r === "leader") dlg.close();
+      else if (active()) {
+        saved = true;
+        showScope();
+        draw();
+        revealSelection();
+      }
       await refresh();
     } catch (e) {
       if (!signal.aborted) {
@@ -669,9 +702,12 @@ export async function openModelPanel({
     } finally {
       applying = false;
       if (signal.aborted) return;
-      actionIcon(save, "check", "Apply settings");
-      dlg.querySelector("fieldset").disabled = false;
-      if (active()) updateWindow();
+      labelSave();
+      fields.inert = roles.inert = false;
+      if (active()) {
+        updateWindow();
+        if (saved) roleNodes.get(r)?.focus({ preventScroll: true });
+      }
     }
   };
   try {
