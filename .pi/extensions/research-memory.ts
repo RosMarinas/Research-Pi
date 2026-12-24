@@ -4,11 +4,13 @@ import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { askResearchTwin, runFastDreamerTurn, runTwinSynthesis } from "../lib/companion-agent.mjs";
 import { consultProjectLeader, inspectPortfolioProject, proposeToProjectLeader } from "../lib/companion-consult.mjs";
+import { callHubForward, flushSpokeToHub } from "../lib/companion-federation.mjs";
 import { rebuildTwinIndex, searchTwinIndex } from "../lib/companion-index.mjs";
 import { readPortfolioPulse } from "../lib/companion-portfolio.mjs";
 import { buildLeaderAmbientRecall } from "../lib/companion-recall.mjs";
 import { listTwinRoutines, toggleTwinRoutine, upsertTwinRoutine } from "../lib/companion-routines.mjs";
 import {
+	isSpokeRole,
 	readTwinSettings,
 	removeProjectScope,
 	resolveTwinProjectPolicy,
@@ -193,6 +195,9 @@ export default function (pi: ExtensionAPI) {
 					...(typeof params.highTension === "boolean" ? { highTension: params.highTension } : {}),
 					...meta,
 				});
+				if (res.captured && isSpokeRole(readTwinSettings(root))) {
+					void flushSpokeToHub(root, paths, { includePulse: false, includeEpisodes: false }).catch(() => {});
+				}
 				return {
 					content: [{ type: "text", text: res.captured ? `Recorded twin signal ${res.id}${res.proposer !== (params.proposer ?? "leader") ? " (downgraded: missing verbatim quote)" : ""}.` : "Signal skipped (duplicate or empty)." }],
 					details: res,
@@ -233,7 +238,10 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				if (sub === "cards") {
-					const cards = listTwinActionCards(root, { includeResolved: false, limit: 10 });
+					const spoke = isSpokeRole(readTwinSettings(root));
+					const cards = spoke
+						? (await callHubForward(root, { op: "mcp", name: "twin_cards", args: { action: "list", includeResolved: false, limit: 10 } }))?.cards ?? []
+						: listTwinActionCards(root, { includeResolved: false, limit: 10 });
 					ctx.ui.notify(cards.length ? cards.map((c) => `[${c.id}] (${c.kind}/${c.status}) ${c.title}`).join("\n") : "No open Action Cards.", "info");
 					return;
 				}
@@ -244,9 +252,19 @@ export default function (pi: ExtensionAPI) {
 						return;
 					}
 					const reason = parts.slice(2).join(" ").trim() || undefined;
+					const decision = sub === "approve" ? "approve" : "dismiss";
+					if (isSpokeRole(readTwinSettings(root))) {
+						const res = await callHubForward(root, {
+							op: "mcp",
+							name: "twin_cards",
+							args: { action: "resolve", id, decision, reason },
+						});
+						ctx.ui.notify(`Card ${id} -> ${res.status}`, "info");
+						return;
+					}
 					const res = await resolveTwinActionCard(root, {
 						id,
-						decision: sub === "approve" ? "approve" : "dismiss",
+						decision,
 						reason,
 						executeAction: async (payload, card) => {
 							if (payload?.type === "deliver_leader_proposal") {
@@ -271,14 +289,18 @@ export default function (pi: ExtensionAPI) {
 				if (sub === "dream") {
 					const deep = parts.includes("--deep");
 					ctx.ui.notify(deep ? "Running Stage 2 Deep Synthesis..." : "Running Stage 1 Fast Dreamer...", "info");
-					const res = deep
-						? await runTwinSynthesis(paths, { trigger: "slash-deep" })
-						: await runFastDreamerTurn(paths, { trigger: "slash-dream" });
+					const res = isSpokeRole(readTwinSettings(root))
+						? await callHubForward(root, { op: deep ? "synthesize" : "dream" })
+						: deep
+							? await runTwinSynthesis(paths, { trigger: "slash-deep" })
+							: await runFastDreamerTurn(paths, { trigger: "slash-dream" });
 					ctx.ui.notify(JSON.stringify(res), "info");
 					return;
 				}
 				if (sub === "mute") {
-					const res = setTwinIncognito(root, tail || "2h");
+					const res = isSpokeRole(readTwinSettings(root))
+						? await callHubForward(root, { op: "mcp", name: "twin_settings", args: { action: "incognito", duration: tail || "2h" } })
+						: setTwinIncognito(root, tail || "2h");
 					ctx.ui.notify(`Twin incognito: ${res.incognitoUntil || "off"}`, "info");
 					return;
 				}
@@ -288,6 +310,9 @@ export default function (pi: ExtensionAPI) {
 						return;
 					}
 					setProjectScopeMode(root, ctx.cwd, tail);
+					if (isSpokeRole(readTwinSettings(root))) {
+						void flushSpokeToHub(root, paths, { includePulse: true, includeEpisodes: false }).catch(() => {});
+					}
 					ctx.ui.notify(`Project scope set to '${tail}' for ${ctx.cwd}.`, "info");
 					return;
 				}
@@ -296,8 +321,12 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify("Usage: /twin forget <note-slug>", "warning");
 						return;
 					}
-					const res = await deleteTwinNote(root, tail, { author: "slash-twin", authorRole: "user" });
-					await commitTwinWorkspaceIfDirty(root, `Archive ${tail} via /twin`);
+					const res = isSpokeRole(readTwinSettings(root))
+						? await callHubForward(root, { op: "mcp", name: "twin_delete_note", args: { path: tail } })
+						: await deleteTwinNote(root, tail, { author: "slash-twin", authorRole: "user" });
+					if (!isSpokeRole(readTwinSettings(root))) {
+						await commitTwinWorkspaceIfDirty(root, `Archive ${tail} via /twin`);
+					}
 					ctx.ui.notify(JSON.stringify(res), "info");
 					return;
 				}
@@ -311,6 +340,9 @@ export default function (pi: ExtensionAPI) {
 					highTension: true,
 					...meta,
 				});
+				if (res.captured && isSpokeRole(readTwinSettings(root))) {
+					void flushSpokeToHub(root, paths, { includePulse: false, includeEpisodes: false }).catch(() => {});
+				}
 				ctx.ui.notify(res.captured ? `Signal captured (${res.id}).` : "Already captured.", "info");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");

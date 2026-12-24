@@ -1,9 +1,15 @@
 import { openSync, readSync, closeSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { extractJsonObject } from "./companion-twin.mjs";
+import {
+	callPeerRpc,
+	listPeerSnapshots,
+	parseFederatedProjectSelector,
+} from "./companion-federation.mjs";
 import { createCompletion, modelSettings } from "./companion-model.mjs";
 import { resolvePortfolioTarget } from "./companion-portfolio.mjs";
+import { isHubRole, readTwinSettings, resolveProjectEntryForCwd } from "./companion-settings.mjs";
+import { companionRoot, extractJsonObject } from "./companion-twin.mjs";
 import { buildProjectView, readProjectAnchor, readRecentExperiments, renderProjectView } from "./project-view.mjs";
 import {
 	RESEARCH_LEADER_ACTOR_ID,
@@ -225,11 +231,118 @@ function normalizeStringList(value, limit = 20) {
 		.slice(0, limit);
 }
 
+function resolveConsultTwinRoot(paths) {
+	if (paths?.memoryDir) return companionRoot(paths);
+	if (paths?.stateRoot) return join(resolve(paths.stateRoot), "memory", "companion");
+	return join(DEFAULT_HARNESS_ROOT, ".pi", "memory", "companion");
+}
+
+function assertLocalScopeAllowsOp(settings, workspaceRoot, op) {
+	const matched = resolveProjectEntryForCwd(settings, workspaceRoot);
+	const mode = matched?.entry?.mode ?? null;
+	if (mode === "excluded") {
+		throw new Error(`Project workspace "${workspaceRoot}" is excluded by Twin scope policy.`);
+	}
+	if ((op === "consult" || op === "propose") && mode && mode !== "full") {
+		throw new Error(`Project workspace "${workspaceRoot}" is in "${mode}" mode; ${op} requires "full" mode.`);
+	}
+}
+
+function matchPeerSnapshotProject(snapshots, rawQuery) {
+	const q = String(rawQuery ?? "").trim().toLowerCase();
+	if (!q) return null;
+	const exactHits = [];
+	const subHits = [];
+	for (const snap of snapshots) {
+		const nodeId = snap?.nodeId;
+		if (!nodeId || !Array.isArray(snap?.projects)) continue;
+		for (const p of snap.projects) {
+			const name = String(p.projectName ?? "").toLowerCase();
+			const key = String(p.projectKey ?? "").toLowerCase();
+			const ws = String(p.workspaceRoot ?? "").toLowerCase();
+			const base = basename(p.workspaceRoot || "").toLowerCase();
+			if (key === q || name === q || base === q || ws === q) {
+				exactHits.push({ nodeId, project: p });
+			} else if (name.includes(q) || key.includes(q) || ws.includes(q)) {
+				subHits.push({ nodeId, project: p });
+			}
+		}
+	}
+	if (exactHits.length === 1) return exactHits[0];
+	if (exactHits.length > 1) {
+		throw new Error(
+			`Project selector "${rawQuery}" matched multiple remote nodes (${exactHits.map((h) => `${h.nodeId}:${h.project.projectName}`).join(", ")}). Prefix with "<nodeId>:${rawQuery}".`,
+		);
+	}
+	if (subHits.length === 1) return subHits[0];
+	if (subHits.length > 1) {
+		throw new Error(
+			`Project selector "${rawQuery}" is ambiguous across remote nodes (${subHits.map((h) => `${h.nodeId}:${h.project.projectName}`).join(", ")}). Prefix with "<nodeId>:${rawQuery}".`,
+		);
+	}
+	return null;
+}
+
+async function resolveLocalOrFederatedTarget(paths, { project, branch, workspaces, op, params, fromPeerRpc }) {
+	const root = resolveConsultTwinRoot(paths);
+	const settings = readTwinSettings(root);
+	const localNodeId = settings.federation?.nodeId || "local";
+	const peerIds = Object.keys(settings.federation?.peers ?? {});
+	const parsed = !fromPeerRpc
+		? parseFederatedProjectSelector(project, { localNodeId, peerIds })
+		: { nodeId: null, project };
+
+	if (!fromPeerRpc && parsed.nodeId && parsed.nodeId !== localNodeId) {
+		return {
+			remote: true,
+			nodeId: parsed.nodeId,
+			result: await callPeerRpc(root, parsed.nodeId, {
+				op,
+				params: { ...params, project: parsed.project, fromPeerRpc: true },
+			}),
+		};
+	}
+
+	const localQuery = parsed.nodeId === localNodeId ? parsed.project : project;
+	try {
+		const target = await resolvePortfolioTarget(paths, { project: localQuery, branch, workspaces });
+		assertLocalScopeAllowsOp(settings, target.workspaceRoot, op);
+		return { remote: false, target };
+	} catch (error) {
+		if (!fromPeerRpc && !parsed.nodeId && !workspaces && isHubRole(settings)) {
+			const msg = String(error?.message ?? "");
+			if (msg.includes("not found")) {
+				const remoteMatch = matchPeerSnapshotProject(listPeerSnapshots(root), localQuery);
+				if (remoteMatch) {
+					return {
+						remote: true,
+						nodeId: remoteMatch.nodeId,
+						result: await callPeerRpc(root, remoteMatch.nodeId, {
+							op,
+							params: { ...params, project: localQuery, fromPeerRpc: true },
+						}),
+					};
+				}
+			}
+		}
+		throw error;
+	}
+}
+
 export async function inspectPortfolioProject(
 	paths,
-	{ project, branch, op = "list_dir", path = ".", startLine, endLine, query, limit = 8, workspaces } = {},
+	{ project, branch, op = "list_dir", path = ".", startLine, endLine, query, limit = 8, workspaces, fromPeerRpc = false } = {},
 ) {
-	const target = await resolvePortfolioTarget(paths, { project, branch, workspaces });
+	const resolved = await resolveLocalOrFederatedTarget(paths, {
+		project,
+		branch,
+		workspaces,
+		op: "inspect",
+		fromPeerRpc,
+		params: { project, branch, op, path, startLine, endLine, query, limit },
+	});
+	if (resolved.remote) return resolved.result;
+	const target = resolved.target;
 	const cleanOp = String(op ?? "list_dir").trim();
 
 	if (cleanOp === "recent_evidence") {
@@ -301,12 +414,21 @@ export async function inspectPortfolioProject(
 
 export async function consultProjectLeader(
 	paths,
-	{ project, branch, question, callerCwd, complete, settings, maxSteps = 4, workspaces } = {},
+	{ project, branch, question, callerCwd, complete, settings, maxSteps = 4, workspaces, fromPeerRpc = false } = {},
 ) {
 	const cleanQuestion = String(question ?? "").trim();
 	if (!cleanQuestion) throw new Error("Consultation question is required.");
 
-	const target = await resolvePortfolioTarget(paths, { project, branch, workspaces });
+	const resolved = await resolveLocalOrFederatedTarget(paths, {
+		project,
+		branch,
+		workspaces,
+		op: "consult",
+		fromPeerRpc,
+		params: { project, branch, question: cleanQuestion, maxSteps },
+	});
+	if (resolved.remote) return resolved.result;
+	const target = resolved.target;
 
 	if (callerCwd) {
 		try {
@@ -479,6 +601,7 @@ export async function proposeToProjectLeader(
 		fromProject,
 		originFingerprints = [],
 		workspaces,
+		fromPeerRpc = false,
 	} = {},
 ) {
 	const cleanTitle = String(title ?? "").trim();
@@ -486,7 +609,16 @@ export async function proposeToProjectLeader(
 	if (!cleanTitle) throw new Error("Proposal title is required.");
 	if (!cleanProposal) throw new Error("Proposal body is required.");
 
-	const target = await resolvePortfolioTarget(paths, { project, branch, workspaces });
+	const resolved = await resolveLocalOrFederatedTarget(paths, {
+		project,
+		branch,
+		workspaces,
+		op: "propose",
+		fromPeerRpc,
+		params: { project, branch, title: cleanTitle, proposal: cleanProposal, suggestedDiagnostic, abstractionId, fromProject, originFingerprints },
+	});
+	if (resolved.remote) return resolved.result;
+	const target = resolved.target;
 
 	await ensureRuntimeActor(target.runtime, {
 		id: CROSS_PROJECT_ACTOR_ID,

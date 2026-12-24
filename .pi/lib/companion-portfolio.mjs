@@ -3,7 +3,12 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { canonicalProjectRootForPath, readTwinSettings, resolveProjectEntryForCwd } from "./companion-settings.mjs";
+import {
+	callPeerRpc,
+	readPeerSnapshot,
+	writePeerSnapshot,
+} from "./companion-federation.mjs";
+import { canonicalProjectRootForPath, isHubRole, readTwinSettings, resolveProjectEntryForCwd } from "./companion-settings.mjs";
 import { loadJSON } from "./companion-twin.mjs";
 import { readProjectAnchor } from "./project-view.mjs";
 import { listResearchBranches, researchBranchContext } from "./research-branches.mjs";
@@ -309,8 +314,14 @@ function summarizeBranch(scope, snapshot, fallbackRoot) {
 	};
 }
 
-export async function readPortfolioPulse(paths, { currentProjectKey, includeDiscovered = true, maxProjects = 12, workspaces } = {}) {
-	const { runtimeRoot } = resolvePortfolioPaths(paths);
+export async function readPortfolioPulse(
+	paths,
+	{ currentProjectKey, includeDiscovered = true, maxProjects = 12, workspaces, includePeers = true } = {},
+) {
+	const { compRoot, runtimeRoot } = resolvePortfolioPaths(paths);
+	const settings = readTwinSettings(compRoot);
+	const localNodeId = settings.federation?.nodeId || "local";
+	const localNodeLabel = settings.federation?.nodeLabel || localNodeId;
 	const runtimeOpts = runtimeRoot ? { runtimeRoot } : {};
 
 	let candidateWorkspaces;
@@ -426,14 +437,88 @@ export async function readPortfolioPulse(paths, { currentProjectKey, includeDisc
 	});
 
 	const limit = Math.max(0, Number(maxProjects) || 12);
-	const projects = sortedProjects.slice(0, limit).map(({ _branchKeys, branches, ...rest }) => ({
+	const localProjects = sortedProjects.slice(0, limit).map(({ _branchKeys, branches, ...rest }) => ({
 		...rest,
+		nodeId: localNodeId,
+		nodeLabel: localNodeLabel,
+		isLocal: true,
+		peerOnline: true,
 		branches: branches
 			.sort((a, b) => (b._lastActivityMs ?? 0) - (a._lastActivityMs ?? 0))
 			.map(({ _lastActivityMs, ...branchRest }) => branchRest),
 	}));
 
-	return { projects };
+	const peerSummaries = [];
+	const peerProjects = [];
+	if (includePeers && !Array.isArray(workspaces) && isHubRole(settings)) {
+		const enabledPeers = Object.values(settings.federation?.peers ?? {}).filter((p) => p?.enabled && p?.url);
+		await Promise.allSettled(
+			enabledPeers.map(async (peer) => {
+				try {
+					const resp = await callPeerRpc(
+						compRoot,
+						peer.nodeId,
+						{ op: "pulse", maxProjects: limit },
+						{ timeoutMs: Math.min(8000, peer.timeoutMs || 6000) },
+					);
+					const remoteList = Array.isArray(resp?.projects) ? resp.projects : [];
+					writePeerSnapshot(compRoot, peer.nodeId, {
+						nodeLabel: peer.label || peer.nodeId,
+						online: true,
+						projects: remoteList,
+						registered: Array.isArray(resp?.registered) ? resp.registered : [],
+						discovered: Array.isArray(resp?.discovered) ? resp.discovered : [],
+						modes: resp?.modes && typeof resp.modes === "object" ? resp.modes : {},
+					});
+					peerSummaries.push({
+						nodeId: peer.nodeId,
+						label: peer.label || peer.nodeId,
+						url: peer.url,
+						online: true,
+						lastSeenAt: new Date().toISOString(),
+						projectCount: remoteList.length,
+					});
+					for (const rp of remoteList) {
+						peerProjects.push({
+							...rp,
+							nodeId: peer.nodeId,
+							nodeLabel: peer.label || peer.nodeId,
+							isLocal: false,
+							peerOnline: true,
+						});
+					}
+				} catch {
+					const snap = readPeerSnapshot(compRoot, peer.nodeId);
+					const cachedList = Array.isArray(snap?.projects) ? snap.projects : [];
+					peerSummaries.push({
+						nodeId: peer.nodeId,
+						label: peer.label || snap?.nodeLabel || peer.nodeId,
+						url: peer.url,
+						online: false,
+						lastSeenAt: snap?.lastSeenAt ?? null,
+						projectCount: cachedList.length,
+					});
+					for (const rp of cachedList) {
+						peerProjects.push({
+							...rp,
+							nodeId: peer.nodeId,
+							nodeLabel: peer.label || snap?.nodeLabel || peer.nodeId,
+							isLocal: false,
+							peerOnline: false,
+							cachedAt: snap?.lastSeenAt ?? null,
+						});
+					}
+				}
+			}),
+		);
+	}
+
+	return {
+		nodeId: localNodeId,
+		nodeLabel: localNodeLabel,
+		projects: [...localProjects, ...peerProjects],
+		peers: peerSummaries,
+	};
 }
 
 export function renderPortfolioRadar(pulse, { excludeProjectKey, maxChars = 850 } = {}) {

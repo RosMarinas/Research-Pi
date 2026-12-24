@@ -148,6 +148,7 @@ pi companion scope set /path/to/project full|read_only|excluded
 pi companion mute 2h                                           # 临时开启隐身暂停（2h / 24h / off）
 pi companion history [--diff <hash>] && pi companion revert <hash>
 pi companion ask '问题' --hypothesis '我当前的独立判断' --depth deep
+pi companion peer [status|token|set-role|add|remove|sync]        # 多设备联邦（Hub-and-Spoke over Tailscale HTTPS）
 pi companion dots                                              # 查看 Dots / Claude / Codex MCP 配置与启动说明
 ```
 

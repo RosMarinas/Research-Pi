@@ -24,12 +24,26 @@ import {
 	writeTwinDoc,
 } from "./companion-twin.mjs";
 import {
+	isSpokeRole,
 	readTwinSettings,
+	removePeerConfig,
 	removeProjectScope,
+	setFederationConfig,
 	setProjectScopeMode,
 	setTwinIncognito,
+	upsertPeerConfig,
 	writeTwinSettings,
 } from "./companion-settings.mjs";
+import {
+	callHubForward,
+	ensurePeerServerToken,
+	flushSpokeToHub,
+	readFederationStatus,
+	removePeerToken,
+	setHubToken,
+	setPeerToken,
+	syncVaultMirrorFromHub,
+} from "./companion-federation.mjs";
 import { rebuildTwinIndex, searchTwinIndex, syncTwinIndex } from "./companion-index.mjs";
 import { listTwinRoutines, toggleTwinRoutine, upsertTwinRoutine } from "./companion-routines.mjs";
 import { readPortfolioPulse, readRecentPortfolioEvidence } from "./companion-portfolio.mjs";
@@ -41,7 +55,7 @@ import {
 	runTwinChatTurn,
 	runTwinSynthesis,
 } from "./companion-agent.mjs";
-import { runCompanionMcpServer } from "./companion-mcp.mjs";
+import { invokeCompanionMcpTool, runCompanionMcpServer } from "./companion-mcp.mjs";
 import { renderDotsPluginHelp } from "../../web/dots-plugin.mjs";
 
 function parseArgs(argv) {
@@ -61,7 +75,7 @@ function parseArgs(argv) {
 		}
 		const next = argv[i + 1];
 		if (
-			["json", "fresh", "hard", "deep", "force", "enable", "disable", "always-allow", "all"].includes(key) ||
+			["json", "fresh", "hard", "deep", "force", "enable", "disable", "always-allow", "all", "local"].includes(key) ||
 			!next ||
 			next.startsWith("--")
 		) {
@@ -118,6 +132,7 @@ function companionUsage() {
 		"  pi companion consult <project> <question...> [--branch B] [--timeout S] [--json]",
 		"  pi companion propose <project> <proposal...> [--branch B] [--kind K] [--json]",
 		"  pi companion chat [--fresh] [--model M] [--consult P] [message...]",
+		"  pi companion peer [status|token|set-role|add|remove|sync] [--json]",
 		"  pi companion dots [--origin URL] [--json]",
 		"  pi companion mcp",
 	].join("\n");
@@ -181,13 +196,14 @@ export async function runCompanion(paths, argv = []) {
 			incognitoUntil: settings.incognitoUntil ?? null,
 			lastDreamAt: overview.synthesisState?.lastStage1At ?? null,
 			lastSynthesisAt: overview.synthesisState?.lastStage2At ?? null,
+			federation: readFederationStatus(root),
 		};
 		if (asJson) {
 			printOutput(out, true);
 			return;
 		}
 		process.stdout.write(
-			`Twin Vault: ${root}\n` +
+			`Twin Vault: ${root} (${out.federation.role} / ${out.federation.nodeId})\n` +
 			`Notes indexed: ${out.notesCount} | Open cards: ${out.openCardsCount} | Pending signals: ${out.pendingSignalsCount}\n` +
 			`Routines: ${out.routinesCount} | Incognito: ${out.incognitoUntil || "off"}\n` +
 			`Last Stage1 Dream: ${out.lastDreamAt || "never"} | Last Stage2 Synthesis: ${out.lastSynthesisAt || "never"}\n`,
@@ -196,6 +212,211 @@ export async function runCompanion(paths, argv = []) {
 	}
 
 	ensureTwinFiles(root);
+	const settings = readTwinSettings(root);
+
+	if (cmd === "peer") {
+		const sub = rest[0] || "status";
+		if (sub === "status") {
+			printOutput(readFederationStatus(root), asJson);
+			return;
+		}
+		if (sub === "token") {
+			const serverToken = ensurePeerServerToken(root);
+			printOutput({ nodeId: settings.federation.nodeId, serverToken }, asJson);
+			return;
+		}
+		if (sub === "set-role") {
+			const role = rest[1];
+			if (!["standalone", "hub", "spoke"].includes(role)) {
+				throw new Error("Usage: pi companion peer set-role <standalone|hub|spoke> [--node-id ID] [--label L] [--hub-url URL] [--hub-node ID] [--hub-token T]");
+			}
+			ensurePeerServerToken(root);
+			const patch = {
+				role,
+				...(typeof flags["node-id"] === "string" ? { nodeId: flags["node-id"] } : {}),
+				...(typeof flags.label === "string" ? { nodeLabel: flags.label } : {}),
+			};
+			if (role === "spoke" && typeof flags["hub-url"] === "string") {
+				patch.hub = {
+					nodeId: typeof flags["hub-node"] === "string" ? flags["hub-node"] : "hub",
+					label: typeof flags["hub-label"] === "string" ? flags["hub-label"] : "",
+					url: flags["hub-url"],
+					enabled: true,
+				};
+				if (typeof flags["hub-token"] === "string") {
+					setHubToken(root, flags["hub-token"]);
+				}
+			} else if (role !== "spoke") {
+				patch.hub = { nodeId: "", label: "", url: "", enabled: false };
+			}
+			setFederationConfig(root, patch);
+			printOutput(readFederationStatus(root), asJson);
+			return;
+		}
+		if (sub === "add") {
+			const nodeId = rest[1];
+			const url = typeof flags.url === "string" ? flags.url : "";
+			const token = typeof flags.token === "string" ? flags.token : "";
+			if (!nodeId || !url || !token) {
+				throw new Error("Usage: pi companion peer add <nodeId> --url <https://...> --token <secret> [--label L]");
+			}
+			ensurePeerServerToken(root);
+			upsertPeerConfig(root, {
+				nodeId,
+				url,
+				label: typeof flags.label === "string" ? flags.label : nodeId,
+				enabled: true,
+			});
+			setPeerToken(root, nodeId, token);
+			printOutput(readFederationStatus(root), asJson);
+			return;
+		}
+		if (sub === "remove") {
+			const nodeId = rest[1];
+			if (!nodeId) throw new Error("Usage: pi companion peer remove <nodeId>");
+			removePeerConfig(root, nodeId);
+			removePeerToken(root, nodeId);
+			printOutput(readFederationStatus(root), asJson);
+			return;
+		}
+		if (sub === "sync") {
+			if (isSpokeRole(settings)) {
+				const flushed = await flushSpokeToHub(root, paths);
+				const mirrored = await syncVaultMirrorFromHub(root, { force: Boolean(flags.force) });
+				printOutput({ role: "spoke", flushed, mirrored, federation: readFederationStatus(root) }, asJson);
+				return;
+			}
+			const pulse = await readPortfolioPulse(paths, { includePeers: true });
+			printOutput({ role: settings.federation.role, peers: pulse.peers ?? [], federation: readFederationStatus(root) }, asJson);
+			return;
+		}
+		throw new Error(`Unknown peer action: ${sub}`);
+	}
+
+	// Spoke-to-Hub transparent forwarding for non-local CLI invocations
+	if (!flags.local && isSpokeRole(settings) && settings.federation?.hub?.enabled) {
+		if (["signal", "note"].includes(cmd)) {
+			const text = rest.join(" ").trim();
+			if (!text) throw new Error(`Usage: pi companion ${cmd} <text...>`);
+			const res = await captureTwinSignal(root, {
+				kind: typeof flags.kind === "string" ? flags.kind : "user_thought",
+				proposer: typeof flags.proposer === "string" ? flags.proposer : "user",
+				source: "cli",
+				text,
+				quote: typeof flags.quote === "string" ? flags.quote : text,
+				projectName: typeof flags.project === "string" ? flags.project : undefined,
+				highTension: true,
+			});
+			await flushSpokeToHub(root, paths, { includePulse: false, includeEpisodes: false }).catch(() => {});
+			printOutput(res, asJson);
+			return;
+		}
+		if (cmd === "dream" || cmd === "synthesize") {
+			const op = cmd === "synthesize" || flags.deep ? "synthesize" : "dream";
+			const res = await callHubForward(root, {
+				op,
+				routineId: typeof flags.routine === "string" ? flags.routine : undefined,
+				force: Boolean(flags.force),
+			});
+			printOutput(res, asJson);
+			return;
+		}
+		if (cmd === "overview") {
+			printOutput(await callHubForward(root, { op: "mcp", name: "twin_overview", args: {} }), asJson);
+			return;
+		}
+		if (cmd === "search") {
+			const query = rest.join(" ").trim();
+			printOutput(await invokeCompanionMcpTool("twin_search", { query, limit: flags.limit ? Number(flags.limit) : 10 }, { paths }), asJson);
+			return;
+		}
+		if (cmd === "doc") {
+			printOutput(await invokeCompanionMcpTool("twin_read_doc", { path: rest[0] || "MIND.md" }, { paths }), asJson);
+			return;
+		}
+		if (cmd === "cards") {
+			const sub = rest[0] || "list";
+			if (sub === "list") {
+				printOutput(await invokeCompanionMcpTool("twin_cards", { action: "list", includeResolved: Boolean(flags.all), limit: flags.limit ? Number(flags.limit) : 25 }, { paths }), asJson);
+				return;
+			}
+			if (sub === "calibration") {
+				printOutput(await invokeCompanionMcpTool("twin_cards", { action: "taste_calibration", limit: flags.limit ? Number(flags.limit) : 20 }, { paths }), asJson);
+				return;
+			}
+			if (["approve", "dismiss", "discuss"].includes(sub)) {
+				const id = rest[1];
+				if (!id) throw new Error(`Usage: pi companion cards ${sub} <cardId>`);
+				const decision = sub === "approve" ? (flags["always-allow"] ? "always_allow_project" : "approve") : sub;
+				printOutput(await invokeCompanionMcpTool("twin_cards", {
+					action: "resolve",
+					id,
+					decision,
+					reason: typeof flags.reason === "string" ? flags.reason : undefined,
+					category: typeof flags.category === "string" ? flags.category : undefined,
+				}, { paths }), asJson);
+				return;
+			}
+		}
+		if (cmd === "pulse") {
+			printOutput(await invokeCompanionMcpTool("project_pulse", {}, { paths }), asJson);
+			return;
+		}
+		if (cmd === "inspect" && rest[0]) {
+			printOutput(await invokeCompanionMcpTool("project_inspect", { project: rest[0], branch: flags.branch, memoryQuery: flags.query }, { paths }), asJson);
+			return;
+		}
+		if (cmd === "consult" && rest[0]) {
+			printOutput(await invokeCompanionMcpTool("project_consult", { project: rest[0], branch: flags.branch, question: rest.slice(1).join(" ").trim() }, { paths }), asJson);
+			return;
+		}
+		if (cmd === "propose" && rest[0]) {
+			const proposal = rest.slice(1).join(" ").trim();
+			printOutput(await callHubForward(root, {
+				op: "propose",
+				params: {
+					project: rest[0],
+					branch: typeof flags.branch === "string" ? flags.branch : undefined,
+					title: typeof flags.title === "string" ? flags.title : proposal.slice(0, 80),
+					proposal,
+					suggestedDiagnostic: typeof flags.diagnostic === "string" ? flags.diagnostic : undefined,
+					fromProject: `spoke:${settings.federation.nodeId}`,
+				},
+			}), asJson);
+			return;
+		}
+		if (cmd === "routines") {
+			const sub = rest[0] || "list";
+			if (sub === "list") {
+				printOutput(await invokeCompanionMcpTool("twin_routines", { action: "list" }, { paths }), asJson);
+				return;
+			}
+			if (sub === "enable" || sub === "disable") {
+				printOutput(await invokeCompanionMcpTool("twin_routines", { action: "toggle", id: rest[1], enabled: sub === "enable" }, { paths }), asJson);
+				return;
+			}
+		}
+		if (cmd === "history") {
+			const sub = rest[0] || "log";
+			printOutput(await invokeCompanionMcpTool("twin_history", { action: sub, hash: rest[1], limit: flags.limit ? Number(flags.limit) : 20 }, { paths }), asJson);
+			return;
+		}
+		if (cmd === "scope") {
+			const sub = rest[0] || "list";
+			if (sub === "set" && rest[1] && rest[2]) {
+				const res = setProjectScopeMode(root, rest[1], rest[2]);
+				await flushSpokeToHub(root, paths, { includePulse: true, includeEpisodes: false }).catch(() => {});
+				printOutput(res.scope, asJson);
+				return;
+			}
+			if (sub === "remove" && rest[1]) {
+				const res = removeProjectScope(root, rest[1]);
+				await flushSpokeToHub(root, paths, { includePulse: true, includeEpisodes: false }).catch(() => {});
+				printOutput(res.scope, asJson);
+				return;
+			}
+		}
+	}
 
 	switch (cmd) {
 		case "overview": {
