@@ -47,7 +47,15 @@ import {
   revealInFinder,
 } from "./preview-server.mjs";
 import http from "node:http";
+import https from "node:https";
 import { gzip, gunzip } from "node:zlib";
+import {
+	peerJsonRequest,
+	readFederationStatus,
+	readPeerTokens,
+	verifyInboundPeerToken,
+} from "../.pi/lib/companion-federation.mjs";
+import { isSpokeRole, readTwinSettings } from "../.pi/lib/companion-settings.mjs";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -520,7 +528,7 @@ const server = http.createServer(async (req, res) => {
       tailscaleLogin: tailnet?.login,
     });
     const url = new URL(req.url, ctx.origin);
-    const path = url.pathname;
+    let path = url.pathname;
     if (req.method === "GET" && path === "/") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       return res.end(index);
@@ -567,14 +575,55 @@ const server = http.createServer(async (req, res) => {
       });
       return res.end(bytes);
     }
+    let peerAuthorized = false;
+    if (path.startsWith("/api/companion/peer/")) {
+      if (req.headers.origin || req.headers["sec-fetch-site"]) {
+        return output(403, { error: "Peer endpoint rejects browser origin headers" });
+      }
+      if (!verifyInboundPeerToken(companionDir, req.headers.authorization)) {
+        return output(401, { error: "Unauthorized peer token" });
+      }
+      peerAuthorized = true;
+      if (req.method === "GET" && path === "/api/companion/peer/info") {
+        return output(200, readFederationStatus(companionDir));
+      }
+      if (req.method === "POST" && path === "/api/companion/peer/signal") {
+        return output(200, await companion.handlePeerSignal(await readJsonBody(req)));
+      }
+      if (req.method === "GET" && path === "/api/companion/peer/vault-snapshot") {
+        return output(200, companion.handleVaultSnapshot(url.searchParams.get("sinceCommit")));
+      }
+      if (req.method === "POST" && path === "/api/companion/peer/rpc") {
+        return output(200, await companion.handlePeerRpc(await readJsonBody(req)));
+      }
+      if (req.method === "POST" && path === "/api/companion/peer/forward") {
+        return output(200, await companion.handlePeerForward(await readJsonBody(req)));
+      }
+      if (req.method === "POST" && path === "/api/companion/peer/ui") {
+        return output(200, await companion(await readJsonBody(req)));
+      }
+      if (path === "/api/companion/peer/host" && ["GET", "POST"].includes(req.method)) {
+        path = "/api/companion/host";
+      } else if (path.startsWith("/api/companion/peer/chat-proxy/")) {
+        const tail = path.slice("/api/companion/peer/chat-proxy/".length);
+        const canonical = await realpath(companionDir);
+        const hubId = createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+        path = `/api/projects/${hubId}/${tail}`;
+      } else {
+        return output(404, { error: "Unknown peer endpoint" });
+      }
+    }
+
     let input = {};
-    if (
-      req.headers["sec-fetch-site"] === "cross-site" &&
-      path.startsWith("/api/")
-    )
-      return output(403, { error: "Invalid request origin" });
-    if (req.method === "POST" && req.headers.origin !== ctx.origin)
-      return output(403, { error: "Invalid request origin" });
+    if (!peerAuthorized) {
+      if (
+        req.headers["sec-fetch-site"] === "cross-site" &&
+        path.startsWith("/api/")
+      )
+        return output(403, { error: "Invalid request origin" });
+      if (req.method === "POST" && req.headers.origin !== ctx.origin)
+        return output(403, { error: "Invalid request origin" });
+    }
     const secureCookie = ctx.origin.startsWith("https:");
     if (req.method === "POST" && path === "/api/local-session") {
       if (!ctx.isLocal)
@@ -615,8 +664,25 @@ const server = http.createServer(async (req, res) => {
       );
       return output(200, { ok: true });
     }
-    if (!isAuthenticated(req.headers.cookie, sessionCookieName, uiToken))
+    if (!peerAuthorized && !isAuthenticated(req.headers.cookie, sessionCookieName, uiToken))
       return output(401, { error: "Sign in required" });
+    if (!peerAuthorized && federatedCompanionHostId) {
+      const fedChatMatch = /^\/api\/projects\/([a-f0-9]{24})\/(.+)$/.exec(path);
+      if (fedChatMatch && fedChatMatch[1] === federatedCompanionHostId) {
+        const fedSettings = readTwinSettings(companionDir);
+        const { hubToken } = readPeerTokens(companionDir);
+        if (isSpokeRole(fedSettings) && fedSettings.federation?.hub?.enabled && fedSettings.federation?.hub?.url && hubToken) {
+          return await proxyPeerHttp({
+            req,
+            res,
+            targetOrigin: fedSettings.federation.hub.url,
+            targetPath: `/api/companion/peer/chat-proxy/${fedChatMatch[2]}`,
+            search: url.search,
+            token: hubToken,
+          });
+        }
+      }
+    }
     if (req.method === "GET" && path === "/api/session-info") {
       return output(200, {
         ok: true,
@@ -659,6 +725,19 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && path === "/api/companion")
       return output(200, await companion(input));
     if (path === "/api/companion/host" && ["POST", "GET"].includes(req.method)) {
+      if (!peerAuthorized) {
+        const fedSettings = readTwinSettings(companionDir);
+        const { hubToken } = readPeerTokens(companionDir);
+        if (isSpokeRole(fedSettings) && fedSettings.federation?.hub?.enabled && fedSettings.federation?.hub?.url && hubToken) {
+          const remoteHost = await peerJsonRequest(fedSettings.federation.hub.url, "/api/companion/peer/host", {
+            method: req.method,
+            token: hubToken,
+            body: req.method === "POST" ? input : undefined,
+          });
+          if (remoteHost?.id) federatedCompanionHostId = remoteHost.id;
+          return output(200, { ...remoteHost, federatedViaHub: true });
+        }
+      }
       const twinApi = await import(
         pathToFileURL(join(install, ".pi/lib/companion-twin.mjs")).href
       );
@@ -1604,6 +1683,74 @@ const server = http.createServer(async (req, res) => {
 
 let tailnetServe = null;
 let closing = false;
+let federatedCompanionHostId = null;
+
+function proxyPeerHttp({ req, res, targetOrigin, targetPath, search = "", token }) {
+  return new Promise((resolveProxy) => {
+    const targetUrl = new URL(`${targetPath}${search}`, targetOrigin);
+    const transport = targetUrl.protocol === "https:" ? https : http;
+    const headers = {};
+    if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
+    if (req.headers["accept"]) headers["accept"] = req.headers["accept"];
+    if (req.headers["content-length"]) headers["content-length"] = req.headers["content-length"];
+    if (req.headers["last-event-id"]) headers["last-event-id"] = req.headers["last-event-id"];
+    headers["authorization"] = `Bearer ${token}`;
+
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      resolveProxy();
+    };
+
+    const upstream = transport.request(
+      targetUrl,
+      { method: req.method, headers },
+      (upRes) => {
+        const outHeaders = {};
+        for (const key of ["content-type", "cache-control", "content-disposition", "content-length"]) {
+          if (upRes.headers[key] !== undefined) outHeaders[key] = upRes.headers[key];
+        }
+        if (String(upRes.headers["content-type"] || "").includes("text/event-stream")) {
+          outHeaders["cache-control"] ??= "no-cache";
+        }
+        if (!res.headersSent) {
+          res.writeHead(upRes.statusCode || 502, outHeaders);
+          res.flushHeaders?.();
+        }
+        upRes.pipe(res);
+        upRes.on("end", done);
+        upRes.on("error", () => {
+          res.destroy();
+          done();
+        });
+      },
+    );
+
+    upstream.on("error", (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: `Hub connection failed: ${err?.message || "network error"}` }));
+      } else {
+        res.destroy();
+      }
+      done();
+    });
+
+    res.on("close", () => {
+      if (!res.writableEnded && !finished) {
+        upstream.destroy();
+        done();
+      }
+    });
+
+    if (req.method === "GET" || req.method === "HEAD") {
+      upstream.end();
+    } else {
+      req.pipe(upstream);
+    }
+  });
+}
 async function shutdown(signalName) {
   if (closing) return;
   closing = true;

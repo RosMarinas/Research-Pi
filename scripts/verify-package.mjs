@@ -126,6 +126,7 @@ for (const required of [
 	".pi/lib/research-prompts.mjs",
 	".pi/lib/companion-twin.mjs",
 	".pi/lib/companion-settings.mjs",
+	".pi/lib/companion-federation.mjs",
 	".pi/lib/companion-index.mjs",
 	".pi/lib/companion-recall.mjs",
 	".pi/lib/companion-routines.mjs",

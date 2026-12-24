@@ -25,19 +25,21 @@ import {
 	commitTwinWorkspaceIfDirty,
 } from "./companion-twin.mjs";
 import {
+	isSpokeRole,
 	readTwinSettings,
 	writeTwinSettings,
 	setProjectScopeMode,
 	removeProjectScope,
 	setTwinIncognito,
 } from "./companion-settings.mjs";
+import { callHubForward, flushSpokeToHub } from "./companion-federation.mjs";
 import { searchTwinIndex, rebuildTwinIndex } from "./companion-index.mjs";
 import {
 	listTwinRoutines,
 	upsertTwinRoutine,
 	toggleTwinRoutine,
 } from "./companion-routines.mjs";
-import { readPortfolioPulse, resolvePortfolioTarget } from "./companion-portfolio.mjs";
+import { readPortfolioPulse } from "./companion-portfolio.mjs";
 import {
 	inspectPortfolioProject,
 	consultProjectLeader,
@@ -284,6 +286,40 @@ export async function invokeCompanionMcpTool(name, args = {}, context = {}) {
 	const paths = context.paths ?? resolveResearchPiPaths({ harnessRoot: workspaceRoot, environment: process.env });
 	const root = companionRoot(paths);
 	ensureTwinFiles(root);
+	const settings = readTwinSettings(root);
+
+	if (context.fromPeer !== true && isSpokeRole(settings) && settings.federation?.hub?.enabled) {
+		if (name === "twin_signal") {
+			const sigRes = await captureTwinSignal(root, {
+				kind: args.kind || "user_thought",
+				proposer: args.proposer || "user",
+				source: "mcp",
+				text: args.text,
+				quote: args.quote,
+				projectName: args.project,
+				projectKey: args.projectKey,
+				refs: args.refs,
+				pointer: args.pointer,
+				highTension: args.highTension,
+			});
+			await flushSpokeToHub(root, paths, { includePulse: false, includeEpisodes: false }).catch(() => {});
+			return sigRes;
+		}
+		if (name === "twin_settings" && ["set_scope", "remove_scope"].includes(args.action) && (!args.nodeId || args.nodeId === settings.federation.nodeId)) {
+			const scopeRes = args.action === "set_scope"
+				? setProjectScopeMode(root, args.workspacePath, args.mode)
+				: removeProjectScope(root, args.workspacePath);
+			await flushSpokeToHub(root, paths, { includePulse: true, includeEpisodes: false }).catch(() => {});
+			return scopeRes;
+		}
+		try {
+			return await callHubForward(root, { op: "mcp", name, args });
+		} catch (err) {
+			if (name === "twin_search") return { hits: searchTwinIndex(root, args ?? {}), hubOffline: true };
+			if (name === "twin_read_doc") return { ...readTwinDoc(root, args.path), hubOffline: true };
+			throw err;
+		}
+	}
 
 	switch (name) {
 		case "twin_overview":
@@ -453,41 +489,23 @@ export async function invokeCompanionMcpTool(name, args = {}, context = {}) {
 				maxProjects: args.maxProjects ?? 12,
 			});
 
-		case "project_inspect": {
-			const target = await resolvePortfolioTarget(paths, {
-				project: args.project,
-				branch: args.branch,
-			});
-			const settings = readTwinSettings(root);
-			const entry = settings.scope.projects?.[target.workspace] ?? null;
-			if (entry?.mode === "excluded") {
-				throw new Error(`Project "${args.project}" is excluded by Twin scope policy.`);
-			}
+		case "project_inspect":
 			return await inspectPortfolioProject(paths, {
 				project: args.project,
 				branch: args.branch,
 				memoryQuery: args.memoryQuery,
 				experimentLimit: args.experimentLimit ?? 6,
+				fromPeerRpc: Boolean(context.fromPeerRpc),
 			});
-		}
 
-		case "project_consult": {
-			const target = await resolvePortfolioTarget(paths, {
-				project: args.project,
-				branch: args.branch,
-			});
-			const settings = readTwinSettings(root);
-			const entry = settings.scope.projects?.[target.workspace] ?? null;
-			if (entry?.mode && entry.mode !== "full") {
-				throw new Error(`Project "${args.project}" is in "${entry.mode}" mode; live Leader consultation requires "full" mode.`);
-			}
+		case "project_consult":
 			return await consultProjectLeader(paths, {
 				project: args.project,
 				branch: args.branch,
 				question: args.question,
 				timeoutSeconds: args.timeoutSeconds,
+				fromPeerRpc: Boolean(context.fromPeerRpc),
 			});
-		}
 
 		default:
 			throw new Error(`Unknown tool: ${name}`);

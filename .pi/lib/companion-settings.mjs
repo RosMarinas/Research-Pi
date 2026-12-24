@@ -8,7 +8,7 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { resolveResearchPiPaths } from "./runtime-paths.mjs";
 
@@ -16,7 +16,19 @@ const VALID_MODES = new Set(["full", "read_only", "excluded"]);
 const VALID_AMBIENT = new Set(["off", "compact", "standard"]);
 const VALID_PROJECT_AMBIENT = new Set(["inherit", "off", "compact", "standard"]);
 const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const VALID_FEDERATION_ROLES = new Set(["standalone", "hub", "spoke"]);
+const FEDERATION_NODE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MODEL_SPEC_RE = /^[^/\s]+\/\S+$/;
+
+export function defaultNodeId() {
+	const raw = String(hostname() || "local")
+		.toLowerCase()
+		.replace(/\.local$/, "")
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 48);
+	return raw && FEDERATION_NODE_ID_RE.test(raw) ? raw : "local-node";
+}
 
 export const DEFAULT_TWIN_SETTINGS = Object.freeze({
 	schemaVersion: 4,
@@ -75,6 +87,19 @@ export const DEFAULT_TWIN_SETTINGS = Object.freeze({
 			dailyStage2Cap: 8,
 			autoPauseAfterErrors: 3,
 		},
+	},
+	federation: {
+		nodeId: "",
+		nodeLabel: "",
+		role: "standalone",
+		hub: {
+			nodeId: "",
+			label: "",
+			url: "",
+			enabled: false,
+		},
+		peers: {},
+		syncIntervalSec: 45,
 	},
 });
 
@@ -253,7 +278,120 @@ export function normalizeTwinSettings(raw = {}) {
 				autoPauseAfterErrors: intOr(rawBud.autoPauseAfterErrors, def.compute.budgets.autoPauseAfterErrors, 1, 50),
 			},
 		},
+		federation: normalizeFederationSettings(src.federation),
 	};
+}
+
+function normalizeNodeSlug(value, fallback = "") {
+	const clean = String(value ?? "")
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 48);
+	return clean && FEDERATION_NODE_ID_RE.test(clean) ? clean : fallback;
+}
+
+function normalizeFederationUrl(rawUrl) {
+	const s = String(rawUrl ?? "").trim().replace(/\/+$/, "");
+	if (!s) return "";
+	try {
+		const u = new URL(s);
+		if (!["http:", "https:"].includes(u.protocol)) return "";
+		return u.origin;
+	} catch {
+		return "";
+	}
+}
+
+function normalizeFederationSettings(raw = {}) {
+	const src = raw && typeof raw === "object" ? raw : {};
+	const nodeId = normalizeNodeSlug(src.nodeId, defaultNodeId());
+	const nodeLabel = String(src.nodeLabel ?? "").trim().slice(0, 80);
+	const role = VALID_FEDERATION_ROLES.has(src.role) ? src.role : "standalone";
+	const rawHub = src.hub && typeof src.hub === "object" ? src.hub : {};
+	const hubUrl = normalizeFederationUrl(rawHub.url);
+	const hub = {
+		nodeId: normalizeNodeSlug(rawHub.nodeId, ""),
+		label: String(rawHub.label ?? "").trim().slice(0, 80),
+		url: hubUrl,
+		enabled: Boolean(rawHub.enabled && hubUrl),
+	};
+	const peers = {};
+	if (src.peers && typeof src.peers === "object") {
+		for (const [k, v] of Object.entries(src.peers)) {
+			const pid = normalizeNodeSlug(v?.nodeId || k, "");
+			if (!pid) continue;
+			const pUrl = normalizeFederationUrl(v?.url);
+			if (!pUrl) continue;
+			peers[pid] = {
+				nodeId: pid,
+				label: String(v?.label ?? "").trim().slice(0, 80),
+				url: pUrl,
+				enabled: v?.enabled !== false,
+				timeoutMs: intOr(v?.timeoutMs, 30_000, 2000, 180_000),
+			};
+		}
+	}
+	return {
+		nodeId,
+		nodeLabel,
+		role,
+		hub,
+		peers,
+		syncIntervalSec: intOr(src.syncIntervalSec, 45, 5, 3600),
+	};
+}
+
+export function isHubRole(settings) {
+	const role = settings?.federation?.role ?? "standalone";
+	return role === "hub";
+}
+
+export function isSpokeRole(settings) {
+	return settings?.federation?.role === "spoke";
+}
+
+export function setFederationConfig(root, patch = {}) {
+	return writeTwinSettings(root, { federation: patch });
+}
+
+export function upsertPeerConfig(root, spec = {}) {
+	const current = readTwinSettings(root);
+	const pid = normalizeNodeSlug(spec.nodeId, "");
+	if (!pid) throw new Error("Invalid peer nodeId (expected lowercase slug a-z0-9_-).");
+	const pUrl = normalizeFederationUrl(spec.url);
+	if (!pUrl) throw new Error("Invalid peer URL (expected http:// or https:// origin).");
+	return writeTwinSettings(root, {
+		federation: {
+			peers: {
+				...(current.federation?.peers ?? {}),
+				[pid]: {
+					nodeId: pid,
+					label: String(spec.label ?? "").trim().slice(0, 80),
+					url: pUrl,
+					enabled: spec.enabled !== false,
+					timeoutMs: intOr(spec.timeoutMs, 30_000, 2000, 180_000),
+				},
+			},
+		},
+	});
+}
+
+export function removePeerConfig(root, nodeId) {
+	const pid = normalizeNodeSlug(nodeId, "");
+	const current = readTwinSettings(root);
+	const nextPeers = { ...(current.federation?.peers ?? {}) };
+	delete nextPeers[pid];
+	const next = normalizeTwinSettings({
+		...current,
+		federation: {
+			...current.federation,
+			peers: nextPeers,
+		},
+	});
+	writeAtomic(settingsPath(root), JSON.stringify(next, null, 2) + "\n", 0o600);
+	return next;
 }
 
 function migrateLegacySettingsIntoV4(root) {

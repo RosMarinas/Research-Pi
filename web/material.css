@@ -1152,10 +1152,11 @@ dialog :is(input, select, textarea):focus-visible { outline: 2px solid var(--pri
 .turn-index-list button:focus-visible, .turn-index-dialog input:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 
 /* Models Panel */
-#models-panel { width: min(560px, 94vw); max-height: min(84dvh, calc(100% - 16px)); container: model-panel / inline-size; overflow: auto; }
+#models-panel { width: min(560px, 94vw); container: model-panel / inline-size; }
+#models-panel[open] { display: flex; flex-direction: column; max-height: min(92dvh, calc(100% - 16px)); }
 #models-panel header { min-height: 44px; padding: 9px 14px; background: var(--surface-low); }
-#models-panel fieldset { min-inline-size: 0; border: 0; margin: 0; padding: 10px 14px 12px; }
-#models-panel .roles { display: flex; flex-wrap: nowrap; gap: 2px; margin: 0 0 10px; position: relative; isolation: isolate; overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; border-bottom: 1px solid var(--line); }
+#models-panel .model-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 10px 14px 0; }
+#models-panel .roles { flex: none; display: flex; flex-wrap: nowrap; gap: 2px; margin: 8px 14px 0; position: relative; isolation: isolate; overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; border-bottom: 1px solid var(--line); }
 #models-panel .roles button { padding: 6px 9px; font-size: 12px; font-weight: 500; color: var(--muted); border-radius: 0; border-bottom: 2px solid transparent; white-space: nowrap; flex: none; }
 #models-panel .roles button.selected { color: var(--ink); font-weight: 600; background: transparent; border-color: transparent; }
 #models-panel .roles button:focus-visible { outline-offset: -2px; }
@@ -1164,7 +1165,7 @@ dialog :is(input, select, textarea):focus-visible { outline: 2px solid var(--pri
 #models-panel .model-search input { flex: 1; min-width: 0; }
 #models-panel .show-hidden { width: auto; flex: none; font-size: 12px; color: var(--muted); border: 1px solid var(--line); background: var(--surface-low); border-radius: var(--radius-sm); padding: 6px 9px; }
 #models-panel .show-hidden:hover { color: var(--primary); background: var(--surface-container); }
-#models-panel .models { max-height: 225px; block-size: 225px; overflow: auto; margin: 4px 0 10px; overscroll-behavior: contain; overflow-anchor: none; }
+#models-panel .models { block-size: clamp(120px, 27dvh, 225px); overflow: auto; margin: 4px 0 10px; overflow-anchor: none; }
 #models-panel .models[aria-busy="true"]:not(:has(.loading-lines)) { opacity: 0.8; }
 .provider-heading { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-size: 0.73rem; font-weight: 650; padding: 0.25rem 0.5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #models-panel .model-row { display: flex; align-items: center; gap: 4px; position: relative; }
@@ -1191,12 +1192,13 @@ dialog :is(input, select, textarea):focus-visible { outline: 2px solid var(--pri
 #models-panel .compact-controls :is(input, select) { display: block; box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; margin-top: 4px; height: 32px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px; }
 #models-panel #compact-preview { font-variant-numeric: tabular-nums; }
 .window-settings input[aria-invalid="true"] { border-color: var(--error); }
-.model-apply { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.5rem; padding-top: 10px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.model-apply { flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.75rem; padding: 10px 14px; background: var(--surface); border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.model-apply > div { max-height: min(14dvh, 6rem); overflow: auto; line-height: 1.35; }
 .changes { font-size: 0.8rem; color: var(--muted); overflow-wrap: anywhere; }
 .model-apply .changes:not(:empty) { display: block; }
+.model-apply .changes.saved { color: var(--success-ink); font-weight: 600; }
 #models-panel small { font-size: 11px; color: var(--muted); }
-#models-panel .apply { border-radius: var(--radius-sm); min-width: 34px; min-height: 30px; background: var(--primary); color: var(--on-primary); font-weight: 600; }
-#models-panel .apply:not(:disabled) { background: var(--action-fill); color: var(--on-action-fill); }
+#models-panel .apply { min-width: 82px; min-height: 36px; font-weight: 600; }
 #models-panel .apply:disabled { opacity: 1; background: var(--surface-high); border: 1px solid var(--line); color: var(--muted); cursor: not-allowed; }
 
 /* History Tree Dialog */

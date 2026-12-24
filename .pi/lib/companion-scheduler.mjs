@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, watch, wri
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { runFastDreamerTurn, runTwinSynthesis } from "./companion-agent.mjs";
+import { flushSpokeToHub, syncVaultMirrorFromHub } from "./companion-federation.mjs";
 import { computePortfolioFingerprint } from "./companion-portfolio.mjs";
 import {
 	listTwinRoutines,
@@ -10,7 +11,7 @@ import {
 	recordRoutineRunStats,
 	toggleTwinRoutine,
 } from "./companion-routines.mjs";
-import { isIncognitoActive, isQuietHoursActive, readTwinSettings } from "./companion-settings.mjs";
+import { isIncognitoActive, isQuietHoursActive, isSpokeRole, readTwinSettings } from "./companion-settings.mjs";
 import {
 	appendSchedulerLog,
 	companionRoot,
@@ -244,6 +245,30 @@ export function createTwinResidentScheduler({
 				writeState({ lastTickAt: new Date().toISOString(), startedAt: readJsonSafe(stateFile, {})?.startedAt ?? new Date().toISOString() });
 
 				const settings = readTwinSettings(root);
+				if (isSpokeRole(settings)) {
+					const curState = readJsonSafe(stateFile, {});
+					const syncSec = settings.federation?.syncIntervalSec ?? 45;
+					const lastSyncMs = Date.parse(curState?.lastSyncAt ?? "");
+					const dueByTime = !Number.isFinite(lastSyncMs) || (Date.now() - lastSyncMs >= syncSec * 1000);
+					if (reason === "watch" || reason === "manual" || dueByTime) {
+						let hubOnline = false;
+						let syncError = null;
+						try {
+							const flushRes = await flushSpokeToHub(root, paths);
+							const mirRes = await syncVaultMirrorFromHub(root);
+							hubOnline = Boolean(flushRes.ok || mirRes.ok);
+						} catch (err) {
+							syncError = err instanceof Error ? err.message : String(err);
+						}
+						writeState({
+							mode: "spoke-sync",
+							lastSyncAt: new Date().toISOString(),
+							hubOnline,
+							syncError,
+						});
+					}
+					return;
+				}
 				if (!settings.enabled || isIncognitoActive(settings)) return;
 				const quiet = isQuietHoursActive(settings);
 				if (quiet && !settings.initiative.quietHours.allowSilentDream) return;
@@ -325,7 +350,7 @@ export function createTwinResidentScheduler({
 
 		try {
 			fsWatcher = watch(root, (_eventType, filename) => {
-				if (!filename || !["signals.jsonl", "episode-cursors.json"].includes(String(filename))) return;
+				if (!filename || !["signals.jsonl", "spool-signals.jsonl", "episode-cursors.json"].includes(String(filename))) return;
 				clearTimeout(watchDebounce);
 				watchDebounce = setTimeout(() => void tick("watch"), 4000);
 				watchDebounce.unref?.();

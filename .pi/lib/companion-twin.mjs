@@ -2,10 +2,14 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
 	appendFileSync,
+	closeSync,
 	existsSync,
+	fstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	readSync,
 	realpathSync,
 	renameSync,
 	rmSync,
@@ -120,6 +124,10 @@ scheduler-state.json
 scheduler-logs/
 archive/
 frontier-state.json
+peer-tokens.json
+spool-signals.jsonl
+mirror-state.json
+peer-snapshots/
 .*lock*
 *.tmp
 .DS_Store
@@ -287,7 +295,7 @@ function ensureGitRepo(root) {
 	}
 }
 
-function readGitHead(root) {
+export function readGitHead(root) {
 	if (!existsSync(join(root, ".git"))) return null;
 	const out = runGit(root, ["rev-parse", "--short", "HEAD"], { allowFailure: true });
 	return out ? out.trim() || null : null;
@@ -575,7 +583,8 @@ export function ensureTwinFiles(root) {
 	if (
 		!existsSync(gitignorePath) ||
 		!readFileSync(gitignorePath, "utf8").includes("twin-index-v4.sqlite") ||
-		!readFileSync(gitignorePath, "utf8").includes(".companion-root")
+		!readFileSync(gitignorePath, "utf8").includes(".companion-root") ||
+		!readFileSync(gitignorePath, "utf8").includes("peer-tokens.json")
 	) {
 		writeAtomic(gitignorePath, COMPANION_V4_GITIGNORE, 0o600);
 	}
@@ -1129,10 +1138,67 @@ export async function captureTwinSignal(root, signal = {}) {
 			...(signal.projectName ? { projectName: String(signal.projectName) } : {}),
 			...(signal.branchName ? { branchName: String(signal.branchName) } : {}),
 			...(signal.workspaceRoot ? { workspaceRoot: String(signal.workspaceRoot) } : {}),
+			...(signal.nodeId ? { nodeId: String(signal.nodeId) } : {}),
+			...(signal.nodeLabel ? { nodeLabel: String(signal.nodeLabel) } : {}),
 		};
 		appendJsonl(signalsPath, [row]);
+		try {
+			const settings = readTwinSettings(root);
+			if (settings.federation?.role === "spoke" && signal.fromSpool !== true && signal.fromPeer !== true) {
+				const fed = await import("./companion-federation.mjs");
+				await fed.enqueueSpokeSignal(root, {
+					...row,
+					nodeId: signal.nodeId || settings.federation.nodeId,
+					nodeLabel: signal.nodeLabel || settings.federation.nodeLabel || settings.federation.nodeId,
+				});
+			}
+		} catch {
+			// Spoke spooling must never block local signal capture.
+		}
 		return { captured: true, id: row.id, seq, kind, proposer, highTension };
 	});
+}
+
+export function extractEpisodeDeltaText(sessionFile, fromOffset, maxBytes = 28 * 1024) {
+	if (!sessionFile || !existsSync(sessionFile)) return { text: "", endOffset: fromOffset };
+	const fd = openSync(sessionFile, "r");
+	try {
+		const size = fstatSync(fd).size;
+		const start = Math.max(0, Math.min(fromOffset, size));
+		if (size <= start) return { text: "", endOffset: size };
+		const toRead = Math.min(size - start, 256 * 1024);
+		const buf = Buffer.alloc(toRead);
+		const n = readSync(fd, buf, 0, toRead, start);
+		const raw = buf.subarray(0, n).toString("utf8");
+		const lines = raw.split("\n");
+		const snippets = [];
+		for (const line of lines) {
+			if (!line.trim()) continue;
+			try {
+				const entry = JSON.parse(line);
+				if (entry?.type === "message" && entry?.message) {
+					const role = entry.message.role;
+					if (role !== "user" && role !== "assistant") continue;
+					const content = typeof entry.message.content === "string"
+						? entry.message.content
+						: Array.isArray(entry.message.content)
+							? entry.message.content.filter((p) => p?.type === "text").map((p) => p.text).join("\n")
+							: "";
+					const clean = redactConversationText(content).trim();
+					if (clean) snippets.push(`[${role}]: ${clean.slice(0, 1200)}`);
+				} else if (entry?.type === "custom" && ["research-experiment", "research-transition"].includes(entry?.customType)) {
+					snippets.push(`[${entry.customType}]: ${redactConversationText(JSON.stringify(entry.data ?? {})).slice(0, 800)}`);
+				}
+			} catch {
+				// Ignore partial line at tail.
+			}
+		}
+		let joined = snippets.join("\n");
+		if (joined.length > maxBytes) joined = joined.slice(joined.length - maxBytes);
+		return { text: joined, endOffset: start + n };
+	} finally {
+		closeSync(fd);
+	}
 }
 
 export const captureTwinEvent = captureTwinSignal;
