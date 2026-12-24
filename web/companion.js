@@ -82,12 +82,13 @@ export function mountCompanion(page, shell) {
 
 	const inspector = h("aside", { class: "cp-inspector" });
 	const insTitle = h("span", { class: "cp-title" }, "Digital Twin Vault");
+	const fedBadge = h("span", { class: "cp-badge", hidden: true });
 	const refreshBtn = h("button", { type: "button", class: "cp-icon-btn", title: "Refresh" }, glyph("refresh"));
 	const closeBtn = h("button", { type: "button", class: "cp-icon-btn", title: "Hide inspector" }, glyph("close"));
 	const insHead = h(
 		"header",
 		{ class: "cp-ins-head" },
-		h("div", { class: "cp-card-head" }, glyph("compass"), insTitle),
+		h("div", { class: "cp-card-head" }, glyph("compass"), insTitle, fedBadge),
 		h("div", { class: "cp-head-actions" }, refreshBtn, closeBtn),
 	);
 	const insTabs = h("nav", { class: "cp-ins-tabs", role: "tablist" });
@@ -808,19 +809,67 @@ export function mountCompanion(page, shell) {
 	function renderRoutinesTab() {
 		const routines = data.routines || [];
 		const logs = data.schedulerLogs || [];
-		const ws = data.workspaces || { registered: [], discovered: [], modes: {} };
-		const registered = ws.registered || [];
-		const discovered = ws.discovered || [];
-		const allPaths = [...new Set([...registered, ...discovered])];
+		const ws = data.workspaces || { registered: [], discovered: [], modes: {}, nodes: [] };
+		const fed = data.federation || {};
+		const nodes = Array.isArray(ws.nodes) && ws.nodes.length
+			? ws.nodes
+			: [{
+				nodeId: fed.nodeId || "local",
+				nodeLabel: fed.nodeLabel || fed.nodeId || "local",
+				role: fed.role || "standalone",
+				isLocal: true,
+				online: true,
+				registered: ws.registered || [],
+				discovered: ws.discovered || [],
+				modes: ws.modes || {},
+			}];
 
-		const pulseByPath = new Map();
+		const pulseByNodePath = new Map();
 		for (const p of pulse?.projects || []) {
-			if (p.workspaceRoot) pulseByPath.set(p.workspaceRoot, { project: p, branch: p.branches?.[0] ?? null });
+			const nid = p.nodeId || fed.nodeId || "local";
+			if (p.workspaceRoot) pulseByNodePath.set(`${nid}\0${p.workspaceRoot}`, { project: p, branch: p.branches?.[0] ?? null });
 			for (const b of p.branches || []) {
-				if (b.workspaceRoot) pulseByPath.set(b.workspaceRoot, { project: p, branch: b });
+				if (b.workspaceRoot) pulseByNodePath.set(`${nid}\0${b.workspaceRoot}`, { project: p, branch: b });
 			}
 		}
 		const liveByPath = new Map((shell.workspaces?.() || []).map((w) => [w.cwd, w]));
+
+		const nodesSec = (nodes.length > 1 || fed.role !== "standalone")
+			? h(
+				"section",
+				{ class: "cp-section" },
+				h(
+					"div",
+					{ class: "cp-section-head" },
+					h("h3", null, `Connected Nodes (${nodes.length})`),
+					btn("Sync now", async () => {
+						await request("syncNow");
+						showNotice("Synced federation peers.");
+						await loadOverview();
+						void loadPulse();
+					}, "xs outline"),
+				),
+				h(
+					"div",
+					{ class: "cp-list" },
+					...nodes.map((n) => {
+						const count = [...new Set([...(n.registered || []), ...(n.discovered || [])])].length;
+						const statusText = n.online === false ? "offline (cached)" : (n.online === true ? "online" : "unknown");
+						return h(
+							"div",
+							{ class: "cp-item compact" },
+							h(
+								"div",
+								{ class: "cp-item-top" },
+								h("strong", null, n.nodeLabel && n.nodeLabel !== n.nodeId ? `${n.nodeLabel} (${n.nodeId})` : n.nodeId),
+								h("span", { class: `cp-badge ${n.online === false ? "warn" : "ok"}` }, `${n.role || "node"} · ${statusText}`),
+							),
+							h("small", { class: "cp-muted cp-mono" }, `${count} project(s)${n.lastSeenAt ? ` · seen ${shortTime(n.lastSeenAt)}` : ""}${n.url ? ` · ${n.url}` : ""}`),
+						);
+					}),
+				),
+			)
+			: null;
 
 		const routinesSec = h(
 			"section",
@@ -866,6 +915,18 @@ export function mountCompanion(page, shell) {
 			),
 		);
 
+		let selectedAddNodeId = nodes[0]?.nodeId || "";
+		const addNodeSel = nodes.length > 1
+			? h(
+				"select",
+				{
+					class: "cp-scope-select",
+					onchange: (e) => { selectedAddNodeId = e.target.value; },
+				},
+				...nodes.map((n) => h("option", { value: n.nodeId }, n.nodeLabel || n.nodeId)),
+			)
+			: null;
+
 		const addInput = h("input", {
 			type: "text",
 			placeholder: "/absolute/path/to/project",
@@ -875,7 +936,7 @@ export function mountCompanion(page, shell) {
 		const addProject = async (dir) => {
 			const clean = String(dir ?? addInput.value).trim();
 			if (!clean) return;
-			await request("add", { path: clean });
+			await request("add", { path: clean, nodeId: selectedAddNodeId || undefined });
 			pathDraft = "";
 			addInput.value = "";
 			showNotice(`Set scope=full for ${basenameOf(clean)}.`);
@@ -883,20 +944,30 @@ export function mountCompanion(page, shell) {
 			void loadPulse();
 		};
 
+		const scopeItems = [];
+		for (const node of nodes) {
+			const reg = node.registered || [];
+			const disc = node.discovered || [];
+			const pathsList = [...new Set([...reg, ...disc])];
+			for (const dir of pathsList) {
+				scopeItems.push({ node, dir, isRegistered: reg.includes(dir), isDiscovered: disc.includes(dir) });
+			}
+		}
+
 		const scopeSec = h(
 			"section",
 			{ class: "cp-section" },
 			h(
 				"div",
 				{ class: "cp-section-head" },
-				h("h3", null, `Project Scope (${allPaths.length})`),
+				h("h3", null, `Project Scope (${scopeItems.length})`),
 				h(
 					"div",
 					{ class: "cp-card-actions" },
-					discovered.some((d) => !registered.includes(d))
+					nodes.some((n) => (n.discovered || []).some((d) => !(n.registered || []).includes(d)))
 						? btn("Sync discovered", async () => {
-							const res = await request("syncWorkspaces");
-							showNotice(res.added.length ? `Added ${res.added.length} discovered workspace(s).` : "Already synced.");
+							const res = await request("syncWorkspaces", { nodeId: selectedAddNodeId || undefined });
+							showNotice(res.added?.length ? `Added ${res.added.length} discovered workspace(s).` : "Already synced.");
 							await loadOverview();
 						}, "xs outline")
 						: null,
@@ -906,6 +977,7 @@ export function mountCompanion(page, shell) {
 			h(
 				"div",
 				{ class: "cp-capture-row" },
+				addNodeSel,
 				addInput,
 				shell.canPick
 					? btn("Browse", async () => {
@@ -919,25 +991,26 @@ export function mountCompanion(page, shell) {
 				btn("Add (Full)", () => addProject(), "primary"),
 			),
 			pulseLoading && !pulse ? h("p", { class: "cp-muted" }, "Loading portfolio pulse…") : null,
-			allPaths.length
+			scopeItems.length
 				? h(
 					"div",
 					{ class: "cp-list" },
-					...allPaths.map((dir) => {
-						const entry = ws.modes?.[dir];
-						const mode = entry?.mode || (discovered.includes(dir) ? (data.settings?.scope?.defaultDiscoveredMode || "read_only") : "read_only");
-						const match = pulseByPath.get(dir);
+					...scopeItems.map(({ node, dir }) => {
+						const entry = node.modes?.[dir];
+						const mode = entry?.mode || (node.discovered?.includes(dir) ? (data.settings?.scope?.defaultDiscoveredMode || "read_only") : "read_only");
+						const match = pulseByNodePath.get(`${node.nodeId}\0${dir}`);
 						const proj = match?.project;
 						const branch = match?.branch;
-						const live = liveByPath.get(dir);
+						const live = node.isLocal && !fed.viewingViaSpoke ? liveByPath.get(dir) : null;
 						const title = proj ? proj.projectName : basenameOf(dir);
+						const askSelector = nodes.length > 1 ? `${node.nodeId}:${title}` : title;
 						const modeSel = h(
 							"select",
 							{
 								class: "cp-scope-select",
 								onchange: async (e) => {
-									await request("setScope", { path: dir, mode: e.target.value });
-									showNotice(`${title} -> ${e.target.value}`);
+									await request("setScope", { nodeId: node.nodeId, path: dir, mode: e.target.value });
+									showNotice(`${node.nodeId}:${title} -> ${e.target.value}`);
 									await loadOverview();
 								},
 							},
@@ -952,7 +1025,13 @@ export function mountCompanion(page, shell) {
 								"div",
 								{ class: "cp-item-top" },
 								h("strong", null, title),
-								h("div", { class: "cp-pills" }, live ? h("span", { class: "cp-badge ok" }, "Online") : null, modeSel),
+								h(
+									"div",
+									{ class: "cp-pills" },
+									nodes.length > 1 ? h("span", { class: "cp-tag" }, node.nodeLabel || node.nodeId) : null,
+									live ? h("span", { class: "cp-badge ok" }, "Online") : null,
+									modeSel,
+								),
 							),
 							h("small", { class: "cp-muted cp-mono" }, dir),
 							branch?.currentQuestion ? h("p", { class: "cp-muted" }, branch.currentQuestion) : null,
@@ -961,10 +1040,10 @@ export function mountCompanion(page, shell) {
 								{ class: "cp-item-actions" },
 								live && shell.openProject ? btn("Open", () => shell.openProject(live), "xs outline") : null,
 								mode !== "excluded"
-									? btn("Ask Twin", () => promptInChat(`Please inspect project "${title}" (${dir}) about its frontier, bottlenecks, and cross-project parallels.`), "xs outline")
+									? btn("Ask Twin", () => promptInChat(`Please inspect project "${askSelector}" (${dir}) about its frontier, bottlenecks, and cross-project parallels.`), "xs outline")
 									: null,
 								entry ? btn("Unregister", async () => {
-									await request("remove", { path: dir });
+									await request("remove", { nodeId: node.nodeId, path: dir });
 									await loadOverview();
 								}, "xs quiet") : null,
 							),
@@ -995,7 +1074,7 @@ export function mountCompanion(page, shell) {
 				: h("p", { class: "cp-muted" }, "No scheduler runs logged yet."),
 		);
 
-		insBody.replaceChildren(routinesSec, scopeSec, logsSec);
+		insBody.replaceChildren(...[nodesSec, routinesSec, scopeSec, logsSec].filter(Boolean));
 	}
 
 	// --- Tab 4: Settings & Dots ---
@@ -1122,8 +1201,22 @@ export function mountCompanion(page, shell) {
 	function renderInspector() {
 		renderTabs();
 		if (!data) {
+			fedBadge.hidden = true;
 			insBody.replaceChildren(h("p", { class: "cp-muted" }, "Loading Digital Twin Vault…"));
 			return;
+		}
+		const fed = data.federation;
+		if (fed?.viewingViaSpoke) {
+			fedBadge.hidden = false;
+			const hubLabel = fed.viewingViaSpoke.hubNodeId || fed.nodeId || "hub";
+			fedBadge.className = `cp-badge ${fed.hubOnline === false ? "warn" : "ok"}`;
+			fedBadge.textContent = fed.hubOnline === false ? `Hub offline (${hubLabel})` : `via Hub · ${hubLabel}`;
+		} else if (fed?.role === "hub") {
+			fedBadge.hidden = false;
+			fedBadge.className = "cp-badge ok";
+			fedBadge.textContent = `Hub · ${fed.nodeId || "primary"}`;
+		} else {
+			fedBadge.hidden = true;
 		}
 		if (activeTab === "inbox") renderInboxTab();
 		else if (activeTab === "vault") renderVaultTab();

@@ -178,8 +178,8 @@
             <strong>Model settings</strong
             ><button class="close" aria-label="Close settings">×</button>
           </header>
-          <fieldset>
-            <div class="roles" role="tablist" aria-label="Role"></div>
+          <div class="roles" role="tablist" aria-label="Role"></div>
+          <div class="model-body">
             <div class="model-search">
               <input
                 type="search"
@@ -220,14 +220,14 @@
               </div>
               <p id="compact-preview" aria-live="polite"></p>
             </div>
-            <div class="model-apply">
-              <div>
-                <small class="apply-note"></small>
-                <output class="changes"></output>
-              </div>
-              <button class="apply" title="Apply settings" data-icon="check"></button>
+          </div>
+          <div class="model-apply">
+            <div>
+              <small class="apply-note"></small>
+              <output class="changes" aria-live="polite"></output>
             </div>
-          </fieldset>
+            <button type="button" class="apply ui-btn ui-btn-primary" disabled>Save</button>
+          </div>
         </dialog>
         <button class="selection" data-icon="cite" title="Cite selection" aria-label="Cite selection" hidden></button>
       </div>

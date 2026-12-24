@@ -1,14 +1,15 @@
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { prepareAntigravityAcpProvider } from "./antigravity-acp-provider.mjs";
 import { consultProjectLeader, inspectPortfolioProject, proposeToProjectLeader } from "./companion-consult.mjs";
+import { callHubForward } from "./companion-federation.mjs";
 import { modelSettings, createCompletion } from "./companion-model.mjs";
 import { computePortfolioFingerprint, readPortfolioPulse } from "./companion-portfolio.mjs";
 import { buildTwinSystemPrompt } from "./companion-prompts.mjs";
 import { buildCompanionStartupContext } from "./companion-recall.mjs";
-import { readTwinSettings } from "./companion-settings.mjs";
+import { isSpokeRole, readTwinSettings } from "./companion-settings.mjs";
 import {
 	ackSignalBatch,
 	acquireSynthesisLease,
@@ -18,6 +19,7 @@ import {
 	companionRoot,
 	deleteTwinNote,
 	ensureTwinFiles,
+	extractEpisodeDeltaText,
 	extractJsonObject,
 	listTwinActionCards,
 	patchTwinDoc,
@@ -65,48 +67,6 @@ function makeCounters() {
 		stepsUsed: 0,
 		consultsUsed: 0,
 	};
-}
-
-function extractEpisodeDeltaText(sessionFile, fromOffset, maxBytes = MAX_EPISODE_READ_BYTES) {
-	if (!sessionFile || !existsSync(sessionFile)) return { text: "", endOffset: fromOffset };
-	const fd = openSync(sessionFile, "r");
-	try {
-		const size = fstatSync(fd).size;
-		const start = Math.max(0, Math.min(fromOffset, size));
-		if (size <= start) return { text: "", endOffset: size };
-		const toRead = Math.min(size - start, 256 * 1024);
-		const buf = Buffer.alloc(toRead);
-		const n = readSync(fd, buf, 0, toRead, start);
-		const raw = buf.subarray(0, n).toString("utf8");
-		const lines = raw.split("\n");
-		const snippets = [];
-		for (const line of lines) {
-			if (!line.trim()) continue;
-			try {
-				const entry = JSON.parse(line);
-				if (entry?.type === "message" && entry?.message) {
-					const role = entry.message.role;
-					if (role !== "user" && role !== "assistant") continue;
-					const content = typeof entry.message.content === "string"
-						? entry.message.content
-						: Array.isArray(entry.message.content)
-							? entry.message.content.filter((p) => p?.type === "text").map((p) => p.text).join("\n")
-							: "";
-					const clean = redactConversationText(content).trim();
-					if (clean) snippets.push(`[${role}]: ${clean.slice(0, 1200)}`);
-				} else if (entry?.type === "custom" && ["research-experiment", "research-transition"].includes(entry?.customType)) {
-					snippets.push(`[${entry.customType}]: ${redactConversationText(JSON.stringify(entry.data ?? {})).slice(0, 800)}`);
-				}
-			} catch {
-				// Ignore partial line at tail.
-			}
-		}
-		let joined = snippets.join("\n");
-		if (joined.length > maxBytes) joined = joined.slice(joined.length - maxBytes);
-		return { text: joined, endOffset: start + n };
-	} finally {
-		closeSync(fd);
-	}
 }
 
 export function createTwinCustomTools(
@@ -963,7 +923,19 @@ export async function askResearchTwin(
 	ensureTwinFiles(root);
 	const settings = readTwinSettings(root);
 
-	if (depth === "quick") {
+	let hubFallbackNote = "";
+	if (!complete && !runAgent && isSpokeRole(settings) && settings.federation?.hub?.enabled) {
+		try {
+			return await callHubForward(root, {
+				op: "ask",
+				params: { callerCwd, question: cleanQuestion, preliminaryHypothesis: cleanHypothesis, localContext, depth, model, preferredModel, thinking },
+			});
+		} catch (err) {
+			hubFallbackNote = `\n\n[Note: Primary Hub is temporarily unreachable (${err instanceof Error ? err.message : String(err)}); answered from local Vault mirror.]`;
+		}
+	}
+
+	if (depth === "quick" || hubFallbackNote) {
 		const hits = searchTwinIndex(root, {
 			query: `${cleanQuestion} ${cleanHypothesis}`,
 			docTypes: ["note", "mind"],
@@ -999,7 +971,7 @@ export async function askResearchTwin(
 			},
 			{ ...resolvedSettings, signal: AbortSignal.timeout(60_000) },
 		);
-		return { answer: reply.text.trim(), depth: "quick", model: reply.model, toolCalls: { quick_fts5: hits.length } };
+		return { answer: reply.text.trim() + hubFallbackNote, depth: hubFallbackNote ? "quick-mirror" : "quick", model: reply.model, toolCalls: { quick_fts5: hits.length } };
 	}
 
 	const counters = makeCounters();

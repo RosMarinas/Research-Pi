@@ -6,7 +6,6 @@ import {
 	captureTwinSignal,
 	commitTwinWorkspaceIfDirty,
 	deleteTwinNote,
-	dismissTwinBriefing,
 	ensureTwinFiles,
 	listTwinActionCards,
 	listTwinGitLog,
@@ -23,17 +22,33 @@ import {
 } from "../.pi/lib/companion-twin.mjs";
 import {
 	canonicalProjectRootForPath,
+	isHubRole,
+	isSpokeRole,
 	readTwinSettings,
 	removeProjectScope,
 	setProjectScopeMode,
 	setTwinIncognito,
 	writeTwinSettings,
 } from "../.pi/lib/companion-settings.mjs";
+import {
+	buildVaultSnapshotPayload,
+	callHubForward,
+	callHubUi,
+	callPeerRpc,
+	flushSpokeToHub,
+	ingestPeerSignalPayload,
+	listPeerSnapshots,
+	readFederationStatus,
+	syncVaultMirrorFromHub,
+	writePeerSnapshot,
+} from "../.pi/lib/companion-federation.mjs";
 import { rebuildTwinIndex, searchTwinIndex } from "../.pi/lib/companion-index.mjs";
 import { listTwinRoutines, toggleTwinRoutine, upsertTwinRoutine } from "../.pi/lib/companion-routines.mjs";
-import { discoverPortfolioWorkspaces, readPortfolioPulse } from "../.pi/lib/companion-portfolio.mjs";
-import { proposeToProjectLeader } from "../.pi/lib/companion-consult.mjs";
+import { discoverPortfolioWorkspaces, readPortfolioPulse, readRecentPortfolioEvidence } from "../.pi/lib/companion-portfolio.mjs";
+import { consultProjectLeader, inspectPortfolioProject, proposeToProjectLeader } from "../.pi/lib/companion-consult.mjs";
 import { createTwinResidentScheduler } from "../.pi/lib/companion-scheduler.mjs";
+import { askResearchTwin } from "../.pi/lib/companion-agent.mjs";
+import { invokeCompanionMcpTool } from "../.pi/lib/companion-mcp.mjs";
 import { dotsGuide } from "./dots-plugin.mjs";
 
 export function createCompanionApi({
@@ -107,43 +122,194 @@ export function createCompanionApi({
 		return null;
 	}
 
+	function localAddWorkspace(targetPath, mode = "full") {
+		const target = String(targetPath ?? "").trim();
+		if (!target || !isAbsolute(target) || !existsSync(target) || !statSync(target).isDirectory()) {
+			throw new Error("Directory does not exist.");
+		}
+		const real = realpathSync(target);
+		if (existsSync(join(real, ".companion-root"))) {
+			throw new Error("Cannot register Companion workspace as a project.");
+		}
+		const settings = setProjectScopeMode(root, real, mode || "full");
+		return { workspace: real, registered: Object.keys(settings.scope.projects ?? {}), settings };
+	}
+
+	function localSyncWorkspaces() {
+		ensureTwinFiles(root);
+		const settings = readTwinSettings(root);
+		const existing = settings.scope.projects ?? {};
+		const { discovered } = discoverPortfolioWorkspaces(paths);
+		const added = [];
+		for (const item of discovered ?? []) {
+			if (existsSync(join(item, ".companion-root"))) continue;
+			if (!existing[item]) {
+				setProjectScopeMode(root, item, settings.scope.defaultDiscoveredMode || "read_only");
+				added.push(item);
+			}
+		}
+		const next = readTwinSettings(root);
+		return { added, registered: Object.keys(next.scope.projects ?? {}), settings: next };
+	}
+
+	function buildLocalOverviewPayload({ hubOffline = false, localSettings } = {}) {
+		ensureTwinFiles(root);
+		const settings = localSettings ?? readTwinSettings(root);
+		const overview = readTwinOverview(root);
+		const pendingInfo = readPendingSignals(root, { limit: 30 });
+		const openCards = listTwinActionCards(root, { includeResolved: false, limit: 30 });
+		const allCards = listTwinActionCards(root, { includeResolved: true, limit: 50 });
+		const resolvedCards = allCards.filter((c) => !["unread", "pending_approval"].includes(c.status));
+		const disc = discoverPortfolioWorkspaces(paths);
+		const registered = Object.keys(settings.scope.projects ?? {});
+		const localNodeId = settings.federation?.nodeId || "local";
+		const localNodeLabel = settings.federation?.nodeLabel || localNodeId;
+		const fedStatus = readFederationStatus(root);
+
+		const nodes = [
+			{
+				nodeId: localNodeId,
+				nodeLabel: localNodeLabel,
+				role: fedStatus.role,
+				isLocal: true,
+				online: true,
+				registered,
+				discovered: disc.discovered ?? [],
+				modes: settings.scope.projects ?? {},
+			},
+		];
+
+		if (isHubRole(settings)) {
+			const snapById = new Map(listPeerSnapshots(root).map((s) => [s.nodeId, s]));
+			for (const peer of fedStatus.peers ?? []) {
+				const snap = snapById.get(peer.nodeId);
+				nodes.push({
+					nodeId: peer.nodeId,
+					nodeLabel: peer.label || snap?.nodeLabel || peer.nodeId,
+					role: "spoke",
+					isLocal: false,
+					online: snap ? snap.online !== false : null,
+					url: peer.url,
+					lastSeenAt: snap?.lastSeenAt ?? null,
+					registered: Array.isArray(snap?.registered) ? snap.registered : [],
+					discovered: Array.isArray(snap?.discovered) ? snap.discovered : [],
+					modes: snap?.modes && typeof snap.modes === "object" ? snap.modes : {},
+				});
+			}
+		}
+
+		return {
+			overview,
+			cards: openCards,
+			resolvedCards,
+			briefings: openCards,
+			pendingSignals: pendingInfo.signals,
+			history: listTwinGitLog(root, { limit: 25 }),
+			settings,
+			routines: listTwinRoutines(root),
+			tasteCalibration: readTasteCalibrationSummary(root, { limit: 20 }),
+			scheduler: scheduler.status(),
+			schedulerLogs: readSchedulerLogs(root, { limit: 25 }),
+			job: scheduler.getJob() || lastJob,
+			federation: {
+				...fedStatus,
+				...(hubOffline ? { hubOnline: false } : {}),
+			},
+			workspaces: {
+				registered,
+				discovered: disc.discovered ?? [],
+				modes: settings.scope.projects ?? {},
+				nodes,
+			},
+			dots: dotsGuide(install, stateRoot),
+		};
+	}
+
+	async function refreshPeerSnapshot(peerId) {
+		try {
+			const pulseResp = await callPeerRpc(root, peerId, { op: "pulse", maxProjects: 20 }, { timeoutMs: 6000 });
+			writePeerSnapshot(root, peerId, {
+				online: true,
+				projects: Array.isArray(pulseResp?.projects) ? pulseResp.projects : [],
+				registered: Array.isArray(pulseResp?.registered) ? pulseResp.registered : [],
+				discovered: Array.isArray(pulseResp?.discovered) ? pulseResp.discovered : [],
+				modes: pulseResp?.modes && typeof pulseResp.modes === "object" ? pulseResp.modes : {},
+			});
+		} catch {}
+	}
+
 	async function companion(input = {}) {
 		const { action, id } = input;
+		ensureTwinFiles(root);
+		const settings = readTwinSettings(root);
+		const localNodeId = settings.federation?.nodeId || "local";
+
+		// Spoke transparent Web UI mode -> Hub
+		if (input.localOnly !== true && isSpokeRole(settings) && settings.federation?.hub?.enabled) {
+			if (action === "syncNow") {
+				const flushed = await flushSpokeToHub(root, paths);
+				const mirrored = await syncVaultMirrorFromHub(root, { force: Boolean(input.force) });
+				return { ok: true, flushed, mirrored, federation: readFederationStatus(root) };
+			}
+			try {
+				const remoteRes = await callHubUi(root, input);
+				if (action === "overview" && remoteRes && typeof remoteRes === "object") {
+					return {
+						...remoteRes,
+						federation: {
+							...(remoteRes.federation ?? {}),
+							hubOnline: true,
+							viewingViaSpoke: {
+								nodeId: localNodeId,
+								nodeLabel: settings.federation.nodeLabel || localNodeId,
+								hubNodeId: settings.federation.hub.nodeId,
+								hubUrl: settings.federation.hub.url,
+							},
+						},
+					};
+				}
+				return remoteRes;
+			} catch (err) {
+				if (action === "overview") {
+					const fallback = buildLocalOverviewPayload({ hubOffline: true, localSettings: settings });
+					fallback.federation.viewingViaSpoke = {
+						nodeId: localNodeId,
+						nodeLabel: settings.federation.nodeLabel || localNodeId,
+						hubNodeId: settings.federation.hub.nodeId,
+						hubUrl: settings.federation.hub.url,
+					};
+					return fallback;
+				}
+				if (action === "search") return { hits: searchTwinIndex(root, input), hubOffline: true };
+				if (action === "readDoc") return { ...readTwinDoc(root, input.path), hubOffline: true };
+				if (action === "capture" || action === "signal") {
+					const sig = await captureTwinSignal(root, {
+						kind: input.kind || "user_thought",
+						proposer: input.proposer || "user",
+						source: "web-ui",
+						text: input.text,
+						quote: input.quote || input.text,
+						projectName: input.project,
+						projectKey: input.projectKey,
+						pointer: input.pointer,
+						highTension: input.highTension ?? true,
+					});
+					return { ...sig, queuedOffline: true };
+				}
+				throw err;
+			}
+		}
+
 		switch (action) {
-			case "overview": {
-				ensureTwinFiles(root);
-				const settings = readTwinSettings(root);
-				const overview = readTwinOverview(root);
-				const pendingInfo = readPendingSignals(root, { limit: 30 });
-				const openCards = listTwinActionCards(root, { includeResolved: false, limit: 30 });
-				const allCards = listTwinActionCards(root, { includeResolved: true, limit: 50 });
-				const resolvedCards = allCards.filter((c) => !["unread", "pending_approval"].includes(c.status));
-				const disc = discoverPortfolioWorkspaces(paths);
-				const registered = Object.keys(settings.scope.projects ?? {});
-				return {
-					overview,
-					cards: openCards,
-					resolvedCards,
-					briefings: openCards,
-					pendingSignals: pendingInfo.signals,
-					history: listTwinGitLog(root, { limit: 25 }),
-					settings,
-					routines: listTwinRoutines(root),
-					tasteCalibration: readTasteCalibrationSummary(root, { limit: 20 }),
-					scheduler: scheduler.status(),
-					schedulerLogs: readSchedulerLogs(root, { limit: 25 }),
-					job: scheduler.getJob() || lastJob,
-					workspaces: {
-						registered,
-						discovered: disc.discovered ?? [],
-						modes: settings.scope.projects ?? {},
-					},
-					dots: dotsGuide(install, stateRoot),
-				};
+			case "overview":
+				return buildLocalOverviewPayload({ localSettings: settings });
+
+			case "syncNow": {
+				const pulse = await readPortfolioPulse(paths, { includePeers: true });
+				return { ok: true, peers: pulse.peers ?? [], federation: readFederationStatus(root) };
 			}
 
 			case "search":
-				ensureTwinFiles(root);
 				return { hits: searchTwinIndex(root, input) };
 
 			case "readDoc":
@@ -185,9 +351,8 @@ export function createCompanionApi({
 			}
 
 			case "capture":
-			case "signal": {
-				ensureTwinFiles(root);
-				const signal = await captureTwinSignal(root, {
+			case "signal":
+				return await captureTwinSignal(root, {
 					kind: input.kind || "user_thought",
 					proposer: input.proposer || "user",
 					source: "web-ui",
@@ -198,12 +363,9 @@ export function createCompanionApi({
 					pointer: input.pointer,
 					highTension: input.highTension ?? true,
 				});
-				return signal;
-			}
 
 			case "resolveCard":
 			case "dismissBriefing": {
-				ensureTwinFiles(root);
 				const decision = action === "dismissBriefing" ? "dismiss" : (input.decision || "approve");
 				const res = await resolveTwinActionCard(root, {
 					id,
@@ -250,64 +412,69 @@ export function createCompanionApi({
 				return scheduler.cancelJob(id);
 
 			case "updateSettings":
-				ensureTwinFiles(root);
 				return writeTwinSettings(root, input.patch ?? input.settings ?? {});
 
 			case "setIncognito":
-				ensureTwinFiles(root);
 				return setTwinIncognito(root, input.duration ?? "2h");
 
 			case "rebuildIndex":
-				ensureTwinFiles(root);
 				return rebuildTwinIndex(root);
 
 			case "upsertRoutine":
-				ensureTwinFiles(root);
 				return { routine: upsertTwinRoutine(root, input.spec ?? input.routine ?? {}) };
 
 			case "toggleRoutine":
-				ensureTwinFiles(root);
 				return { routine: toggleTwinRoutine(root, input.id, input.enabled) };
 
-			case "setScope":
-				ensureTwinFiles(root);
+			case "setScope": {
+				if (input.nodeId && input.nodeId !== localNodeId) {
+					const rpcRes = await callPeerRpc(root, input.nodeId, {
+						op: "set_scope",
+						path: input.path || input.workspacePath,
+						mode: input.mode,
+						extra: input.extra ?? {},
+					});
+					await refreshPeerSnapshot(input.nodeId);
+					return rpcRes;
+				}
 				return setProjectScopeMode(root, input.path || input.workspacePath, input.mode, input.extra ?? {});
+			}
 
 			case "add": {
-				const target = String(input.path ?? "").trim();
-				if (!target || !isAbsolute(target) || !existsSync(target) || !statSync(target).isDirectory()) {
-					throw new Error("Directory does not exist.");
+				if (input.nodeId && input.nodeId !== localNodeId) {
+					const rpcRes = await callPeerRpc(root, input.nodeId, {
+						op: "add",
+						path: input.path,
+						mode: input.mode || "full",
+					});
+					await refreshPeerSnapshot(input.nodeId);
+					return rpcRes;
 				}
-				const real = realpathSync(target);
-				if (existsSync(join(real, ".companion-root"))) {
-					throw new Error("Cannot register Companion workspace as a project.");
-				}
-				const settings = setProjectScopeMode(root, real, input.mode || "full");
-				return { workspace: real, registered: Object.keys(settings.scope.projects ?? {}), settings };
+				return localAddWorkspace(input.path, input.mode || "full");
 			}
 
 			case "remove": {
+				if (input.nodeId && input.nodeId !== localNodeId) {
+					const rpcRes = await callPeerRpc(root, input.nodeId, {
+						op: "remove",
+						path: input.path || input.workspacePath,
+					});
+					await refreshPeerSnapshot(input.nodeId);
+					return rpcRes;
+				}
 				const target = String(input.path || input.workspacePath || "").trim();
 				const canonical = target ? canonicalProjectRootForPath(target) : target;
-				const settings = removeProjectScope(root, canonical || target);
-				return { registered: Object.keys(settings.scope.projects ?? {}), settings };
+				const next = removeProjectScope(root, canonical || target);
+				return { registered: Object.keys(next.scope.projects ?? {}), settings: next };
 			}
 
 			case "syncWorkspaces": {
-				ensureTwinFiles(root);
-				const settings = readTwinSettings(root);
-				const existing = settings.scope.projects ?? {};
-				const { discovered } = discoverPortfolioWorkspaces(paths);
-				const added = [];
-				for (const item of discovered ?? []) {
-					if (existsSync(join(item, ".companion-root"))) continue;
-					if (!existing[item]) {
-						setProjectScopeMode(root, item, settings.scope.defaultDiscoveredMode || "read_only");
-						added.push(item);
-					}
+				if (input.nodeId && input.nodeId !== localNodeId) {
+					const rpcRes = await callPeerRpc(root, input.nodeId, { op: "sync_workspaces" });
+					await refreshPeerSnapshot(input.nodeId);
+					return rpcRes;
 				}
-				const next = readTwinSettings(root);
-				return { added, registered: Object.keys(next.scope.projects ?? {}), settings: next };
+				return localSyncWorkspaces();
 			}
 
 			case "pulse":
@@ -330,5 +497,100 @@ export function createCompanionApi({
 	companion.scheduler = scheduler;
 	companion.startScheduler = () => scheduler.start();
 	companion.stopScheduler = () => scheduler.stop();
+
+	companion.handlePeerSignal = async (body = {}) => {
+		ensureTwinFiles(root);
+		return await ingestPeerSignalPayload(root, body);
+	};
+
+	companion.handleVaultSnapshot = (sinceCommit) => {
+		ensureTwinFiles(root);
+		return buildVaultSnapshotPayload(root, { sinceCommit: sinceCommit || null });
+	};
+
+	companion.handlePeerRpc = async (body = {}) => {
+		ensureTwinFiles(root);
+		const curSettings = readTwinSettings(root);
+		const op = String(body?.op ?? "").trim();
+		const params = body?.params && typeof body.params === "object" ? body.params : {};
+		switch (op) {
+			case "pulse": {
+				const pulse = await readPortfolioPulse(paths, {
+					includePeers: false,
+					maxProjects: body.maxProjects ?? 16,
+				});
+				const disc = discoverPortfolioWorkspaces(paths);
+				return {
+					nodeId: curSettings.federation?.nodeId || "local",
+					nodeLabel: curSettings.federation?.nodeLabel || curSettings.federation?.nodeId || "local",
+					projects: pulse.projects ?? [],
+					registered: Object.keys(curSettings.scope?.projects ?? {}),
+					discovered: disc.discovered ?? [],
+					modes: curSettings.scope?.projects ?? {},
+				};
+			}
+			case "recent":
+				return await readRecentPortfolioEvidence(paths, { perProject: body.perProject ?? 4 });
+			case "inspect":
+				return await inspectPortfolioProject(paths, { ...params, fromPeerRpc: true });
+			case "consult":
+				return await consultProjectLeader(paths, { ...params, fromPeerRpc: true });
+			case "propose":
+				return await proposeToProjectLeader(paths, { ...params, fromPeerRpc: true });
+			case "set_scope":
+				return setProjectScopeMode(root, body.path || body.workspacePath, body.mode, body.extra ?? {});
+			case "add":
+				return localAddWorkspace(body.path, body.mode || "full");
+			case "remove": {
+				const target = String(body.path || body.workspacePath || "").trim();
+				const canonical = target ? canonicalProjectRootForPath(target) : target;
+				const next = removeProjectScope(root, canonical || target);
+				return { registered: Object.keys(next.scope.projects ?? {}), settings: next };
+			}
+			case "sync_workspaces":
+				return localSyncWorkspaces();
+			default:
+				throw new Error(`Unknown peer RPC op: ${op}`);
+		}
+	};
+
+	companion.handlePeerForward = async (body = {}) => {
+		ensureTwinFiles(root);
+		const op = String(body?.op ?? "").trim();
+		switch (op) {
+			case "mcp":
+				return await invokeCompanionMcpTool(body.name, body.args ?? {}, {
+					workspaceRoot: install,
+					paths,
+					fromPeer: true,
+				});
+			case "ask":
+				return await askResearchTwin(paths, {
+					...(body.params ?? {}),
+					callerCwd: body.params?.callerCwd || "__hub_forward__",
+				});
+			case "dream":
+				return await scheduler.runNow({
+					stage: 1,
+					force: body.force ?? true,
+					trigger: "peer-forward",
+					routineId: body.routineId,
+				});
+			case "synthesize":
+				return await scheduler.runNow({
+					stage: 2,
+					force: body.force ?? true,
+					trigger: "peer-forward",
+					routineId: body.routineId || "cross-project-patrol",
+				});
+			case "propose":
+				return await proposeToProjectLeader(paths, body.params ?? {});
+			case "ui":
+				return await companion({ ...(body.input ?? {}), localOnly: true });
+			default:
+				throw new Error(`Unknown peer forward op: ${op}`);
+		}
+	};
+
 	return companion;
 }
