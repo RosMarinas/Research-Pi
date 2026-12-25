@@ -2,7 +2,6 @@ import { compactionLimits, validCompactionPolicy } from "./compaction-limits.js"
 import { iconLabel } from "./icons.js";
 import { openPaneDialog } from "./pane-dialog.js";
 import { h, reconcile, skeleton, waitFor } from "./ui.js";
-const configs = new Map();
 const catalogs = new Map(),
   pending = new Map();
 const prefs = (key) => JSON.parse(localStorage.getItem(key) || "[]");
@@ -21,6 +20,9 @@ export async function openModelPanel({
 }) {
   const dlg = root.querySelector("#models-panel"),
     fields = dlg.querySelector(".model-body"),
+    runnerBar = dlg.querySelector(".runner-settings"),
+    backend = dlg.querySelector(".runner-backend"),
+    reset = dlg.querySelector(".reset-runner"),
     roles = dlg.querySelector(".roles"),
     list = dlg.querySelector(".models"),
     efforts = dlg.querySelector(".efforts"),
@@ -62,10 +64,23 @@ export async function openModelPanel({
         soft.oninput =
           null;
       dlg.querySelector(".reset-window").onclick = null;
-      fields.inert = roles.inert = false;
+      fields.inert = roles.inert = runnerBar.inert = false;
     },
     { once: true },
   );
+  let scope = "project", settings;
+  const projectScope = () => role !== "leader" && scope === "project";
+  const roleConfig = (data = settings) => scope === "project" ? data.roles : data.globalRoles;
+  const overridden = () => settings?.overrides.includes(role);
+  runnerBar.hidden = reset.hidden = true;
+  for (const button of runnerBar.querySelectorAll("[data-scope]")) {
+    button.addEventListener("click", () => {
+      if (scope === button.dataset.scope) return;
+      scope = button.dataset.scope;
+      void select(role);
+    }, {signal});
+  }
+  backend.addEventListener("change", () => select(role, backend.value), {signal});
   const active = () => dlg.open && !signal.aborted && valid();
   const summary = dlg.querySelector(".changes");
   let loading = true,
@@ -73,7 +88,7 @@ export async function openModelPanel({
     saved = false,
     menuId = null;
   function labelSave() {
-    iconLabel(save, "check", role === "leader" ? "Apply & close" : "Save");
+    iconLabel(save, "check", role === "leader" ? "Apply & close" : projectScope() ? "Save" : "Save globally");
   }
   const rows = new Map(),
     headings = new Map(),
@@ -93,8 +108,7 @@ export async function openModelPanel({
   note.textContent = "";
   openPaneDialog(dlg);
   search.focus();
-  let config = {},
-    catalog = [],
+  let catalog = [],
     model = "",
     thinking = "",
     original = {},
@@ -102,11 +116,15 @@ export async function openModelPanel({
   const defaults = () => api("/api/projects/" + project.id + "/roles");
   const setNote = (t) => (note.textContent = t);
   function showScope() {
-    const scope = role === "leader" ? "Current Leader session"
-      : original.backend + " · Install default for new jobs" +
-        (original.backend === "pi" ? "" : " · Window managed by backend");
-    setNote(scope + (session.idle ? "" : " · Leader busy"));
+    reset.hidden = !projectScope() || !overridden();
+    reset.disabled = applying || !active() || !session.idle;
+    const hint = role === "leader" ? "Current Leader session"
+      : projectScope()
+        ? (overridden() ? "Project override" : "Inherits global") + " · All worktrees"
+        : "Global · New jobs in projects without an override";
+    setNote(hint + (session.idle ? "" : " · Leader busy"));
   }
+  const changedRunner = () => original.backend !== backend.value || original.model !== model || original.thinking !== thinking;
   const btn = (text, selected, onclick) =>
     h("button", { type: "button", className: selected ? "selected" : "", onclick }, text);
 
@@ -144,7 +162,7 @@ export async function openModelPanel({
   }
   function updateWindow() {
     const item = contextItem();
-    windowBox.hidden = original.backend !== "pi" || !item;
+    windowBox.hidden = projectScope() || backend.value !== "pi" || !item;
     if (!windowBox.hidden) {
       if (contextId !== role + "|" + item.id) {
         contextId = role + "|" + item.id;
@@ -193,8 +211,9 @@ export async function openModelPanel({
       !session.idle ||
       !catalog.some((x) => x.id === model) ||
       (!windowBox.hidden && (Number.isNaN(value) || !validCompactionPolicy(policyValue()))) ||
-      (!changed && !policyChanged(item) && original.model === model && original.thinking === thinking);
+      (!changed && !policyChanged(item) && !changedRunner());
     const changes = [];
+    if (backend.value !== original.backend) changes.push(original.backend + " → " + backend.value);
     if (model !== original.model)
       changes.push((original.model || "default") + " → " + model);
     if (thinking !== original.thinking)
@@ -264,7 +283,7 @@ export async function openModelPanel({
     const hidden = new Set(prefs(hiddenKey)),
       favorites = new Set(prefs(favoriteKey)),
       recent = prefs(recentKey);
-    const keyFor = (id) => original.backend + ":" + id;
+    const keyFor = (id) => backend.value + ":" + id;
     const hiddenCount = catalog.filter((x) => hidden.has(keyFor(x.id))).length;
     visibility.hidden = !hiddenCount;
     visibility.textContent = showHidden
@@ -280,7 +299,7 @@ export async function openModelPanel({
       if (!x.id.toLowerCase().includes(query)) continue;
       const provider = x.id.includes("/")
         ? x.id.split("/")[0]
-        : original.backend;
+        : backend.value;
       const group = favorites.has(key)
         ? "Favorites"
         : recent.includes(key)
@@ -363,7 +382,7 @@ export async function openModelPanel({
         const [pick, more, menu] = row.children;
         pick.classList.toggle("selected", x.id === model);
         pick.setAttribute("aria-selected", String(x.id === model));
-        const provider = x.id.includes("/") ? x.id.split("/")[0] : original.backend;
+        const provider = x.id.includes("/") ? x.id.split("/")[0] : backend.value;
         const tags = [
           x.contextWindow ? compactNumber.format(x.contextWindow) : "",
           x.reasoning ? "Reasoning" : "",
@@ -396,7 +415,7 @@ export async function openModelPanel({
       (model === "inherit"
         ? contextItem()
         : catalog.find((x) => x.id === model)
-      )?.efforts ?? (original.backend === "pi" ? [] : [thinking].filter(Boolean));
+      )?.efforts ?? (backend.value === "pi" ? [] : [thinking].filter(Boolean));
     const all = [
       ...new Set([...(role === "leader" ? [] : ["inherit"]), ...supported]),
     ];
@@ -421,7 +440,7 @@ export async function openModelPanel({
     moveIndicator(efforts);
     updateWindow();
   }
-  async function select(r) {
+  async function select(r, requestedBackend) {
     role = r;
     saved = false;
     summary.classList.remove("saved");
@@ -434,6 +453,24 @@ export async function openModelPanel({
     showHidden = false;
     search.value = "";
     const token = ++version;
+    loading = true;
+    save.disabled = true;
+    reset.hidden = true;
+    runnerBar.hidden = r === "leader";
+    for (const button of runnerBar.querySelectorAll("[data-scope]"))
+      button.setAttribute("aria-pressed", String(scope === button.dataset.scope));
+    backend.disabled = true;
+    if (!requestedBackend) {
+      try {
+        const latest = await defaults();
+        if (!active() || version !== token) return;
+        settings = latest;
+      } catch (e) {
+        if (active() && version === token) setNote(e.message);
+        return;
+      }
+    }
+    const config = roleConfig();
     reconcile(
       roles,
       ["leader", ...Object.keys(config)].map((k) => {
@@ -451,7 +488,7 @@ export async function openModelPanel({
       }),
     );
     moveIndicator(roles);
-    const meta =
+    const configured =
       r === "leader"
         ? {
             backend: "pi",
@@ -461,7 +498,7 @@ export async function openModelPanel({
             thinking: session.thinking,
           }
         : config[r];
-    if (!meta) {
+    if (!configured) {
       loading = false;
       save.disabled = true;
       list.replaceChildren();
@@ -470,11 +507,21 @@ export async function openModelPanel({
       setNote("No model defaults configured for role " + r);
       return;
     }
-    original = meta;
+    original = configured;
+    const meta = requestedBackend && requestedBackend !== configured.backend
+      ? { backend: requestedBackend, model: requestedBackend === "codex" ? "" : "inherit", thinking: "inherit" }
+      : configured;
+    backend.disabled = r === "internal";
+    backend.value = meta.backend;
+    showScope();
     model = meta.model;
     thinking = meta.thinking;
     const key = JSON.stringify([project.id, project.instance, meta.backend]);
     const display = (items) => {
+      if (!model && requestedBackend === "codex") {
+        model = items[0]?.id ?? "";
+        thinking = items[0]?.efforts?.includes("high") ? "high" : items[0]?.efforts?.[0] ?? "inherit";
+      }
       catalog =
         r !== "leader" && (meta.backend !== "codex" || r === "internal")
           ? [{ id: "inherit" }, ...items]
@@ -589,43 +636,56 @@ export async function openModelPanel({
   };
   search.oninput = draw;
   closeBtn.onclick = () => dlg.close();
-  save.onclick = async () => {
+  async function saveRunner(r, restore) {
+    const values = [backend.value, model, thinking];
+    if (!restore && values.some(value => !/^[a-zA-Z0-9._:/-]+$/.test(value)))
+      throw Error("Unsupported setting value");
+    const change = restore ? "reset" : "set " + values.join(" ");
+    await command("terminal.command", {command: "/models " + scope + " " + r + " " + change});
+    const confirmed = await waitFor(async () => {
+      const data = await defaults();
+      const runner = roleConfig(data)[r];
+      if (scope === "project" && data.overrides.includes(r) === restore) return false;
+      if (!restore && (runner.backend !== backend.value || runner.model !== model || runner.thinking !== thinking)) return false;
+      settings = data;
+      original = runner;
+      return true;
+    }, { signal, events: hostEvents, interval: 1000 });
+    if (!confirmed) throw Error("Host did not confirm the role settings. Check the Host version and model access.");
+  }
+  reset.addEventListener("click", () => apply(true), {signal});
+  save.onclick = () => apply(false);
+  async function apply(restore) {
     const r = role;
     // A cached catalog can still be refreshing when the user saves.
     ++version;
     list.removeAttribute("aria-busy");
     applying = true;
     save.textContent = "Saving…";
-    fields.inert = roles.inert = true;
+    fields.inert = roles.inert = runnerBar.inert = true;
+    reset.disabled = true;
     save.disabled = true;
     try {
-      const switchingLeader = r === "leader" && model !== original.model;
-      for (const field of ["model", "thinking"]) {
-        if (!valid()) throw Error("Session changed; reopen settings");
-        const value = field === "model" ? model : thinking;
-        if (value === original[field] && !(field === "thinking" && switchingLeader)) continue;
-        if (r === "leader") {
-          if (field === "model") {
-            const i = value.indexOf("/");
-            await command("model.set", {
-              provider: value.slice(0, i),
-              id: value.slice(i + 1),
-            });
-          } else await command("thinking.set", { level: value });
-        } else {
-          if (!/^[a-zA-Z0-9._:/-]+$/.test(value)) throw Error("Unsupported setting value");
-          await command("terminal.command", {
-            command: "/models " + r + " " + field + " " + value,
-          });
-          const applied = await waitFor(
-            async () => (await defaults()).roles[r]?.[field] === value,
-            { signal, events: hostEvents, interval: 2000 },
-          );
-          if (!applied)
-            throw Error("Host did not confirm " + field + "; reload role settings");
+      if (!valid()) throw Error("Session changed; reopen settings");
+      if (r !== "leader") {
+        if (restore || changedRunner()) await saveRunner(r, restore);
+        if (restore) {
+          if (!active()) return;
+          await select(r);
+          return;
         }
-        original = { ...original, [field]: value };
-        if (r !== "leader") config[r] = original;
+      } else {
+        const switching = model !== original.model;
+        if (switching) {
+          const i = model.indexOf("/");
+          await command("model.set", {provider: model.slice(0,i), id: model.slice(i+1)});
+          original = { ...original, model };
+        }
+        if (!valid()) throw Error("Session changed; reopen settings");
+        if (switching || thinking !== original.thinking) {
+          await command("thinking.set", {level: thinking});
+          original = { ...original, thinking };
+        }
       }
       const item = contextItem(),
         value = windowValue();
@@ -637,7 +697,7 @@ export async function openModelPanel({
         if (!valid() || Number.isNaN(value)) throw Error("Check context window value");
         const live = await command("state");
         const leaderId = live.model?.provider + "/" + live.model?.id;
-        const runner = r === "leader" ? null : (await defaults()).roles[r];
+        const runner = r === "leader" ? null : roleConfig(await defaults())[r];
         const target =
           r === "leader" || runner?.model === "inherit"
             ? leaderId
@@ -654,7 +714,7 @@ export async function openModelPanel({
         );
         if (value !== (item.windowOverride ?? null)) {
           await command("terminal.command", {
-            command: "/models " + r + " context " + (value ?? "inherit"),
+            command: "/models global " + r + " context " + (value ?? "inherit"),
           });
           const applied = await waitFor(async () => {
             const current = await activeModel();
@@ -670,7 +730,7 @@ export async function openModelPanel({
           const policy = policyValue();
           if (!validCompactionPolicy(policy)) throw Error("Check compaction settings");
           await command("terminal.command", {
-            command: "/models " + r + " compaction " + [policy.mode, policy.hard, policy.softPercent].join(":"),
+            command: "/models global " + r + " compaction " + [policy.mode, policy.hard, policy.softPercent].join(":"),
           });
           const applied = await waitFor(async () => {
             const current = (await activeModel())?.compaction;
@@ -703,29 +763,15 @@ export async function openModelPanel({
       applying = false;
       if (signal.aborted) return;
       labelSave();
-      fields.inert = roles.inert = false;
+      fields.inert = roles.inert = runnerBar.inert = false;
       if (active()) {
+        reset.disabled = !session.idle;
         updateWindow();
         if (saved) roleNodes.get(r)?.focus({ preventScroll: true });
       }
     }
-  };
+  }
   try {
-    const owner = project.id + ":" + project.instance;
-    if (configs.has(owner)) {
-      config = configs.get(owner);
-      void select(role);
-    }
-    const initialVersion = version;
-    const fresh = (await defaults()).roles;
-    if (!active()) return;
-    if (version !== initialVersion) return;
-    const same = JSON.stringify(config) === JSON.stringify(fresh);
-    config = fresh;
-    configs.set(owner, config);
-    if (configs.size > 32) configs.delete(configs.keys().next().value);
-    if (initialVersion && same && !focusWindow) return;
-    if (!active()) return;
     await select(role);
     if (focusWindow && !windowBox.hidden) limit.focus();
   } catch (e) {

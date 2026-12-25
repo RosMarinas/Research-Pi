@@ -62,4 +62,4 @@ Options:
 
 - The server always binds strictly to `127.0.0.1` and never listens on `0.0.0.0`.
 - When `--tailscale` is enabled, remote requests must match the local Tailscale identity (`tailscale-user-login`) and authenticate with the persisted token in `.pi/web-ui/token` (via the `#token=...` URL or login prompt), issuing an `HttpOnly; Secure; SameSite=Strict` cookie.
-- macOS-local UI capabilities (system folder picker and Reveal in Finder) are disabled automatically for remote sessions; use path input to open projects remotely.
+- The system folder picker is local-only. **Reveal in Finder** also works when the Hub Mac visits its own Tailscale URL. The authenticated request must come from that Mac's Tailscale IP. Other devices get **Reveal in Files**, which selects the file in the Web UI's worktree tree.

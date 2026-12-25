@@ -1160,6 +1160,22 @@ dialog :is(input, select, textarea):focus-visible { outline: 2px solid var(--pri
 #models-panel .roles button { padding: 6px 9px; font-size: 12px; font-weight: 500; color: var(--muted); border-radius: 0; border-bottom: 2px solid transparent; white-space: nowrap; flex: none; }
 #models-panel .roles button.selected { color: var(--ink); font-weight: 600; background: transparent; border-color: transparent; }
 #models-panel .roles button:focus-visible { outline-offset: -2px; }
+#models-panel .runner-settings:not([hidden]) { flex: none; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 0 14px 4px; }
+.runner-scope { display: flex; background: var(--surface-low); border-radius: var(--radius-sm); padding: 3px; }
+.runner-scope button { color: var(--muted); font-size: 12px; padding: 6px 10px; border-radius: 5px; }
+.runner-scope button[aria-pressed=true] { color: var(--primary); font-weight: 600; background: var(--surface); box-shadow: 0 1px 4px var(--shadow); }
+#models-panel .runner-backend-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+#models-panel .runner-backend { width: auto; font-size: 12px; color: var(--ink); border-color: var(--line); padding: 5px; }
+#models-panel .reset-runner[hidden] { display: none; }
+#models-panel .reset-runner { font-size: 12px; padding-inline: 9px; }
+.model-apply:has(.reset-runner:not([hidden])) { grid-template-columns: minmax(0, 1fr) auto auto; }
+@container model-panel (max-width: 440px) {
+  #models-panel .runner-backend-label span { display: none; }
+  .runner-scope button { padding-inline: 6px; }
+  .model-apply:has(.reset-runner:not([hidden])) { grid-template-columns: 1fr auto; gap: 6px; }
+  .model-apply:has(.reset-runner:not([hidden])) > div { grid-column: 1 / -1; }
+  #models-panel .reset-runner { justify-self: start; }
+}
 #models-panel .roles::after { content: ""; pointer-events: none; position: absolute; left: 0; top: 0; width: var(--mark-w, 0); height: var(--mark-h, 0); transform: translate(var(--mark-x, 0), var(--mark-y, 0)); box-sizing: border-box; border-bottom: 2px solid var(--primary); }
 #models-panel .model-search { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
 #models-panel .model-search input { flex: 1; min-width: 0; }

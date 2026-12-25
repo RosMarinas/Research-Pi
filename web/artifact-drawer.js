@@ -310,7 +310,7 @@ export function mountArtifactDrawer(
     });
   });
 
-  async function show(kind) {
+  async function show(kind, revealPath) {
     const turn = ++request;
     activeKind = kind;
     lastMediaSignature = null;
@@ -331,7 +331,7 @@ export function mountArtifactDrawer(
     for (const tab of tabs.children)
       tab.setAttribute("aria-pressed", String(tab.dataset.kind === kind));
     if (kind === "worktree") {
-      tree.show({ changed: changesOnly });
+      tree.show({ changed: changesOnly, revealPath });
       return;
     }
     const target = files ? treeBox : grid;
@@ -357,8 +357,8 @@ export function mountArtifactDrawer(
     }
   }
 
-  function open() {
-    if (!panel.hidden) { revealTree(); return; }
+  function open(revealPath) {
+    if (!panel.hidden && !revealPath) { revealTree(); return; }
     const project = getProject();
     heading.textContent = project?.treeLabel || project?.name || "Files";
     heading.title = project?.cwd || "";
@@ -366,7 +366,7 @@ export function mountArtifactDrawer(
     surface.classList.add("files-open");
     revealTree();
     button.setAttribute("aria-expanded", "true");
-    show("worktree");
+    show("worktree", revealPath);
     tabs.firstElementChild.focus({ preventScroll: true });
   }
   function hide(restoreFocus = false) {
@@ -428,6 +428,10 @@ export function mountArtifactDrawer(
   };
   return {
     open,
+    reveal(path) {
+      changesOnly = false;
+      open(path);
+    },
     toggle() {
       if (panel.checkVisibility()) hide(true);
       else open();

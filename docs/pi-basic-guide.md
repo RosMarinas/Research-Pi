@@ -1,6 +1,6 @@
 # Research Pi 基本使用指南
 
-这份指南面向基于 Pi Core 1.0.0 的 Research Pi。Leader 与 Pi runner 使用 Pi 原生支持的供应商/模型；Codex、Antigravity 与 Pi runner 通过统一 subagent 层协作。源码 checkout 用于开发，安装版本作为 npm CLI 使用，两种形态的日常入口都是 `pi`。
+这份指南面向基于 Pi Core 的 Research Pi。Leader 与 Pi runner 使用 Pi 原生支持的供应商/模型；Codex、Antigravity 与 Pi runner 通过统一 subagent 层协作。源码 checkout 用于开发，安装版本作为 npm CLI 使用，两种形态的日常入口都是 `pi`。
 
 ## 1. 启动
 
@@ -82,9 +82,25 @@ pi-traced
 pi config show
 ```
 
-Leader 的模型选择保存在 Pi 原生设置中：进入 TUI 后输入 `/model` 或按 `Ctrl+L`，使用 Pi 的完整原生模型选择器。`/models` 统一展示 Leader 与各 subagent 的 backend、model、thinking；runner 的默认值保存在 Research Pi `config.json`，不影响已运行的任务。新增 Pi 供应商或订阅模型后，按 Pi 的方式 `/login`，必要时运行 `pi update --models`，无需等待 Research Pi 更新 profile。API key 不进入 `config.json`。
+Leader 的模型选择保存在 Pi 原生设置中：进入 TUI 后输入 `/model` 或按 `Ctrl+L`，使用 Pi 的完整原生模型选择器。`/models` 统一展示 Leader 与各 subagent 的 backend、model、thinking；subagent 默认编辑当前项目的设置，未覆盖的角色使用 Research Pi `config.json` 中的全局默认值。新增 Pi 供应商或订阅模型后，按 Pi 的方式 `/login`，必要时运行 `pi update --models`，无需等待 Research Pi 更新 profile。API key 不进入 `config.json`。
 
 所有字段、示例和覆盖优先级见 [Research Pi Configuration](configuration.md)。
+
+### 远端源码安装如何更新 Pi Core
+
+在远端 Research Pi 的源码目录执行 `./run-pi.sh ps`，并确认各项目的 Leader、Analysis 和 subagent 都可以中断。选一个无人使用的维护时段，等任务结束后再执行下面的命令。安装依赖会重建 `node_modules`，重启 Host 会断开客户端，进程内的任务可能丢失。
+
+```sh
+git pull --ff-only &&
+  npm ci &&
+  ./run-pi.sh restart --all &&
+  ./run-pi.sh web restart
+./run-pi.sh ps
+```
+
+`npm ci` 按仓库的 `package-lock.json` 安装依赖，并通过 `postinstall` 应用 Research Pi 的适配和准备 Web 资源。无需重复运行 `setup`。只有 Research Pi 已更新锁定版本，拉取后才会安装新版 Core。`pi update --models` 只刷新模型目录。
+
+`restart --all` 会重启正在运行的项目 Host，尝试恢复其原会话。各项目使用不同启动参数时，按项目执行 `./run-pi.sh restart --workspace /path/to/project`，带上原有的权限参数（如 `--no-full-access`）和需要的 `--analysis`。`web restart` 只重启共享网页服务，沿用之前的端口和访问模式。没有使用 Web Hub 时跳过这一步。
 
 Research Pi 默认关闭 Pi 的 skill 和 executable extension 自动发现，只加载内置 `research-briefing`、经过检查的外部研究白名单与 harness extensions。某次任务需要额外 skill 时可显式添加：
 
@@ -426,6 +442,19 @@ Transition 会立即影响后续 Session 的 ProjectView，不必等待 `/compac
 | `/hotkeys` | 查看完整快捷键 |
 
 注意：单次 `Ctrl+C` 是清空编辑器；连续两次才退出。中止运行应使用 `Escape`。`Ctrl+L` 与 `/model` 的已知 profile 选择会持久保存；Shift+Tab 修改的 thinking 也会写回当前 profile。
+
+### 按项目配置 subagent
+
+Web 的 **Model settings** 默认选中 **This project**。选择角色、后端、模型和思考强度后点 **Save**，可以接着配置下一个角色。同一 Research Pi 安装下，同一 Git 仓库的关联 worktree 共享配置，独立 clone 通常分开。切到 **Global defaults** 可修改全局默认值。点 **Use global** 让当前项目的这个角色重新跟随全局。
+
+```text
+/models show
+/models executor thinking high
+/models global executor thinking high
+/models executor reset
+```
+
+新任务优先使用单次派发参数，其次是项目中该角色的完整设置，最后是全局默认值。修改 executor 不会固定其他角色。已运行的任务和续跑保留原设置。模型或思考强度的 `inherit` 按后端规则继承，恢复整个角色的全局默认值用 `reset`。上下文窗口和压缩阈值仍按模型在各项目间共享，请从 Leader 或 **Global defaults** 编辑。
 
 ## 6. 一次性任务和自动化入口
 

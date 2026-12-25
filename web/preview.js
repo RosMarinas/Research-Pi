@@ -382,11 +382,11 @@ function appendMarkdownPreview(body, fragment) {
   body.append(fragment);
 }
 
-function mountFileActions(root, getProject, api, signal, canReveal = true) {
-  const finder = h("button", { type: "button", hidden: !canReveal }, "Reveal in Finder");
+function mountFileActions(root, getProject, api, signal, canReveal, revealInFiles) {
+  const reveal = h("button", { type: "button" }, canReveal ? "Reveal in Finder" : "Reveal in Files");
   const vscode = h("a", { className: "pi-preview-vscode" }, "Open in VS Code");
   const error = h("small", { role: "alert" });
-  const menu = h("div", { className: "pi-file-actions", popover: "auto", role: "group", "aria-label": "Open with" }, finder, vscode, error);
+  const menu = h("div", { className: "pi-file-actions", popover: "auto", role: "group", "aria-label": "Open with" }, reveal, vscode, error);
   (root.body || root).append(menu);
   let target;
 
@@ -400,7 +400,7 @@ function mountFileActions(root, getProject, api, signal, canReveal = true) {
     const encoded = absolute.split("/").map(encodeURIComponent).join("/");
     vscode.href = "vscode://file" + encoded + (line ? ":" + line : "");
     target = { id: project.id, path, trigger };
-    finder.disabled = false;
+    reveal.disabled = false;
     error.textContent = "";
     const bounds = (root.host || document.documentElement).getBoundingClientRect();
     const rect = trigger.getBoundingClientRect();
@@ -410,18 +410,23 @@ function mountFileActions(root, getProject, api, signal, canReveal = true) {
     const y = point?.y ?? rect.bottom;
     menu.style.left = Math.max(bounds.left + 4, Math.min(x, bounds.right - menu.offsetWidth - 4)) + "px";
     menu.style.top = Math.max(bounds.top + 4, Math.min(y, bounds.bottom - menu.offsetHeight - 4)) + "px";
-    (canReveal ? finder : vscode).focus({ preventScroll: true });
+    reveal.focus({ preventScroll: true });
   }
-  finder.onclick = async () => {
+  reveal.onclick = async () => {
     const current = target;
-    finder.disabled = true;
+    if (!canReveal) {
+      hide();
+      revealInFiles(current.path);
+      return;
+    }
+    reveal.disabled = true;
     try {
       await api("/api/projects/" + encodeURIComponent(current.id) + "/reveal", { path: current.path });
       if (current === target) hide();
     } catch (e) {
       if (current === target) {
         error.textContent = e.message;
-        finder.disabled = false;
+        reveal.disabled = false;
       }
     }
   };
@@ -488,7 +493,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
   const thumbnailUrls = new Set();
   const listeners = new AbortController();
   const { signal } = listeners;
-  const fileActions = mountFileActions(root, getProject, api, signal, canReveal);
+  const fileActions = mountFileActions(root, getProject, api, signal, canReveal, path => artifactDrawer.reveal(path));
 
   const imageName = h("span", { className: "pi-image-lightbox-name" });
   const imagePosition = h("span", { className: "pi-image-lightbox-position" });
@@ -745,7 +750,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     activePath = path;
     const sequence = ++request;
     const url = `/api/projects/${encodeURIComponent(project.id)}/file?path=${encodeURIComponent(path)}`;
-    const asSource = Boolean(options.source || (options.line && /\.html?$/i.test(path)));
+    const asSource = Boolean(options.source);
     pane.hidden = false;
     surface.classList.add("preview-open");
     fileLayout.select("preview");
@@ -771,7 +776,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
       if (file.kind === "html") {
         sourceToggle.hidden = false;
         actionIcon(sourceToggle, asSource ? "eye" : "code", asSource ? "Show preview" : "View source");
-        sourceToggle.onclick = () => openProjectFile(file.path, { source: !asSource, trigger: options.trigger });
+        sourceToggle.onclick = () => openProjectFile(file.path, { ...options, source: !asSource });
       }
       const lineStart = Number(options.line || 0);
       const lineEnd = Number(options.lineEnd || lineStart);

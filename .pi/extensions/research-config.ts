@@ -13,11 +13,14 @@ import { fileURLToPath } from "node:url";
 import {
 	ensureResearchPiConfig,
 	readResearchPiConfig,
+	projectRunnerConfig,
+	saveProjectRunner,
 	researchPiConfigSummary,
 	researchPiEnvironment,
 	RESEARCH_PI_THEME_CHOICES,
 	writeResearchPiConfig,
 } from "../lib/research-config.mjs";
+import { resolveResearchRuntime } from "../lib/research-runtime.mjs";
 import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
 import { parseContextWindow, setModelContextWindow } from "../lib/model-context.mjs";
 import { selectModel } from "../lib/model-picker.mjs";
@@ -112,16 +115,23 @@ export function registerModelSettings(pi: ExtensionAPI, {
 	};
 	const roleNames = ["leader", "advisor", "executor", "systems-optimizer", "environment", "general", "internal"] as const;
 	type Role = typeof roleNames[number];
-	const summary = (ctx: ExtensionContext) => {
-		const config = load();
+	type Scope = "project" | "global";
+	const scoped = async (ctx: ExtensionContext, scope: Scope) => {
+		if (scope === "global") return { config: load(), overrides: [] as string[], projectDir: null };
+		const { projectDir } = await resolveResearchRuntime(ctx.cwd);
+		return { ...projectRunnerConfig(load(), projectDir), projectDir };
+	};
+	const summary = async (ctx: ExtensionContext, scope: Scope) => {
+		const { config, overrides } = await scoped(ctx, scope);
+		const origin = (role: string) => overrides.includes(role) ? "project" : "global";
 		const modelId = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "not selected";
 		return [
 			`Leader: ${modelId} · ${pi.getThinkingLevel()} · context ${ctx.model?.contextWindow ?? "unknown"} · speed ${config.pi.modelServiceTiers[modelId] ?? "inherit"}`,
 			...(["advisor", "executor", "systems-optimizer", "environment", "general"] as const).map((role) => {
 				const runner = config.subagents[role];
-				return `${role}: ${runner.backend} · ${runner.model} · ${runner.thinking}${runner.speed ? ` · speed ${runner.speed}` : ""}`;
+				return `${role} [${origin(role)}]: ${runner.backend} · ${runner.model} · ${runner.thinking}${runner.speed ? ` · speed ${runner.speed}` : ""}`;
 			}),
-			`internal: codex · ${config.codex.internalSubagent.model} · ${config.codex.internalSubagent.thinking} · speed inherited`,
+			`internal [${origin("internal")}]: codex · ${config.codex.internalSubagent.model} · ${config.codex.internalSubagent.thinking} · speed inherited`,
 			"Leader changes apply now. Runner defaults apply to new Actions; explicit dispatch values override one Action only.",
 		].join("\n");
 	};
@@ -168,9 +178,18 @@ export function registerModelSettings(pi: ExtensionAPI, {
 		}
 		return ["inherit", ...codexReasoningChoices(config, catalog, modelId)];
 	};
-	const apply = async (role: Role, field: string, value: string, ctx: ExtensionContext, catalog?: any[]) => {
-		const config = load();
-		if (!["backend", "model", "thinking", "speed", "context", "compaction"].includes(field)) throw new Error("Setting must be backend, model, thinking, speed, context, or compaction");
+	const apply = async (role: Role, field: string, value: string, ctx: ExtensionContext, scope: Scope, catalog?: any[]) => {
+		const { config, projectDir } = await scoped(ctx, role === "leader" ? "global" : scope);
+		if (field === "reset" && role !== "leader" && projectDir) {
+			await saveProjectRunner(projectDir, role, null);
+			ctx.ui.notify(`${role} now follows global defaults for new jobs in this project.`, "info");
+			return;
+		}
+		const saveRunner = async (runner: any) => {
+			if (projectDir) await saveProjectRunner(projectDir, role, runner);
+			else save(config);
+		};
+		if (!(field === "set" && role !== "leader") && !["backend", "model", "thinking", "speed", "context", "compaction"].includes(field)) throw new Error("Setting must be backend, model, thinking, speed, context, or compaction");
 		if (field === "compaction") {
 			const model = await contextModel(role, ctx);
 			if (!model || !ctx.isIdle()) throw new Error("Select a Pi model and wait for the Leader to be idle");
@@ -220,78 +239,88 @@ export function registerModelSettings(pi: ExtensionAPI, {
 					save(config);
 				}
 			}
-		} else if (role === "internal") {
-			if (field === "backend" || field === "speed") throw new Error("Codex internal subagents inherit backend and speed from their parent");
-			const current = config.codex.internalSubagent;
-			const models = catalog ?? await listModels({ cwd: ctx.cwd });
-			if (field === "model") {
-				if (value !== "inherit" && !models.some((item) => item.model === value)) throw new Error(`Codex model is not in the current catalog: ${value}`);
-				current.model = value;
-			} else {
-				const choices = thinkingChoices("codex", current.model, models, config, ctx.model);
-				if (!choices.includes(value)) throw new Error(`Unsupported reasoning effort for ${current.model}: ${value}`);
-				current.thinking = value;
-			}
-			save(config);
 		} else {
-			const current = config.subagents[role];
+			const internal = role === "internal";
+			if (internal && (field === "backend" || field === "speed"))
+				throw new Error("Codex internal subagents inherit backend and speed from their parent");
+			const current = internal ? config.codex.internalSubagent : config.subagents[role];
+			// The Web panel saves a complete selection in one command so a backend
+			// change never leaves an intermediate default for another worktree.
+			const [backend, nextModel, nextThinking] = field === "set"
+				? value.split(" ") : [internal ? "codex" : current.backend, value, value];
+			if (!["codex", "antigravity", "pi"].includes(backend) || (internal && backend !== "codex"))
+				throw new Error("Unsupported backend for this role");
 			if (field === "backend") {
 				if (!["codex", "antigravity", "pi"].includes(value)) throw new Error("Backend must be codex, antigravity, or pi");
 				current.backend = value;
 				if (value === "pi") { current.model = "inherit"; current.thinking = "inherit"; delete current.speed; }
 				else if (value === "antigravity") { current.model = "gemini-3.1-pro-high"; current.thinking = "high"; delete current.speed; }
 				else {
-					const codexDefault = [config.subagents.advisor, config.subagents.executor].find((runner) => runner.backend === "codex")?.model ?? "gpt-6.1-sol";
-					current.model = codexDefault;
+					current.model = [config.subagents.advisor, config.subagents.executor].find(runner => runner !== current && runner.backend === "codex")?.model ?? "gpt-6.1-sol";
 					current.thinking = "high";
 					current.speed = "inherit";
 				}
 			} else if (field === "speed") {
-				if (current.backend !== "codex") throw new Error("Independent speed is available only for Codex runners");
+				if (backend !== "codex") throw new Error("Independent speed is available only for Codex runners");
 				validateServiceTier(value);
 				const models = catalog ?? await listModels({ cwd: ctx.cwd });
 				const model = models.find((item) => item.model === current.model);
-				if (value === "fast" && !codexSupportsFast(model)) throw new Error(`Codex does not advertise Fast for ${current.model}`);
+				if (value === "fast" && !codexSupportsFast(model)) throw new Error("Codex does not advertise Fast for this model");
 				if (value === "fast" && current.speed !== "fast" && !await confirmFast(ctx)) return;
 				current.speed = value;
 			} else {
-				const models = catalog ?? await modelChoices(current.backend, ctx);
-				if (field === "model") {
-					if (value !== "inherit" && !models.some((item) => item.model === value)) throw new Error(`${current.backend} model is not in the current catalog: ${value}`);
-					if (value === "inherit" && current.backend === "codex") throw new Error("A Codex runner must name its model");
-					current.model = value;
-				} else {
-					const choices = thinkingChoices(current.backend, current.model, models, config, ctx.model);
-					if (!choices.includes(value)) throw new Error(`Unsupported thinking level for ${current.model}: ${value}`);
-					current.thinking = value;
+				const models = catalog ?? await modelChoices(backend, ctx);
+				if (field === "model" || field === "set") {
+					if (nextModel === "inherit" && backend === "codex" && !internal) throw new Error("A Codex runner must name its model");
+					if (nextModel !== "inherit" && !models.some(item => item.model === nextModel)) throw new Error(`${backend} model is not in the current catalog: ${nextModel}`);
+					if (!internal && current.backend !== backend) {
+						current.backend = backend;
+						delete current.speed;
+					}
+					current.model = nextModel;
+				}
+				if (field === "thinking" || field === "set") {
+					const choices = thinkingChoices(backend, current.model, models, config, ctx.model);
+					if (!choices.includes(nextThinking)) throw new Error(`Unsupported reasoning effort for ${current.model}: ${nextThinking}`);
+					current.thinking = nextThinking;
 				}
 			}
-			save(config);
+			await saveRunner(current);
 		}
-		ctx.ui.notify(`${role} ${field} = ${value}. ${role === "leader" ? "Applied and persisted." : "Saved for new jobs; existing jobs/resumes are unchanged."}`, "info");
+		ctx.ui.notify(`${role} ${field} = ${value}. ${role === "leader" ? "Applied and persisted." : `Saved ${scope} defaults for new jobs. Existing jobs and resumes are unchanged.`}`, "info");
 	};
 	const handler = async (args: string, ctx: ExtensionContext) => {
 		try {
 			const parts = args.trim().split(/\s+/).filter(Boolean);
-			if (parts.length > 3) throw new Error("Usage: /models <role> <backend|model|thinking|speed|context> <value>");
-			if (parts[0] === "show" || (!parts.length && !ctx.hasUI)) { ctx.ui.notify(summary(ctx), "info"); return; }
-			if (!parts.length) { await showModelPanel(ctx); return; }
+			const scope: Scope = parts[0] === "global" ? "global" : "project";
+			if (parts[0] === "project" || parts[0] === "global") parts.shift();
+			if (parts[1] === "set" ? parts.length !== 5 : parts.length > 3)
+				throw new Error("Usage: /models [project|global] <role> <setting> <value>");
+			if (parts[0] === "show" || (!parts.length && !ctx.hasUI)) { ctx.ui.notify(await summary(ctx, scope), "info"); return; }
+			if (!parts.length) { await showModelPanel(ctx, scope); return; }
 			const role = parts[0] as Role;
 			if (!roleNames.includes(role!)) throw new Error("Usage: /models [show|leader|advisor|executor|systems-optimizer|environment|general|internal] [backend|model|thinking|speed|context|compaction] [value]");
 			let field = parts[1];
+			if (field === "reset") {
+				if (parts.length !== 2 || role === "leader" || scope !== "project") throw new Error("Usage: /models project <subagent role> reset");
+				await apply(role, field, "", ctx, scope);
+				return;
+			}
 			if (!field) {
 				if (role === "leader") field = await ctx.ui.select(`${role}: setting`, ["model", "thinking", "speed", "context", "compaction"]);
 				else if (role === "internal") field = await ctx.ui.select(`${role}: setting`, ["model", "thinking"]);
 				else {
-					const runner = load().subagents[role!];
-					field = await ctx.ui.select(`${role}: setting`, ["backend", "model", "thinking", ...(runner.backend === "codex" ? ["speed"] : runner.backend === "pi" ? ["context", "compaction"] : [])]);
+					const runner = (await scoped(ctx, scope)).config.subagents[role!];
+					field = await ctx.ui.select(`${role}: setting`, ["backend", "model", "thinking", ...(runner.backend === "codex" ? ["speed"] : runner.backend === "pi" && scope === "global" ? ["context", "compaction"] : [])]);
 				}
 			}
 			if (!field) return;
-			let value = parts[2];
+			if (role !== "leader" && scope === "project" && (field === "context" || field === "compaction"))
+				throw new Error("Context and compaction are shared per Pi model. Use /models global or the Leader settings.");
+			let value = parts.slice(2).join(" ");
 			let catalog: any[] | undefined;
 			if (!value) {
-				const config = load();
+				const { config } = await scoped(ctx, role === "leader" ? "global" : scope);
 				let choices: string[];
 				if (field === "compaction") {
 					const model = await contextModel(role, ctx);
@@ -304,14 +333,14 @@ export function registerModelSettings(pi: ExtensionAPI, {
 						String(policy.mode === mode.toLowerCase() ? policy.hard : adaptive ? 90 : researchCompactionThresholds(model, config.research.compaction).hardTokens));
 					if (!hard) return;
 					const soft = await ctx.ui.input("Soft (% of hard, below 100)", String(policy.legacy ? 90 : policy.softPercent));
-					if (soft) await apply(role, field, [mode.toLowerCase(), hard, soft].join(":"), ctx);
+					if (soft) await apply(role, field, [mode.toLowerCase(), hard, soft].join(":"), ctx, scope);
 					return;
 				}
 				if (field === "context") {
 					const model = await contextModel(role, ctx);
 					if (!model) throw new Error("Select an authenticated Pi model first");
 					value = await ctx.ui.input(`Context window: ${model.provider}/${model.id} (tokens; inherit resets catalog default)`, String(model.contextWindow));
-					if (value) await apply(role, field, value, ctx);
+					if (value) await apply(role, field, value, ctx, scope);
 					return;
 				}
 				if (field === "backend") choices = ["codex", "antigravity", "pi"];
@@ -325,47 +354,50 @@ export function registerModelSettings(pi: ExtensionAPI, {
 					ctx.ui.notify(`Reading ${runner.backend} model catalog (no model turn).`, "info");
 					catalog = await modelChoices(runner.backend, ctx);
 					choices = field === "model" ? catalog.map((item) => item.model) : thinkingChoices(runner.backend, runner.model, catalog, config, ctx.model);
-					if (field === "model" && runner.backend !== "codex") choices.unshift("inherit");
+					if (field === "model" && (role === "internal" || runner.backend !== "codex")) choices.unshift("inherit");
 				}
 				if (!choices.length) throw new Error("No choices available; check the selected backend login");
 				const runner = role === "leader" ? null : role === "internal" ? config.codex.internalSubagent : config.subagents[role];
 				value = field === "model" ? await selectModel(ctx, `${role}: model`, choices, role === "leader" ? ctx.model && `${ctx.model.provider}/${ctx.model.id}` : runner?.model)
 					: await ctx.ui.select(`${role}: ${field}`, choices);
 			}
-			if (value) await apply(role!, field, value, ctx, catalog);
+			if (value) await apply(role!, field, value, ctx, scope, catalog);
 		} catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
 	};
-	const editRole = async (role: Role, ctx: ExtensionContext) => {
+	const editRole = async (role: Role, ctx: ExtensionContext, scope: Scope) => {
 		while (true) {
-			const config = load();
+			const { config, overrides } = await scoped(ctx, scope);
 			const runner = role === "leader"
 				? { model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "not selected", thinking: pi.getThinkingLevel(), speed: config.pi.modelServiceTiers[`${ctx.model?.provider}/${ctx.model?.id}`] ?? "inherit" }
 				: role === "internal" ? config.codex.internalSubagent : config.subagents[role];
 			const fields = role === "leader" ? ["model", "thinking", ...(ctx.model && supportsLeaderSpeed(ctx.model) ? ["speed"] : []), "context", "compaction"]
-				: role === "internal" ? ["model", "thinking"] : ["backend", "model", "thinking", ...(runner.backend === "codex" ? ["speed"] : runner.backend === "pi" ? ["context", "compaction"] : [])];
+				: role === "internal" ? ["model", "thinking"] : ["backend", "model", "thinking", ...(runner.backend === "codex" ? ["speed"] : runner.backend === "pi" && scope === "global" ? ["context", "compaction"] : [])];
 			const effectiveModel = role === "leader" || runner.model === "inherit" ? ctx.model
 				: ctx.modelRegistry.getAvailable().find((model) => `${model.provider}/${model.id}` === runner.model);
 			const limits = effectiveModel && researchCompactionThresholds(effectiveModel, config.research.compaction);
 			const rows = fields.map((field) => `${field}  ·  ${field === "context" ? `${effectiveModel?.contextWindow ?? "unknown"} tokens` : field === "compaction" && limits ? `soft ${limits.softTokens} / hard ${limits.hardTokens}` : runner[field] ?? "inherit"}`);
-			const chosen = await ctx.ui.select(`Config / Models / ${role} — Esc: back`, rows);
+			if (overrides.includes(role)) rows.push("Restore global defaults");
+			const chosen = await ctx.ui.select(`Config / Models / ${role === "leader" ? "" : scope + " / "}${role} — Esc: back`, rows);
 			if (!chosen) return;
-			await handler(`${role} ${fields[rows.indexOf(chosen)]}`, ctx);
+			await handler(`${scope} ${role} ${fields[rows.indexOf(chosen)] ?? "reset"}`, ctx);
 		}
 	};
-	const showModelPanel = async (ctx: ExtensionContext) => {
+	const showModelPanel = async (ctx: ExtensionContext, scope: Scope) => {
 		while (true) {
-			const choice = await ctx.ui.select("Config / Models — Esc: back", ["Leader", "Subagents", "Codex internal subagents"]);
+			const switchScope = scope === "project" ? "Edit global defaults" : "Edit project defaults";
+			const choice = await ctx.ui.select(`Config / Models · ${scope} — Esc: back`, ["Leader", "Subagents", "Codex internal subagents", switchScope]);
 			if (!choice) return;
-			if (choice === "Leader") await editRole("leader", ctx);
-			else if (choice === "Codex internal subagents") await editRole("internal", ctx);
+			if (choice === switchScope) scope = scope === "project" ? "global" : "project";
+			else if (choice === "Leader") await editRole("leader", ctx, "global");
+			else if (choice === "Codex internal subagents") await editRole("internal", ctx, scope);
 			else {
 				while (true) {
-					const config = load();
+					const { config, overrides } = await scoped(ctx, scope);
 					const roles = ["advisor", "executor", "systems-optimizer", "environment", "general"] as const;
-					const rows = roles.map((role) => { const r = config.subagents[role]; return `${role === "systems-optimizer" ? "Systems Optimizer" : role}  ·  ${r.backend} / ${r.model} / ${r.thinking}`; });
+					const rows = roles.map((role) => { const r = config.subagents[role]; return `${role === "systems-optimizer" ? "Systems Optimizer" : role} [${overrides.includes(role) ? "project" : "global"}]  ·  ${r.backend} / ${r.model} / ${r.thinking}`; });
 					const selected = await ctx.ui.select("Config / Models / Subagents — Esc: back", rows);
 					if (!selected) break;
-					await editRole(roles[rows.indexOf(selected)], ctx);
+					await editRole(roles[rows.indexOf(selected)], ctx, scope);
 				}
 			}
 		}
