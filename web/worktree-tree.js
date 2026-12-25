@@ -32,6 +32,7 @@ export function mountWorktreeTree(container, loadDirectory, openFile) {
   const expanded = new Set();
   let revision = 0;
   let selected;
+  let reveal;
   let chat;
   let changesOnly = false;
 
@@ -54,6 +55,7 @@ export function mountWorktreeTree(container, loadDirectory, openFile) {
       row.disabled = entry.openable === false || status === "deleted";
       if (selected === entry.path) row.setAttribute("aria-current", "true");
       row.onclick = () => {
+        reveal = null;
         container.querySelector("[aria-current]")?.removeAttribute("aria-current");
         row.setAttribute("aria-current", "true");
         selected = entry.path;
@@ -97,6 +99,14 @@ export function mountWorktreeTree(container, loadDirectory, openFile) {
         return folder;
       });
       parent.replaceChildren(...nodes);
+      if (reveal) {
+        const row = nodes.find(node => node.dataset.path === reveal);
+        if (row) {
+          reveal = null;
+          row.focus({ preventScroll: true });
+          row.scrollIntoView({ block: "center", inline: "nearest" });
+        }
+      }
       if (!nodes.length)
         parent.append(element("p", changesOnly ? "No changes" : chat ? "No files in this chat" : "Empty folder", "pi-tree-note"));
     } catch (error) {
@@ -131,9 +141,15 @@ export function mountWorktreeTree(container, loadDirectory, openFile) {
   }
   return {
     suspend,
-    show({ items, cwd, changed = false } = {}) {
+    show({ items, cwd, changed = false, revealPath } = {}) {
       chat = items ? chatDirectories(items, cwd) : null;
       changesOnly = changed;
+      reveal = revealPath;
+      if (revealPath) {
+        selected = revealPath;
+        const parts = revealPath.split("/");
+        for (let i = 1; i < parts.length; i++) expanded.add(parts.slice(0, i).join("/"));
+      }
       container.replaceChildren();
       list(container, "", ++revision);
     },

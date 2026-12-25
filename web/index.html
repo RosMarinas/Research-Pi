@@ -179,6 +179,20 @@
             ><button class="close" aria-label="Close settings">×</button>
           </header>
           <div class="roles" role="tablist" aria-label="Role"></div>
+          <div class="runner-settings" hidden>
+            <div class="runner-scope" role="group" aria-label="Subagent defaults">
+              <button type="button" data-scope="project">This project</button>
+              <button type="button" data-scope="global">Global defaults</button>
+            </div>
+            <label class="runner-backend-label">
+              <span>Backend</span>
+              <select class="runner-backend" aria-label="Subagent backend">
+                <option value="pi">Pi</option>
+                <option value="codex">Codex</option>
+                <option value="antigravity">Antigravity</option>
+              </select>
+            </label>
+          </div>
           <div class="model-body">
             <div class="model-search">
               <input
@@ -226,6 +240,7 @@
               <small class="apply-note"></small>
               <output class="changes" aria-live="polite"></output>
             </div>
+            <button type="button" class="reset-runner ui-btn" hidden>Use global</button>
             <button type="button" class="apply ui-btn ui-btn-primary" disabled>Save</button>
           </div>
         </dialog>
