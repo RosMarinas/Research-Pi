@@ -261,6 +261,53 @@ export function writeResearchPiConfig(path, config) {
 	return resolved;
 }
 
+// projectDir belongs to the shared Runtime project, never a branch or a
+// checkout. A role is one unit: don't mix one backend's model with another's.
+function projectRunners(projectDir) {
+	const path = join(projectDir, "subagent-defaults.json");
+	let overrides;
+	try { overrides = JSON.parse(readFileSync(path, "utf8")); }
+	catch (error) {
+		if (error.code === "ENOENT") return {};
+		throw error;
+	}
+	if (!plainObject(overrides)) throw new Error(`Invalid subagent defaults: ${path}`);
+	for (const [role, value] of Object.entries(overrides)) {
+		if (role === "internal") validateCodexInternalSubagent(value);
+		else if (SUBAGENT_ROLES.includes(role)) validateSubagentRunner(role, value);
+		else throw new Error(`Unknown subagent role: ${role}`);
+	}
+	return overrides;
+}
+
+export function projectRunnerConfig(global, projectDir) {
+	const { internal, ...roles } = projectRunners(projectDir);
+	const config = {
+		...global,
+		subagents: { ...global.subagents, ...roles },
+		codex: { ...global.codex, internalSubagent: internal ?? global.codex.internalSubagent },
+	};
+	return { config, overrides: [...Object.keys(roles), ...(internal ? ["internal"] : [])] };
+}
+
+export async function saveProjectRunner(projectDir, role, runner) {
+	if (role !== "internal" && !SUBAGENT_ROLES.includes(role)) throw new Error("Unknown subagent role");
+	mkdirSync(projectDir, { recursive: true, mode: 0o700 });
+	const path = join(projectDir, "subagent-defaults.json");
+	const { withOwnerFileLock } = await import("./owner-file-lock.mjs");
+	return withOwnerFileLock(path + ".lock", () => {
+		const overrides = projectRunners(projectDir);
+		if (runner === null) delete overrides[role];
+		else {
+			if (role === "internal") validateCodexInternalSubagent(runner);
+			else validateSubagentRunner(role, runner);
+			const { backend, model, thinking, speed } = runner;
+			overrides[role] = role === "internal" ? { model, thinking } : { backend, model, thinking, speed };
+		}
+		writeFileAtomicIfChanged(path, `${JSON.stringify(overrides, null, 2)}\n`);
+	});
+}
+
 export function ensureResearchPiConfig(path, options = {}) {
 	if (!existsSync(path)) writeResearchPiConfig(path, options.defaults ?? defaultResearchPiConfig());
 	let raw;

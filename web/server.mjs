@@ -68,6 +68,7 @@ import { buildWebBundle, computeWebSourceHash } from "./build-bundle.mjs";
 import { preserveActorMarkdown } from "./actor-markdown.mjs";
 import {
   buildAllowedOrigins,
+  canRevealInFinder,
   formatSessionCookie,
   isAuthenticated,
   persistentUiToken,
@@ -683,13 +684,14 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
+    const allowFinder = !peerAuthorized && canRevealInFinder(ctx, req.headers, tailnet);
     if (req.method === "GET" && path === "/api/session-info") {
       return output(200, {
         ok: true,
         remote: !ctx.isLocal,
         localCapabilities: {
           folderPicker: ctx.isLocal && process.platform === "darwin",
-          revealInFinder: ctx.isLocal && process.platform === "darwin",
+          revealInFinder: allowFinder,
         },
         tailscaleOrigin: tailnet?.origin ?? null,
       });
@@ -1234,6 +1236,7 @@ const server = http.createServer(async (req, res) => {
           install,
           p.cwd,
           url.searchParams.get("backend"),
+          root,
         ),
       );
     }
@@ -1267,8 +1270,8 @@ const server = http.createServer(async (req, res) => {
       /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/reveal$/.exec(path);
     if (revealRoute) {
       if (req.method !== "POST") return output(405, { error: "Method not allowed" });
-      if (!ctx.isLocal)
-        return output(403, { error: "This action is only available on the local Mac" });
+      if (!allowFinder)
+        return output(403, { error: "Reveal in Finder is only available on the Mac running this Web Hub" });
       const project = await projectForRead(revealRoute[1]);
       if (!project) return output(404, { error: "Worktree not found" });
       return output(200, await revealInFinder(project.cwd, input.path));

@@ -11,7 +11,7 @@ Research Pi has one non-secret configuration for the research runtime. Leader mo
 | Source checkout via `run-pi.sh` | `<harness>/.pi/config.json` | `<harness>/.env` |
 | Stable package | `~/.config/research-pi/config.json` | `~/.config/research-pi/credentials.env` |
 
-Source worktrees intentionally have separate config and state. `.pi/config.defaults.json` is the reviewed template. The local `config.json` is ignored by Git and written with mode `0600`.
+Separate source checkouts of the Research Pi application have separate config and state. Within one installation, linked worktrees of a research project share its subagent defaults. `.pi/config.defaults.json` is the reviewed template. The local `config.json` is ignored by Git and written with mode `0600`.
 
 Inspect the effective paths and Research Pi settings with:
 
@@ -175,6 +175,23 @@ The defaults deliberately make Codex advisor/executor the main design, implement
 
 The Pi runner launches Pi Core in a separate RPC Session. It reuses the same Pi provider catalog and authentication directory as the Leader, while retaining an independent model, thinking level, conversation, and Runtime Actor. Installed provider extensions remain enabled, and the runner explicitly loads the project boundary and research identity. Startup failures include the redacted stderr cause rather than only an exit code. Any approval dialog that cannot be represented in the isolated RPC channel is declined and reported rather than hanging or silently widening authority. The Antigravity runner uses its documented [bidirectional streaming JSON protocol](https://antigravity.google/docs/cli/headless/) and keeps the same process for follow-up messages; launch `agy` interactively once for [first-time authentication](https://antigravity.google/docs/cli/install/). Because headless mode cannot display permission prompts, non-advisor Antigravity Actions auto-approve tools inside the CLI's explicit `--sandbox`; advisor remains plan mode without that override. Neither runner creates a handoff file; task context and later steering travel through their live message stream and the Runtime mailbox.
 
+### Project subagent defaults
+
+In **Model settings**, choose a subagent role. **This project** edits the role for every linked worktree in the same Runtime project. **Global defaults** edits the fallback for all projects. **Use global** removes the selected role’s override. Saving a subagent keeps the panel open for the next role.
+
+For a new job, explicit dispatch options take priority over the project role, then the global role in `config.json`. Existing installations keep their global defaults without migration. Each override saves the whole role together (backend, model, thinking and applicable Codex speed). The Codex `internal` role stores only model and thinking. Changing global defaults still updates every role without an override. Setting a model or effort to `inherit` uses the backend’s inheritance rules and leaves the project override in place.
+
+```text
+/models show
+/models project executor set codex gpt-6.1-sol high
+/models global executor thinking high
+/models project executor reset
+```
+
+Omitting the scope on a subagent command selects the project. `/models show` labels the source of each role. The Runtime stores overrides in `<runtimeDir>/projects/<projectKey>/subagent-defaults.json`, outside the research worktree. Independent clones normally have different project keys even if their remote URL matches. Hosts read the settings again on new dispatches. Running jobs and continuations retain their captured settings.
+
+Leader selection stays in Pi’s native settings. Context windows and compaction thresholds are shared by all Pi roles and projects using that provider/model. Edit them under Leader or **Global defaults**.
+
 ### Unified model settings
 
 Model choices use a searchable, scrolling list, including the full Pi provider catalog. Type a model name or provider to filter; use arrows and Enter to select, and Esc to return. The same picker works in the shared mobile terminal.
@@ -183,7 +200,7 @@ Pi Core takes each model's context length from provider/catalog metadata. Users 
 
 ```text
 /models leader context 872k
-/models general context 1m
+/models global general context 1m
 /models leader context inherit
 ```
 
@@ -212,7 +229,7 @@ Codex jobs are durable and may recover across Leader Sessions. Pi and Antigravit
 /fast off
 ```
 
-Leader model/thinking choices apply immediately and persist in native Pi `settings.json`; no duplicate model profile is created. Native Pi menus reload their saved-default indicators after `/reload` or restart. Runner defaults apply to new contexts immediately and persist in Research Pi config. An individual `subagent` call can override backend, model, thinking, or Codex speed. Continuations retain captured settings; a completed Codex thread accepts explicit model/thinking overrides, while live Pi/Antigravity processes require a fresh context for such changes. Running Actions are never changed by the settings panel.
+Leader model/thinking choices apply immediately and persist in native Pi `settings.json`; no duplicate model profile is created. Native Pi menus reload their saved-default indicators after `/reload` or restart. An individual `subagent` call can override backend, model, thinking, or Codex speed. Continuations retain captured settings; a completed Codex thread accepts explicit model/thinking overrides, while live Pi/Antigravity processes require a fresh context for such changes. Running Actions are never changed by the settings panel.
 
 `inherit` leaves native Codex/Pi configuration untouched; `standard` explicitly requests normal speed, and `fast` requests `priority`. Enabling Fast asks for confirmation because it consumes extra quota; it does not lower reasoning effort. `/fast` without arguments toggles the current GPT Leader; `status` inspects and `inherit` removes its override. Leader speed is stored per `provider/model` under `pi.modelServiceTiers`, and applies only to native GPT Responses/Codex requests, not unrelated providers. Account/model eligibility still applies; this is a request, not a guarantee of latency. See [Codex speed and current quota rates](https://learn.chatgpt.com/docs/agent-configuration/speed).
 

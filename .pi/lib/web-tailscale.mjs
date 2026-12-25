@@ -19,7 +19,8 @@ export async function inspectWebTailnet({ httpsPort = 8443, chooseAvailable = fa
 	if (httpsPort > 65535 || occupied(httpsPort)) {
 		throw new Error("Tailscale port " + httpsPort + " already has a Serve/Funnel configuration. Choose --web-https-port; existing routes will not be changed.");
 	}
-	return { origin: "https://" + hostname + (httpsPort === 443 ? "" : ":" + httpsPort), login, httpsPort };
+	const selfIPs = state.Self?.TailscaleIPs ?? state.TailscaleIPs ?? [];
+	return { origin: "https://" + hostname + (httpsPort === 443 ? "" : ":" + httpsPort), login, httpsPort, selfIPs };
 }
 
 // Foreground Serve owns only this new endpoint and removes it on termination.

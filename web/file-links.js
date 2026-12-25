@@ -12,6 +12,8 @@ const extensions = new Map([
   ["tsv", "TSV"],
   ["md", "MD"],
   ["markdown", "MD"],
+  ["html", "HTML"],
+  ["htm", "HTML"],
   ["diff", "Δ"],
   ["patch", "Δ"],
   ["png", "IMG"],
@@ -191,7 +193,8 @@ function referenceTarget(source) {
   const path = line[1];
   const start = line[2] || line[4];
   const end = line[3] || line[5] || start;
-  return { path, line: start, lineEnd: end, ...seek };
+  // DOMStringMap converts missing values to the literal string "undefined".
+  return { path, ...(start ? { line: start, lineEnd: end } : {}), ...seek };
 }
 
 function typeCandidate(text) {

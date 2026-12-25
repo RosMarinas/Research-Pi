@@ -1,4 +1,6 @@
 import { stat } from "node:fs/promises";
+import { readResearchPiConfig, projectRunnerConfig } from "../lib/research-config.mjs";
+import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
 import { join } from "node:path";
 import { subagentBelongsToWorkspace } from "../lib/runtime-subagents.mjs";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -6,7 +8,7 @@ import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { formatCodexPeerMessages, readCodexPeerMessages } from "../lib/codex-collaboration.mjs";
 import { releaseCodexResources, settleCodexExternalRun } from "../lib/codex-resources.mjs";
-import { DEFAULT_CODEX_JOB_ROOT } from "../lib/codex-jobs.mjs";
+import { DEFAULT_CODEX_JOB_ROOT, HARNESS_ROOT } from "../lib/codex-jobs.mjs";
 import {
 	cancelCodexJob,
 	isCodexJobOwnerError,
@@ -248,7 +250,20 @@ function requireText(value: string | undefined, label: string): string {
 	return value.trim();
 }
 
-function configuredRunner(role: typeof SUBAGENT_ROLES[number]) {
+type RunnerConfig = ReturnType<typeof readResearchPiConfig>;
+
+// Read on dispatch: a sibling worktree may have changed the shared defaults
+// since this Host started. Never export project overrides to process.env.
+function dispatchConfig(projectDir: string) {
+	const { configPath } = resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT });
+	return projectRunnerConfig(readResearchPiConfig(configPath), projectDir).config;
+}
+
+function configuredRunner(role: typeof SUBAGENT_ROLES[number], config?: RunnerConfig) {
+	if (config) {
+		const runner = config.subagents[role];
+		return { ...runner, speed: runner.speed ?? "inherit" };
+	}
 	const prefix = `RESEARCH_PI_SUBAGENT_${role.toUpperCase().replaceAll("-", "_")}`;
 	return {
 		backend: String(process.env[`${prefix}_BACKEND`] ?? (role === "advisor" || role === "executor" || role === "systems-optimizer" ? "codex" : role === "environment" ? "antigravity" : "pi")),
@@ -258,23 +273,23 @@ function configuredRunner(role: typeof SUBAGENT_ROLES[number]) {
 	};
 }
 
-export function resolveSubagentRunnerDefaults(role: typeof SUBAGENT_ROLES[number], backend: string) {
-	const configured = configuredRunner(role);
+export function resolveSubagentRunnerDefaults(role: typeof SUBAGENT_ROLES[number], backend: string, config?: RunnerConfig) {
+	const configured = configuredRunner(role, config);
 	if (configured.backend === backend) return configured;
 	const canonicalRole = backend === "codex" ? (role === "advisor" ? "advisor" : "executor") : backend === "antigravity" ? "environment" : "general";
-	const canonical = configuredRunner(canonicalRole);
+	const canonical = configuredRunner(canonicalRole, config);
 	if (canonical.backend === backend) return canonical;
 	if (backend === "codex") return { backend, model: "gpt-6.1-sol", thinking: "high", speed: "inherit" };
 	if (backend === "antigravity") return { backend, model: "gemini-3.1-pro-high", thinking: "high", speed: "inherit" };
 	return { backend: "pi", model: "inherit", thinking: "inherit", speed: "inherit" };
 }
 
-function inferBackend(jobId: string | undefined, requested: string | undefined, role: typeof SUBAGENT_ROLES[number]): string {
+function inferBackend(jobId: string | undefined, requested: string | undefined, role: typeof SUBAGENT_ROLES[number], config?: RunnerConfig): string {
 	if (requested) return requested;
 	if (jobId?.startsWith("antigravity-")) return "antigravity";
 	if (jobId?.startsWith("pi-")) return "pi";
 	if (jobId?.startsWith("codex-")) return "codex";
-	return configuredRunner(role).backend;
+	return configuredRunner(role, config).backend;
 }
 
 const ACTIVE_JOB_STATUSES = new Set(["starting", "running", "cancelling"]);
@@ -1190,6 +1205,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			return publicJobView(await withCurrentLeader(owner, () => startCodexJob({ ...input,
 				workstreamId: input.workstreamId ?? owner.workstreamId,
 				mode: input.role === "advisor" ? "advisor" : "executor", reasoningEffort: input.thinking,
+				subagent: input.defaults?.internal,
 			})));
 		},
 		resume: async (input) => {
@@ -1397,7 +1413,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 	pi.on("tool_result", (event) => {
 		if (event.toolName !== "subagent") return;
 		const role = SUBAGENT_ROLES.includes(event.input?.role as any) ? event.input.role as typeof SUBAGENT_ROLES[number] : "executor";
-		if (inferBackend(event.input?.jobId as string | undefined, event.input?.backend as string | undefined, role) !== "codex") return;
+		if (inferBackend(String((event.details as CodexJobView | undefined)?.id ?? event.input?.jobId ?? ""), event.input?.backend as string | undefined, role) !== "codex") return;
 		codexReadToolCalls.delete(event.toolCallId);
 		if (event.isError) return;
 		const details = event.details as CodexJobView | undefined;
@@ -1438,8 +1454,9 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 					ctx.ui.notify(formatMissions(await listAllOwnedMissions(ctx)), "info");
 					return;
 				}
+				const config = dispatchConfig((await resolveResearchRuntime(ctx.cwd)).projectDir);
 				const configured = SUBAGENT_ROLES.map((role) => {
-					const runner = configuredRunner(role);
+					const runner = configuredRunner(role, config);
 					return `- ${role}: ${runner.backend} · ${runner.model}/${runner.thinking}${runner.speed !== "inherit" ? ` · speed ${runner.speed}` : ""}`;
 				});
 				const processJobs = ["pi", "antigravity"].flatMap((backend) => getSubagentRuntimeAdapter(backend)?.list?.() ?? []);
@@ -1481,7 +1498,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		executionMode: "sequential",
 		renderCall(args, theme) {
 			const role = args.role ?? "executor";
-			const backend = args.backend ?? configuredRunner(role).backend;
+			const backend = args.backend ?? args.jobId?.split("-")[0] ?? "default";
 			const target = args.jobId ? shortJobId(args.jobId) : args.mission ?? role;
 			const task = args.task ?? args.followUp ?? args.message ?? "";
 			const preview = task ? codexResultPreview({ summary: task }, 100) : "";
@@ -1551,10 +1568,15 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const startRole = (params.role ?? "executor") as typeof SUBAGENT_ROLES[number];
-			const backend = inferBackend(params.jobId, params.backend, startRole);
-			const configured = resolveSubagentRunnerDefaults(startRole, backend);
 			const mutatesSubagent = !["status", "result", "missions", "messages"].includes(params.action);
 			const owner = await leaderScope(ctx, { requireAttached: mutatesSubagent });
+			const config = params.action === "start" ? dispatchConfig(owner.runtime.projectDir) : undefined;
+			const backend = inferBackend(params.jobId, params.backend, startRole, config);
+			const internal = config?.codex.internalSubagent;
+			const configured = {
+				...resolveSubagentRunnerDefaults(startRole, backend, config),
+				internal: internal && { model: internal.model, reasoningEffort: internal.thinking },
+			};
 			const projectOwnerCheck = projectJobManagementScope(ctx, owner);
 			let ownerCheck = projectOwnerCheck;
 			const effectiveBackground = params.background ?? true;

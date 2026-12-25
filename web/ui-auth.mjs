@@ -138,6 +138,17 @@ export function resolveRequestContext({
   };
 }
 
+// Only Finder gets this exception. Serve sets X-Forwarded-For to the peer's
+// Tailscale IP. A shared login alone does not identify the Hub's own Mac.
+export function canRevealInFinder(ctx, headers, tailnet, platform = process.platform) {
+  if (platform !== "darwin") return false;
+  if (ctx.isLocal) return true;
+  const ip = headers["x-forwarded-for"];
+  return ctx.isTailscale && ctx.origin === tailnet?.origin &&
+    Boolean(tailnet.login) && headers["tailscale-user-login"] === tailnet.login &&
+    typeof ip === "string" && Array.isArray(tailnet.selfIPs) && tailnet.selfIPs.includes(ip);
+}
+
 export function uiSessionCookieName(token) {
   return (
     "rpi_hub_session_" +
