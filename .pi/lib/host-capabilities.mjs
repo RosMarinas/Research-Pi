@@ -606,8 +606,14 @@ export function hostBridgeEnvironment(source = process.env) {
 	return env;
 }
 
-function terminateProcess(child) {
-	if (!child?.pid || child.exitCode !== null) return;
+function terminateProcess(child, probe) {
+	if (!child?.pid || (!probe && child.exitCode !== null)) return;
+	// Probe shells can exit while a descendant still holds their output pipes.
+	// Bound the wait even if that process left the original process group.
+	if (probe) {
+		child.stdout.destroy();
+		child.stderr.destroy();
+	}
 	try {
 		if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
 		else child.kill("SIGKILL");
@@ -616,7 +622,7 @@ function terminateProcess(child) {
 	}
 }
 
-async function runBoundedProcess(executable, args, options = {}) {
+export async function runBoundedProcess(executable, args, options = {}) {
 	if (options.signal?.aborted) {
 		return {
 			exitCode: null,
@@ -657,9 +663,9 @@ async function runBoundedProcess(executable, args, options = {}) {
 		child.stderr.on("data", (chunk) => capture("stderr", chunk));
 		const timer = setTimeout(() => {
 			timedOut = true;
-			terminateProcess(child);
+			terminateProcess(child, options.probe);
 		}, timeoutSeconds * 1000);
-		const abort = () => terminateProcess(child);
+		const abort = () => terminateProcess(child, options.probe);
 		options.signal?.addEventListener("abort", abort, { once: true });
 		child.on("error", (error) => {
 			clearTimeout(timer);

@@ -338,6 +338,12 @@ App Server 的动态工具在 thread 创建时固定。Research Pi 为这组工�
 
 Pi 的即时引导会中止正在生成的模型回复，下一次模型请求带上新指令；已开始执行的工具可继续完成。Codex 使用原生 turn steering，忙碌的 Antigravity 会提示使用 `/squeue`。只有错误删除目标、明显错误的昂贵实验或其他继续运行具有实质代价的场景，才使用 `/steer --preempt ...`。`/message reply @codex:12ab34cd ...` 会优先回答该 Actor 当前的 blocking request。消息状态保存在用户状态目录的 project Runtime ledger；它不是科研结论，也不会永久重复注入模型上下文。
 
+### 等待实验与定时检查
+
+Leader 和 subagent 可以根据任务自行决定何时检查、检查什么。使用 `watch_run` 时，省略 `kind` 默认创建定时器。用 `label` 写下届时要做的事，用 `afterMs` 或带时区的 `at` 指定首次唤醒时间，也可以用 `everyMs` 周期唤醒。结果回到发起监控的会话。Host 停止期间不会执行检查，恢复后会合并错过的周期。
+
+当实验状态可以用脚本判断时，Agent 可以选择 `kind=command`，用 `intervalMs` 安排检查间隔。Host 在工作区执行命令，指定 `sshTarget` 则在对应的远端执行。命令正常退出并输出 `running` 时继续等待，输出 `completed`、`failed` 或 `changed` 时结束监控并唤醒发起者。还可选用 `file`、`pid`、`slurm` 专用检查。可在 Web 时钟面板查看下次检查、错误和待投递消息。详见[参数与权限](subagent-conversations.md#monitoring-an-experiment)。
+
 ## 4. 会话、分支和恢复
 
 普通会话会自动保存到 Research Pi 的集中状态目录，而不是散落在每个科研仓库中。源码开发模式使用 harness 的 `.pi/sessions/`；稳定包使用 `~/.local/state/research-pi/sessions/`。历史检索依据 session header 中的 cwd/Git 根目录区分项目。

@@ -1488,7 +1488,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		promptSnippet: "Delegate isolated design, implementation, systems optimization, environment, or alternate-model work to a Runtime subagent",
 		promptGuidelines: [
 			"Role routing: advisor (read-only design), executor (implementation/experiments), systems-optimizer (experiment performance; optimization skill supplied automatically), environment (Antigravity toolchains/SDKs/containers), general (alternate Pi model). Omit backend, model, and thinking unless a concrete task reason requires overriding the user's configured runner.",
-			"Parallel isolation & supervision: use subagent for context isolation or independent parallel work; parallel executors across any backend need distinct missions and disjoint writeScope paths (omitted writeScope reserves the workspace). Use watch_run for Slurm/PID/file waits instead of polling loops.",
+			"Parallel isolation & supervision: use subagent for context isolation or independent parallel work; parallel executors across any backend need distinct missions and disjoint writeScope paths (omitted writeScope reserves the workspace).",
 			"Continuation & conciseness: continue an Actor/mission when its context helps, or start a fresh mission / reuse=never for independent work. Keep results concise in Runtime instead of creating handoff artifacts.",
 			"Execution & boundary: let executors finish in-project work without command-by-command approval; external access must use the structured host bridge (never manufacture grants or transmit secrets).",
 			"Result inspection: the default result is a concise decision card; request only needed sections via resultSection, and reconcile outcome_unknown from external state.",

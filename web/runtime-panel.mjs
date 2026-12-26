@@ -9,7 +9,7 @@ import { pendingWatchDeliveries } from "../.pi/lib/run-supervisor.mjs";
 // The supervisor file is shared by all projects and also contains private probe
 // settings. Only send the current worktree's active schedules and display fields.
 export function activeWatches(watches, scope, cwd, snapshot) {
-  const due = w => w.at || w.deadlineAt ? Date.parse(w.at || w.deadlineAt) : Infinity;
+  const due = w => Math.min(...[w.at, w.nextCheckAt, w.deadlineAt].filter(Boolean).map(Date.parse));
   return watches.filter(w =>
     (w.status === "watching" || w.deliveryState === "pending") &&
     (!w.projectKey || w.projectKey === scope.projectKey) &&
@@ -19,6 +19,7 @@ export function activeWatches(watches, scope, cwd, snapshot) {
     kind: w.kind, label: w.label, ownerActorId: w.ownerActorId, createdAt: w.createdAt,
     at: w.at, everyMs: w.everyMs, deadlineAt: w.deadlineAt, deliveryState: w.deliveryState,
     lastCheckedAt: w.lastCheckedAt, lastError: w.lastError?.slice(0, 400), settledAt: w.settledAt,
+    nextCheckAt: w.nextCheckAt, intervalMs: w.intervalMs, runs: w.runs, maxRuns: w.maxRuns,
     sshTarget: w.sshTarget, jobId: w.jobId, slurmState: w.slurmState,
   })).concat(pendingWatchDeliveries(snapshot, scope))
     .sort((a, b) => due(a) - due(b) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
