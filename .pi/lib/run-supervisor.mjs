@@ -12,6 +12,7 @@ import {
 	prepareCapabilityRequest,
 	resolveCapabilityContext,
 } from "./host-capabilities.mjs";
+import { authorizeCommand, commandWatchFields, probeCommand } from "./command-watch.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
 import {
 	isSensitiveProjectPath,
@@ -23,8 +24,8 @@ import {
 
 const execFile = promisify(execFileCallback);
 
-const WATCH_KINDS = new Set(["file", "pid", "slurm", "timer"]);
-const TERMINAL_STATUSES = new Set(["completed", "failed", "timed_out", "cancelled"]);
+const WATCH_KINDS = new Set(["timer", "command", "file", "pid", "slurm"]);
+const TERMINAL_STATUSES = new Set(["completed", "changed", "failed", "timed_out", "cancelled"]);
 const SLURM_FAILED_STATES = new Set([
 	"FAILED",
 	"TIMEOUT",
@@ -237,6 +238,8 @@ function publicWatch(watch) {
 				slurmState: watch.slurmState ?? null,
 			}
 			: {}),
+		...(watch.intervalMs ? { intervalMs: watch.intervalMs, nextCheckAt: watch.nextCheckAt } : {}),
+		...(watch.kind === "command" ? { runs: watch.runs, maxRuns: watch.maxRuns, sshTarget: watch.sshTarget } : {}),
 		...(watch.kind === "timer" ? { at: watch.at, everyMs: watch.everyMs } : {}),
 		...(watch.lastError ? { lastError: watch.lastError } : {}),
 	};
@@ -264,7 +267,11 @@ function serializePersistedWatch(watch) {
 	if (watch.capabilitySessionId) record.capabilitySessionId = watch.capabilitySessionId;
 	if (watch.projectRoot) record.projectRoot = watch.projectRoot;
 	if (watch.ownerActorId) record.ownerFullAccess = watch.ownerFullAccess === true;
-	if (watch.sshTarget) {
+	if (watch.kind === "command") {
+		record.command = watch.command;
+		record.commandFullAccess = watch.commandFullAccess;
+		if (watch.grantId) record.grantId = watch.grantId;
+	} else if (watch.sshTarget) {
 		record.sshFullAccess = watch.sshFullAccess === true;
 		if (watch.grantId) record.grantId = watch.grantId;
 	}
@@ -496,11 +503,16 @@ export async function authorizeWatchReadPath(targetPath, watch = {}, options = {
 function buildWatchRecord(spec, nowMs) {
 	const kind = String(spec?.kind ?? "").trim();
 	if (!WATCH_KINDS.has(kind)) {
-		throw new Error(`Unsupported watch kind: ${spec?.kind}. Expected file, pid, slurm, or timer.`);
+		throw new Error(`Unsupported watch kind: ${spec?.kind}. Expected timer, command, file, pid, or slurm.`);
 	}
 	const id = spec.id !== undefined ? normalizeWatchId(spec.id) : createWatchId();
-	if (spec.sshTarget != null && kind !== "slurm") throw new Error("sshTarget is only supported for Slurm watches");
-	if (spec.grantId && !spec.sshTarget) throw new Error("An SSH grant requires sshTarget");
+	if (spec.sshTarget != null && kind !== "slurm" && kind !== "command") throw new Error("sshTarget requires slurm or command");
+	if (spec.grantId && !spec.sshTarget && kind !== "command") throw new Error("An SSH grant requires sshTarget");
+	if (kind !== "command" && (spec.command != null || spec.maxRuns != null)) throw new Error("Use kind=command for command or maxRuns");
+	if (kind !== "timer" && (spec.at != null || spec.afterMs != null || spec.everyMs != null))
+		throw new Error("Only timers use at, afterMs or everyMs. Use intervalMs for probes.");
+	if (spec.intervalMs != null && (kind === "timer" || !Number.isSafeInteger(spec.intervalMs) || spec.intervalMs <= 0 || !Number.isFinite(new Date(nowMs + spec.intervalMs).getTime())))
+		throw new Error("Use positive intervalMs for probes or everyMs for timers");
 	const cwd = spec.cwd ? resolve(String(spec.cwd)) : null;
 	const resolvePath = (value) => {
 		const raw = String(value ?? "").trim();
@@ -554,9 +566,12 @@ function buildWatchRecord(spec, nowMs) {
 		capabilitySessionId: spec.capabilitySessionId ? String(spec.capabilitySessionId) : null,
 		lastError: spec.lastError ?? null,
 		lastCheckedAt: spec.lastCheckedAt ?? null,
+		intervalMs: spec.intervalMs, nextCheckAt: spec.nextCheckAt,
 	};
 
 	if (kind === "timer") {
+		if (spec.path != null || spec.pid != null || spec.jobId != null)
+			throw new Error("Specify kind=file, pid or slurm for a condition watch");
 		const { at, afterMs, everyMs } = spec;
 		if (!base.label) throw new Error("timer requires a label describing the scheduled task");
 		if (timeoutMs !== null) throw new Error("Use at, afterMs, or everyMs to schedule a timer");
@@ -569,6 +584,10 @@ function buildWatchRecord(spec, nowMs) {
 		const due = new Date(at == null ? createdAtMs + (afterMs ?? everyMs) : at);
 		if (!Number.isFinite(due.getTime())) throw new Error("Invalid timer date");
 		return { ...base, at: due.toISOString(), everyMs: everyMs ?? null };
+	}
+
+	if (kind === "command") {
+		return { ...base, ...commandWatchFields(spec), label: base.label || "Command watch" };
 	}
 
 	if (kind === "file") {
@@ -662,10 +681,12 @@ export function createRunSupervisor(options = {}) {
 	const probeKill = probeOverrides.kill ?? defaultKill;
 	const probeExec = probeOverrides.exec ?? defaultExec;
 	const env = options.env ?? process.env;
+	const capabilityStateRoot = options.capabilityStateRoot ?? env.PI_RESEARCH_CAPABILITY_DIR ?? join(stateRoot, "capabilities");
+	const commandOptions = { env, stateRoot: capabilityStateRoot };
 	const authorizeSlurmTarget = async (watch) => {
 		if (watch.sshFullAccess && !watch.grantId && researchPiFullAccessEnabled(env)) return;
 		const ctx = await resolveCapabilityContext(watch.cwd, watch.capabilitySessionId, {
-			stateRoot: options.capabilityStateRoot ?? env.PI_RESEARCH_CAPABILITY_DIR ?? join(stateRoot, "capabilities"),
+			stateRoot: capabilityStateRoot,
 		});
 		const { grant } = await inspectCapabilityAuthorization(ctx, {
 			kind: "ssh-target", target: watch.sshTarget, grantId: watch.grantId,
@@ -1209,6 +1230,70 @@ export function createRunSupervisor(options = {}) {
 		return claimed.fired;
 	};
 
+	// Reserve one attempt across resident Hosts. A crash consumes the attempt,
+	// and a later Host can resume after the lease without replaying missed ticks.
+	const checkCommand = async (watch) => {
+		const expired = () => watch.deadlineMs != null && clock() >= watch.deadlineMs;
+		const exhausted = () => watch.maxRuns != null && watch.runs >= watch.maxRuns;
+		const claim = await withPersistedWatchesLock(async merged => {
+			const disk = merged.get(watch.id);
+			if (disposed || disk?.status !== "watching" || clock() - Date.parse(disk.probeClaimedAt) < DELIVERY_CLAIM_LEASE_MS) return;
+			watch.runs = disk.runs;
+			const run = !expired() && !exhausted();
+			if (run && Date.parse(disk.nextCheckAt) > clock()) return;
+			if (run) {
+				disk.runs = ++watch.runs;
+				disk.nextCheckAt = watch.nextCheckAt = new Date(clock() + watch.intervalMs).toISOString();
+			}
+			disk.probeClaimedAt = new Date(clock()).toISOString();
+			disk.probeOwner = supervisorInstanceId;
+			await writePersistedMap(merged);
+			return { run };
+		});
+		if (!claim) return;
+		let result;
+		if (claim.run && !expired() && !disposed && watch.status === "watching") {
+			watch.probeController = new AbortController();
+			try {
+				const remaining = watch.deadlineMs == null ? Infinity : watch.deadlineMs - clock();
+				const signal = remaining < 15_000
+					? AbortSignal.any([watch.probeController.signal, AbortSignal.timeout(Math.max(0, Math.ceil(remaining)))])
+					: watch.probeController.signal;
+				result = await probeCommand(watch, { ...commandOptions, signal });
+				watch.lastError = null;
+			} catch (error) {
+				watch.lastError = String(error?.message ?? error).slice(0, 400);
+			} finally {
+				delete watch.probeController;
+			}
+			watch.lastCheckedAt = new Date(clock()).toISOString();
+		}
+		const warning = await withPersistedWatchesLock(async merged => {
+			const current = merged.get(watch.id);
+			if (current?.status !== "watching" || current.probeOwner !== supervisorInstanceId) return;
+			watch.updatedAt = new Date(clock()).toISOString();
+			if (result) watch.summary = result.summary;
+			if (result && result.status !== "running") {
+				watch.status = result.status;
+			} else if (expired() || exhausted()) {
+				watch.status = "timed_out";
+				watch.summary = (expired() ? "Watch deadline reached." : "Watch reached maxRuns.") +
+					(watch.lastError ? " Last probe failed: " + watch.lastError : " Last check: " + (watch.summary || "unknown"));
+			}
+			if (watch.status !== "watching") {
+				watch.settledAt = watch.updatedAt;
+				watch.deliveryState = "pending";
+				watch.lastError = null;
+				watch.nextCheckAt = undefined;
+			}
+			merged.set(watch.id, serializePersistedWatch(watch));
+			await writePersistedMap(merged);
+			return !current.lastError && watch.lastError;
+		});
+		if (warning) onWarning?.(publicWatch(watch), warning);
+		if (watch.deliveryState === "pending") return watch;
+	};
+
 	const runPollPass = async () => {
 		if (disposed) return [];
 		const active = [...watches.values()].filter(
@@ -1239,6 +1324,18 @@ export function createRunSupervisor(options = {}) {
 					}
 					continue;
 				}
+				if (watch.intervalMs) {
+					watch.nextCheckAt = diskRecord.nextCheckAt;
+					watch.lastCheckedAt = diskRecord.lastCheckedAt;
+					watch.lastError = diskRecord.lastError;
+					if (watch.kind === "command") {
+						watch.runs = diskRecord.runs;
+						watch.summary = diskRecord.summary;
+					}
+					const ended = (watch.deadlineMs != null && clock() >= watch.deadlineMs) ||
+						(watch.maxRuns != null && watch.runs >= watch.maxRuns);
+					if (!ended && Date.parse(watch.nextCheckAt) > clock()) continue;
+				}
 				if (watch.kind === "timer" && diskRecord.at && diskRecord.at !== watch.at) {
 					watch.at = diskRecord.at;
 				}
@@ -1258,6 +1355,7 @@ export function createRunSupervisor(options = {}) {
 			if (!groups.has(key)) groups.set(key, []);
 			groups.get(key).push(w);
 		}
+		const commands = liveActive.filter(w => w.kind === "command");
 		const slurmProbes = Promise.all([...groups.values()].map(probeSlurmBatch));
 		for (const watch of liveActive) {
 			if (watch.kind !== "timer" || disposed || watch.status !== "watching") continue;
@@ -1269,11 +1367,13 @@ export function createRunSupervisor(options = {}) {
 				if (!previousError) onWarning?.(publicWatch(watch), error.message);
 			}
 		}
-		const slurmBatchResults = new Map((await slurmProbes).flatMap(batch => [...batch]));
+		const [batches, commandResults] = await Promise.all([slurmProbes, Promise.all(commands.map(checkCommand))]);
+		newlySettled.push(...commandResults.filter(Boolean));
+		const slurmBatchResults = new Map(batches.flatMap(batch => [...batch]));
 		const changes = [];
 
 		for (const watch of liveActive) {
-			if (watch.kind === "timer" || disposed || watch.status !== "watching") continue;
+			if (watch.kind === "timer" || watch.kind === "command" || disposed || watch.status !== "watching") continue;
 			let outcome = { settled: false };
 			const probed = watch.kind !== "slurm" || slurmBatchResults.has(watch.id) || typeof probeOverrides.slurm === "function";
 			try {
@@ -1306,7 +1406,8 @@ export function createRunSupervisor(options = {}) {
 
 			if (!outcome.settled && probed) {
 				const disk = persisted.get(watch.id);
-				if (!disk.lastCheckedAt || (disk.lastError ?? null) !== watch.lastError ||
+				if (watch.intervalMs) watch.nextCheckAt = new Date(checkMs + watch.intervalMs).toISOString();
+				if (watch.intervalMs || !disk.lastCheckedAt || (disk.lastError ?? null) !== watch.lastError ||
 					disk.slurmState !== watch.slurmState || checkMs - Date.parse(disk.lastCheckedAt) >= 60_000)
 					changes.push(watch);
 			}
@@ -1347,6 +1448,7 @@ export function createRunSupervisor(options = {}) {
 				if (disk?.status !== "watching" || disk.lastCheckedAt >= watch.lastCheckedAt) continue;
 				if (watch.lastError && !disk.lastError) warnings.push(publicWatch(watch));
 				Object.assign(disk, { lastCheckedAt: watch.lastCheckedAt, updatedAt: watch.updatedAt, lastError: watch.lastError });
+				if (watch.intervalMs) disk.nextCheckAt = watch.nextCheckAt;
 				if (watch.kind === "slurm") disk.slurmState = watch.slurmState;
 				changed = true;
 			}
@@ -1447,8 +1549,11 @@ export function createRunSupervisor(options = {}) {
 
 	const start = async (spec) => {
 		if (disposed) throw new Error("Run supervisor has been disposed");
-		const watch = buildWatchRecord(spec, clock());
-		if (watch.sshTarget) {
+		const watch = buildWatchRecord({ ...spec, kind: spec.kind ?? "timer" }, clock());
+		if (watch.kind === "command") {
+			watch.commandFullAccess = watch.ownerFullAccess !== false && researchPiFullAccessEnabled(env);
+			watch.grantId = await authorizeCommand(watch, commandOptions);
+		} else if (watch.sshTarget) {
 			watch.sshFullAccess = watch.ownerFullAccess !== false && researchPiFullAccessEnabled(env);
 			await authorizeSlurmTarget(watch);
 		}
@@ -1562,6 +1667,7 @@ export function createRunSupervisor(options = {}) {
 			await writePersistedMap(merged);
 
 			if (localWatch) {
+				localWatch.probeController?.abort();
 				localWatch.status = "cancelled";
 				localWatch.deliveryState = null;
 				localWatch.updatedAt = nowIso;
@@ -1663,6 +1769,7 @@ export function createRunSupervisor(options = {}) {
 		if (disposed) return;
 		disposed = true;
 		registrations?.close();
+		for (const watch of watches.values()) watch.probeController?.abort();
 		stopTimer();
 		if (supervisors.get(stateRoot) === api) supervisors.delete(stateRoot);
 		await pollQueue.catch(() => undefined);

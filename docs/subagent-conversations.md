@@ -86,11 +86,31 @@ the source job identity. They are directed discussion, not legacy job-status
 requests. Busy Leaders receive them as follow-ups without aborting active work.
 Unsolicited private user discussion is still not forwarded automatically.
 
-## Let a worker monitor its own experiment
+## Monitoring an experiment
 
-After launching a Slurm job, the worker can call `watch_run` with `{"action":"start","kind":"slurm","jobId":"8596","label":"training"}` and finish its current turn. The resident Host polls Slurm and sends the outcome back to the registering conversation. If the worker is busy, the result waits for its next turn. File, PID, and timer watches follow the same routing. Paths, PIDs and Slurm jobs without an explicit SSH target are checked on the supervisor Host. A worker can list its outstanding watches or cancel one by its watch ID.
+The Leader and workers choose how and when to check. With `watch_run`, `action=start` defaults to a timer. The Host wakes the registering conversation with the task in `label`. Use `afterMs` for a delay, `at` for a timestamp with a time zone, and optionally `everyMs` for recurrence. A recurring timer with only `everyMs` fires first after one interval.
 
-Pi and new Codex worker threads expose a function named `watch_run`. Codex retains the tool catalog it received when its thread started. Antigravity stream-json workers invoke the Host operation by returning a single JSON object, for example `{"watch_run":{"action":"start","kind":"file","path":"output/metrics.json","nonEmpty":true}}`. The Host returns the receipt to the same conversation. This adapter requires no workspace MCP configuration. Watches created by the Leader still deliver to the Leader.
+```json
+{"action":"start","label":"Review validation metrics and decide whether to continue","afterMs":1200000}
+```
+
+The Host runs checks while resident, normally on a five-second tick. Missed intervals coalesce on restart. A busy worker receives the result after its turn. Use `action=list` or `action=cancel` with the watch ID. Workers manage their own watches. Analysis sessions can only list.
+
+Pi and new Codex worker threads expose `watch_run` as a function. Existing Codex threads keep their original tool catalog. Antigravity stream-json workers return a single JSON object such as `{"watch_run":{"action":"list"}}`.
+
+### Command checks
+
+For a custom condition, supply a short, repeatable inspection command and choose `intervalMs`. The first check runs on the next Host tick. With SSH, use a remote path or set the remote working directory in the command. Omit `sshTarget` for local checks in the workspace.
+
+```json
+{"action":"start","kind":"command","label":"Validation run","sshTarget":"gpu-box","command":"python3 ~/runs/check.py","intervalMs":600000,"maxRuns":24}
+```
+
+Exit zero and print one status on the last stdout line, either plain text or JSON such as `{"status":"changed","summary":"Validation accuracy crossed 90%"}`. The Host continues on `running` without invoking a model. It sends one result and stops on `completed`, `failed` or `changed`. A nonzero exit, malformed output or a 15-second probe timeout records a check error. Optional `maxRuns` counts attempts including errors. Optional `timeoutMs` limits the total wait. Reaching either limit ends the watch with `timed_out`. Cancelling a watch leaves the experiment alone.
+
+Commands are persisted. Keep credentials out of commands and summaries. Use inspection-only commands, since a shell can perform any action its authorization permits. Local strings run with `/bin/sh -c` under full access. A local argv array such as `["python3","check.py"]` runs without a shell. Restricted access requires a reusable session or project grant for the local argv or SSH target. The Host rechecks the grant before each probe. Read-only advisors can use timers and dedicated checks.
+
+For dedicated checks, use `kind=file` with `path`, `kind=pid` with `pid`, or `kind=slurm` with `jobId`. These retain their existing cadence unless you supply `intervalMs`.
 
 ### Remote Slurm and watch delivery
 
@@ -102,4 +122,4 @@ For a remote job, both the Leader and a worker can register a watch like this.
 
 Use the SSH alias of a machine with access to the scheduler. Only the fixed `squeue` and `sacct` queries run there. A label alone never selects a host. SSH uses noninteractive authentication and strict host-key verification. With project-bound access, use a session or project SSH target grant. An optional `grantId` pins the grant. One-time and command-specific approvals cannot authorize repeated queries. The Host rechecks authority during monitoring.
 
-A registered watch has not necessarily reached its target. Check `watch_run` with `action=list` or open the Web clock to see probe failures, last checks and pending deliveries. A probe error does not establish that the job failed. The Web clock flags queued deliveries after one minute and missing probe updates after two minutes. A terminal draft pauses automatic wake while an interactive terminal is attached. A Web observer does not keep a detached editor draft blocking the mailbox.
+A registered watch has not necessarily reached its target. Check `watch_run` with `action=list` or open the Web clock to see probe failures, last checks and pending deliveries. A probe error does not establish that the job failed. The Web clock flags queued deliveries after one minute and missing probe updates two minutes after the expected check. A terminal draft pauses automatic wake while an interactive terminal is attached. A Web observer does not keep a detached editor draft blocking the mailbox.
