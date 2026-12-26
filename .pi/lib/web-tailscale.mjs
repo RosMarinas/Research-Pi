@@ -1,8 +1,10 @@
 import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const runFile = promisify(execFile);
-export async function inspectWebTailnet({ httpsPort = 8443, chooseAvailable = false, run = runFile } = {}) {
+export async function inspectWebTailnet({ httpsPort = 8443, localPort, chooseAvailable = false, run = runFile } = {}) {
 	const { stdout } = await run("tailscale", ["status", "--json"], { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 });
 	const state = JSON.parse(stdout);
 	if (state.BackendState !== "Running") throw new Error("Tailscale is not connected. Connect the existing account in the Tailscale app first.");
@@ -11,13 +13,28 @@ export async function inspectWebTailnet({ httpsPort = 8443, chooseAvailable = fa
 	const login = state.User?.[state.Self?.UserID]?.LoginName;
 	if (!login) throw new Error("The current Tailscale user identity could not be resolved");
 	if (!state.CertDomains?.includes(hostname)) throw new Error("HTTPS is not enabled for this device. Enable it in the existing tailnet before using --web-tailscale.");
-	const { stdout: serveOutput } = await run("tailscale", ["serve", "status", "--json"], { timeout: 10_000 });
-	const config = JSON.parse(serveOutput);
+	const readRoutes = async () => {
+		const { stdout } = await run("tailscale", ["serve", "status", "--json"], { timeout: 10_000 });
+		return JSON.parse(stdout);
+	};
+	let config = await readRoutes();
+	// Serve removes foreground routes asynchronously when its client disconnects.
+	// Wait only for the previous loopback target. Never remove or adopt a route.
+	const endpoint = hostname + ":" + httpsPort;
+	const target = "http://127.0.0.1:" + localPort;
+	const retiring = () => localPort > 0 && Object.values(config.Foreground ?? {}).some(
+		(entry) => entry.Web?.[endpoint]?.Handlers?.["/"]?.Proxy === target,
+	);
+	for (const delay of [100, 200, 400, 800]) {
+		if (!retiring()) break;
+		await sleep(delay);
+		config = await readRoutes();
+	}
 	const endpoints = [config, ...Object.values(config.Foreground ?? {})];
 	const occupied = (port) => endpoints.some((entry) => entry.TCP?.[String(port)] || entry.Web?.[hostname + ":" + port] || entry.AllowFunnel?.[hostname + ":" + port]);
 	if (chooseAvailable) while (httpsPort <= 65535 && occupied(httpsPort)) httpsPort++;
 	if (httpsPort > 65535 || occupied(httpsPort)) {
-		throw new Error("Tailscale port " + httpsPort + " already has a Serve/Funnel configuration. Choose --web-https-port; existing routes will not be changed.");
+		throw new Error("Tailscale port " + httpsPort + " already has a Serve/Funnel configuration. Check 'tailscale serve status' or use 'pi web start --tailscale --https-port <port>'. Existing routes were not changed.");
 	}
 	const selfIPs = state.Self?.TailscaleIPs ?? state.TailscaleIPs ?? [];
 	return { origin: "https://" + hostname + (httpsPort === 443 ? "" : ":" + httpsPort), login, httpsPort, selfIPs };
@@ -26,7 +43,13 @@ export async function inspectWebTailnet({ httpsPort = 8443, chooseAvailable = fa
 // Foreground Serve owns only this new endpoint and removes it on termination.
 // Never run login/up, switch accounts, reset Serve, or enable Funnel.
 export function startWebTailnet({ httpsPort, localPort, spawnProcess = spawn, onError = () => {} }) {
-	const child = spawnProcess("tailscale", ["serve", "--https=" + httpsPort, "http://127.0.0.1:" + localPort], { stdio: ["ignore", "pipe", "pipe"] });
+	// A forced Hub exit cannot run shutdown(). On Linux let the kernel terminate
+	// just this foreground Serve child, even when the Hub receives SIGKILL.
+	const guard = process.platform === "linux" && existsSync("/usr/bin/setpriv");
+	const args = ["serve", "--https=" + httpsPort, "http://127.0.0.1:" + localPort];
+	const child = spawnProcess(guard ? "/usr/bin/setpriv" : "tailscale",
+		guard ? ["--pdeathsig", "TERM", "--", "tailscale", ...args] : args,
+		{ stdio: ["ignore", "pipe", "pipe"] });
 	let output = "";
 	let stopping = false;
 	let readyResolve, readyReject;

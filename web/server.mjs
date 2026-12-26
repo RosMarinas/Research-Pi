@@ -147,6 +147,7 @@ if (serverConfig.tailscale) {
   }
   tailnet = await tailscaleLib.inspectWebTailnet({
     httpsPort: serverConfig.httpsPort,
+    localPort: serverConfig.port,
     chooseAvailable: serverConfig.autoHttpsPort,
   });
 }
@@ -1757,11 +1758,12 @@ function proxyPeerHttp({ req, res, targetOrigin, targetPath, search = "", token 
 async function shutdown(signalName) {
   if (closing) return;
   closing = true;
-  await companion.stopScheduler?.().catch(() => {});
-  await bridges.closeAll().catch(() => {});
-  if (tailnetServe) await tailnetServe.stop().catch(() => {});
+  // Release Serve and stop accepting requests before waiting for Host bridges.
+  // The CLI can force the Hub to exit after five seconds.
+  const serveClosed = tailnetServe?.stop();
+  const serverClosed = new Promise((resolveClose) => server.close(resolveClose));
   server.closeAllConnections?.();
-  await new Promise((resolveClose) => server.close(resolveClose));
+  await Promise.allSettled([serveClosed, serverClosed, companion.stopScheduler?.(), bridges.closeAll()]);
   await removeUiStateIfOwned(root, process.pid);
   if (signalName) process.exit(0);
 }
