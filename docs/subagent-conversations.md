@@ -88,6 +88,18 @@ Unsolicited private user discussion is still not forwarded automatically.
 
 ## Let a worker monitor its own experiment
 
-After launching a Slurm job, the worker can call `watch_run` with `{"action":"start","kind":"slurm","jobId":"8596","label":"training"}` and finish its current turn. The resident Host polls Slurm and sends the outcome back to the registering conversation. If the worker is busy, the result waits for its next turn. File, PID, and timer watches follow the same routing. Slurm commands, paths and PIDs are resolved on the supervisor Host. A worker can list its outstanding watches or cancel one by its watch ID.
+After launching a Slurm job, the worker can call `watch_run` with `{"action":"start","kind":"slurm","jobId":"8596","label":"training"}` and finish its current turn. The resident Host polls Slurm and sends the outcome back to the registering conversation. If the worker is busy, the result waits for its next turn. File, PID, and timer watches follow the same routing. Paths, PIDs and Slurm jobs without an explicit SSH target are checked on the supervisor Host. A worker can list its outstanding watches or cancel one by its watch ID.
 
 Pi and new Codex worker threads expose a function named `watch_run`. Codex retains the tool catalog it received when its thread started. Antigravity stream-json workers invoke the Host operation by returning a single JSON object, for example `{"watch_run":{"action":"start","kind":"file","path":"output/metrics.json","nonEmpty":true}}`. The Host returns the receipt to the same conversation. This adapter requires no workspace MCP configuration. Watches created by the Leader still deliver to the Leader.
+
+### Remote Slurm and watch delivery
+
+For a remote job, both the Leader and a worker can register a watch like this.
+
+```json
+{"action":"start","kind":"slurm","sshTarget":"cluster-login","jobId":"12674","label":"Check training metrics","timeoutMs":3600000}
+```
+
+Use the SSH alias of a machine with access to the scheduler. Only the fixed `squeue` and `sacct` queries run there. A label alone never selects a host. SSH uses noninteractive authentication and strict host-key verification. With project-bound access, use a session or project SSH target grant. An optional `grantId` pins the grant. One-time and command-specific approvals cannot authorize repeated queries. The Host rechecks authority during monitoring.
+
+A registered watch has not necessarily reached its target. Check `watch_run` with `action=list` or open the Web clock to see probe failures, last checks and pending deliveries. A probe error does not establish that the job failed. The Web clock flags queued deliveries after one minute and missing probe updates after two minutes. A terminal draft pauses automatic wake while an interactive terminal is attached. A Web observer does not keep a detached editor draft blocking the mailbox.

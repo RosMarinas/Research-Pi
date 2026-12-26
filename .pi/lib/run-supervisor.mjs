@@ -6,7 +6,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
 	isForbiddenCredentialRead,
+	inspectCapabilityAuthorization,
 	listCapabilityGrants,
+	normalizeSshTarget,
 	prepareCapabilityRequest,
 	resolveCapabilityContext,
 } from "./host-capabilities.mjs";
@@ -168,11 +170,11 @@ function parseBatchedSacctOutput(stdout, watchedIds) {
 	return byId;
 }
 
-async function defaultExec(command, args) {
+async function defaultExec(command, args, timeout = 5000) {
 	try {
 		const { stdout, stderr } = await execFile(command, args, {
 			encoding: "utf8",
-			timeout: 5000,
+			timeout,
 			maxBuffer: 1024 * 1024,
 		});
 		return { code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
@@ -181,7 +183,7 @@ async function defaultExec(command, args) {
 		return {
 			code: typeof error?.code === "number" ? error.code : 1,
 			stdout: String(error?.stdout ?? ""),
-			stderr: String(error?.stderr ?? error?.message ?? ""),
+			stderr: String(error?.stderr || (error?.killed ? "Slurm probe timed out" : error?.message) || ""),
 		};
 	}
 }
@@ -201,6 +203,7 @@ function publicWatch(watch) {
 		workstreamId: watch.workstreamId ?? null,
 		summary: watch.summary ?? null,
 		createdAt: watch.createdAt,
+		...(watch.lastCheckedAt ? { lastCheckedAt: watch.lastCheckedAt } : {}),
 		updatedAt: watch.updatedAt,
 		settledAt: watch.settledAt ?? null,
 		timeoutMs: watch.timeoutMs ?? null,
@@ -230,6 +233,7 @@ function publicWatch(watch) {
 		...(watch.kind === "slurm"
 			? {
 				jobId: watch.jobId,
+				...(watch.sshTarget ? { sshTarget: watch.sshTarget } : {}),
 				slurmState: watch.slurmState ?? null,
 			}
 			: {}),
@@ -238,11 +242,32 @@ function publicWatch(watch) {
 	};
 }
 
+// Once queued, a settled watch leaves watches.json. Its receipt in the
+// branch ledger is the authority until the recipient accepts delivery.
+export function pendingWatchDeliveries(snapshot, scope) {
+	const pending = [];
+	for (const message of snapshot?.messages ?? []) {
+		const meta = message.metadata;
+		if (message.status !== "queued" || message.from !== "run-supervisor" || !meta?.watchId) continue;
+		if (meta.workspaceKey ? meta.workspaceKey !== scope.workspaceKey : meta.cwd !== scope.workspaceRoot) continue;
+		pending.push({
+			id: message.id, kind: meta.kind, label: meta.label || meta.watchId, createdAt: message.queuedAt,
+			ownerActorId: message.to === "research-leader" ? undefined : message.to,
+			deliveryState: "queued", status: meta.status, sshTarget: meta.sshTarget,
+		});
+	}
+	return pending;
+}
+
 function serializePersistedWatch(watch) {
 	const record = publicWatch(watch);
 	if (watch.capabilitySessionId) record.capabilitySessionId = watch.capabilitySessionId;
 	if (watch.projectRoot) record.projectRoot = watch.projectRoot;
 	if (watch.ownerActorId) record.ownerFullAccess = watch.ownerFullAccess === true;
+	if (watch.sshTarget) {
+		record.sshFullAccess = watch.sshFullAccess === true;
+		if (watch.grantId) record.grantId = watch.grantId;
+	}
 	return record;
 }
 
@@ -474,6 +499,8 @@ function buildWatchRecord(spec, nowMs) {
 		throw new Error(`Unsupported watch kind: ${spec?.kind}. Expected file, pid, slurm, or timer.`);
 	}
 	const id = spec.id !== undefined ? normalizeWatchId(spec.id) : createWatchId();
+	if (spec.sshTarget != null && kind !== "slurm") throw new Error("sshTarget is only supported for Slurm watches");
+	if (spec.grantId && !spec.sshTarget) throw new Error("An SSH grant requires sshTarget");
 	const cwd = spec.cwd ? resolve(String(spec.cwd)) : null;
 	const resolvePath = (value) => {
 		const raw = String(value ?? "").trim();
@@ -526,6 +553,7 @@ function buildWatchRecord(spec, nowMs) {
 		researchTrackRef: spec.researchTrackRef ?? null,
 		capabilitySessionId: spec.capabilitySessionId ? String(spec.capabilitySessionId) : null,
 		lastError: spec.lastError ?? null,
+		lastCheckedAt: spec.lastCheckedAt ?? null,
 	};
 
 	if (kind === "timer") {
@@ -587,12 +615,19 @@ function buildWatchRecord(spec, nowMs) {
 	}
 
 	const jobId = String(spec.jobId ?? "").trim();
+	if (spec.sshTarget != null) {
+		normalizeSshTarget(spec.sshTarget);
+		if (!/^\d+(?:_\d+)?(?:\+\d+)?$/.test(jobId)) throw new Error("Remote Slurm requires a numeric job ID or array task ID");
+	}
 	if (!jobId || /\s/.test(jobId)) {
 		throw new Error(`slurm watch requires a valid non-empty jobId, got: ${spec.jobId}`);
 	}
 	return {
 		...base,
 		jobId,
+		sshTarget: spec.sshTarget?.trim(),
+		grantId: spec.grantId,
+		sshFullAccess: spec.sshFullAccess === true,
 		slurmState: spec.slurmState ?? null,
 		label: base.label || `slurm:${jobId}`,
 	};
@@ -612,6 +647,7 @@ export function createRunSupervisor(options = {}) {
 	const lockPath = join(stateRoot, "supervisor", "watches.lock");
 	const clock = options.now ?? (() => Date.now());
 	let onSettled = typeof options.onSettled === "function" ? options.onSettled : null;
+	let onWarning = options.onWarning;
 	const authorizePath = typeof options.authorizePath === "function"
 		? options.authorizePath
 		: (targetPath, watch) => authorizeWatchReadPath(targetPath, watch, {
@@ -625,6 +661,29 @@ export function createRunSupervisor(options = {}) {
 	const probeReadFile = probeOverrides.readFile ?? ((path) => readFile(path, "utf8"));
 	const probeKill = probeOverrides.kill ?? defaultKill;
 	const probeExec = probeOverrides.exec ?? defaultExec;
+	const env = options.env ?? process.env;
+	const authorizeSlurmTarget = async (watch) => {
+		if (watch.sshFullAccess && !watch.grantId && researchPiFullAccessEnabled(env)) return;
+		const ctx = await resolveCapabilityContext(watch.cwd, watch.capabilitySessionId, {
+			stateRoot: options.capabilityStateRoot ?? env.PI_RESEARCH_CAPABILITY_DIR ?? join(stateRoot, "capabilities"),
+		});
+		const { grant } = await inspectCapabilityAuthorization(ctx, {
+			kind: "ssh-target", target: watch.sshTarget, grantId: watch.grantId,
+		});
+		if (!grant || !["project", "session"].includes(grant.scope))
+			throw new Error(`A recurring Slurm probe needs an approved session or project SSH target: ${watch.sshTarget}`);
+	};
+	const slurmExec = async (watch, command, args) => {
+		if (!watch.sshTarget) return probeExec(command, args);
+		await authorizeSlurmTarget(watch);
+		const { destination, port } = normalizeSshTarget(watch.sshTarget);
+		// The remote shell sees only fixed probe arguments and validated numeric IDs.
+		const remote = [command, ...args].map(value => "'" + value + "'").join(" ");
+		return probeExec(env.PI_RESEARCH_SSH_BIN || "ssh", [
+			"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+			...(port ? ["-p", String(port)] : []), destination, remote,
+		], 15000);
+	};
 
 	const watches = new Map();
 	const registeredScopes = new Map();
@@ -942,17 +1001,18 @@ export function createRunSupervisor(options = {}) {
 		let squeueError = null;
 		let squeueUnavailable = false;
 		try {
-			const squeueRes = await probeExec("squeue", ["-h", "-j", uniqueJobIds.join(","), "-o", "%A %T"]);
+			const squeueRes = await slurmExec(slurmWatches[0], "squeue", ["-h", "-j", uniqueJobIds.join(","), "-o", slurmWatches[0].sshTarget ? "%i %T" : "%A %T"]);
 			squeueStates = parseBatchedSqueueOutput(squeueRes?.stdout, uniqueJobIds);
 			if (squeueRes?.code !== 0) {
 				const stderrText = String(squeueRes?.stderr ?? "").trim();
 				if (!/invalid job id/i.test(stderrText)) {
 					squeueError = new Error(stderrText || `squeue exited with code ${squeueRes?.code ?? 1}`);
+					if (slurmWatches[0].sshTarget && squeueRes?.code === 255) squeueUnavailable = true;
 				}
 			}
 		} catch (error) {
 			squeueError = error;
-			if (error?.code === "ENOENT") squeueUnavailable = true;
+			squeueUnavailable = true;
 		}
 
 		const missingJobIds = [];
@@ -968,7 +1028,7 @@ export function createRunSupervisor(options = {}) {
 		let sacctClean = false;
 		if (!squeueUnavailable && missingJobIds.length > 0) {
 			try {
-				const sacctRes = await probeExec("sacct", ["-n", "-P", "-X", "-j", missingJobIds.join(","), "-o", "JobIDRaw,State"]);
+				const sacctRes = await slurmExec(slurmWatches[0], "sacct", ["-n", "-P", "-X", "-j", missingJobIds.join(","), "-o", "JobIDRaw,State"]);
 				sacctStates = parseBatchedSacctOutput(sacctRes?.stdout, missingJobIds);
 				if (sacctRes?.code === 0) {
 					sacctClean = true;
@@ -1190,19 +1250,33 @@ export function createRunSupervisor(options = {}) {
 		const batchedSlurmWatches = typeof probeOverrides.slurm === "function"
 			? []
 			: liveActive.filter((watch) => watch.kind === "slurm" && nowForSlurm >= (watch.nextProbeAt ?? 0));
-		const slurmBatchResults = batchedSlurmWatches.length > 0
-			? await probeSlurmBatch(batchedSlurmWatches)
-			: new Map();
+		// The same job number can exist on different clusters. Never share an
+		// SSH request across capability contexts, even for the same destination.
+		const groups = new Map();
+		for (const w of batchedSlurmWatches) {
+			const key = w.sshTarget ? JSON.stringify([w.sshTarget, w.cwd, w.capabilitySessionId, w.grantId, w.sshFullAccess]) : "local";
+			if (!groups.has(key)) groups.set(key, []);
+			groups.get(key).push(w);
+		}
+		const slurmProbes = Promise.all([...groups.values()].map(probeSlurmBatch));
+		for (const watch of liveActive) {
+			if (watch.kind !== "timer" || disposed || watch.status !== "watching") continue;
+			const previousError = watch.lastError;
+			try {
+				const fired = await fireDueTimer(watch);
+				if (fired) newlySettled.push(fired);
+			} catch (error) {
+				if (!previousError) onWarning?.(publicWatch(watch), error.message);
+			}
+		}
+		const slurmBatchResults = new Map((await slurmProbes).flatMap(batch => [...batch]));
+		const changes = [];
 
 		for (const watch of liveActive) {
-			if (disposed || watch.status !== "watching") continue;
+			if (watch.kind === "timer" || disposed || watch.status !== "watching") continue;
 			let outcome = { settled: false };
+			const probed = watch.kind !== "slurm" || slurmBatchResults.has(watch.id) || typeof probeOverrides.slurm === "function";
 			try {
-				if (watch.kind === "timer") {
-					const fired = await fireDueTimer(watch);
-					if (fired) newlySettled.push(fired);
-					continue;
-				}
 				if (watch.kind === "slurm" && typeof probeOverrides.slurm !== "function") {
 					const batchEntry = slurmBatchResults.get(watch.id);
 					if (batchEntry?.error) throw batchEntry.error;
@@ -1211,24 +1285,31 @@ export function createRunSupervisor(options = {}) {
 					outcome = await evaluateWatch(watch);
 				}
 				if (disposed || watch.status !== "watching") continue;
-				if (watch.kind !== "slurm" || slurmBatchResults.has(watch.id) || typeof probeOverrides.slurm === "function") {
-					watch.lastError = outcome.authError ?? null;
-				}
+				if (probed) watch.lastError = outcome.authError ?? null;
 			} catch (error) {
 				if (disposed || watch.status !== "watching") continue;
-				watch.lastError = error instanceof Error ? error.message : String(error);
+				watch.lastError = error?.code === "ENOENT" && watch.kind === "slurm" && !watch.sshTarget
+					? "Local squeue not found. Set sshTarget for a remote Slurm cluster."
+					: String(error?.message ?? error).slice(0, 400);
 			}
 			const checkMs = clock();
 			watch.updatedAt = new Date(checkMs).toISOString();
+			if (probed) watch.lastCheckedAt = watch.updatedAt;
 
 			if (!outcome.settled && watch.deadlineMs !== null && checkMs >= watch.deadlineMs) {
 				outcome = {
 					settled: true,
 					status: "timed_out",
-					summary: `${watch.label} timed out after ${watch.timeoutMs}ms.`,
+					summary: `${watch.label} timed out after ${watch.timeoutMs}ms.` + (watch.lastError ? " Last probe failed: " + watch.lastError : ""),
 				};
 			}
 
+			if (!outcome.settled && probed) {
+				const disk = persisted.get(watch.id);
+				if (!disk.lastCheckedAt || (disk.lastError ?? null) !== watch.lastError ||
+					disk.slurmState !== watch.slurmState || checkMs - Date.parse(disk.lastCheckedAt) >= 60_000)
+					changes.push(watch);
+			}
 			if (outcome.settled) {
 				if (disposed || watch.status !== "watching") continue;
 				const settledIso = new Date(checkMs).toISOString();
@@ -1244,6 +1325,7 @@ export function createRunSupervisor(options = {}) {
 					watch.status = outcome.status;
 					watch.settledAt = settledIso;
 					watch.summary = outcome.summary;
+					watch.lastError = null;
 					watch.deliveryState = "pending";
 					merged.set(watch.id, serializePersistedWatch(watch));
 					await writePersistedMap(merged);
@@ -1254,6 +1336,23 @@ export function createRunSupervisor(options = {}) {
 				}
 			}
 		}
+
+		// Publish probe transitions and a bounded heartbeat for other readers.
+		// Patch only live disk records so a concurrent cancel cannot be undone.
+		const warnings = [];
+		if (changes.length) await withPersistedWatchesLock(async merged => {
+			let changed = false;
+			for (const watch of changes) {
+				const disk = merged.get(watch.id);
+				if (disk?.status !== "watching" || disk.lastCheckedAt >= watch.lastCheckedAt) continue;
+				if (watch.lastError && !disk.lastError) warnings.push(publicWatch(watch));
+				Object.assign(disk, { lastCheckedAt: watch.lastCheckedAt, updatedAt: watch.updatedAt, lastError: watch.lastError });
+				if (watch.kind === "slurm") disk.slurmState = watch.slurmState;
+				changed = true;
+			}
+			if (changed) await writePersistedMap(merged);
+		});
+		for (const watch of warnings) onWarning?.(watch, watch.lastError);
 
 		const pendingDelivery = [...watches.values()].filter(
 			(watch) =>
@@ -1312,6 +1411,7 @@ export function createRunSupervisor(options = {}) {
 				});
 			} catch (error) {
 				watch.deliveryState = "pending";
+				const previouslyFailed = Boolean(watch.lastError);
 				watch.lastError = error instanceof Error ? error.message : String(error);
 				watch.updatedAt = new Date(clock()).toISOString();
 				await withPersistedWatchesLock(async (merged) => {
@@ -1320,6 +1420,7 @@ export function createRunSupervisor(options = {}) {
 						await writePersistedMap(merged);
 					}
 				});
+				if (!previouslyFailed) onWarning?.(publicWatch(watch), "Delivery failed: " + watch.lastError);
 			}
 		}
 
@@ -1347,6 +1448,10 @@ export function createRunSupervisor(options = {}) {
 	const start = async (spec) => {
 		if (disposed) throw new Error("Run supervisor has been disposed");
 		const watch = buildWatchRecord(spec, clock());
+		if (watch.sshTarget) {
+			watch.sshFullAccess = watch.ownerFullAccess !== false && researchPiFullAccessEnabled(env);
+			await authorizeSlurmTarget(watch);
+		}
 		if (watches.has(watch.id)) {
 			throw new Error(`Watch ${watch.id} already exists`);
 		}
@@ -1582,6 +1687,7 @@ export function createRunSupervisor(options = {}) {
 		setOnSettled(handler) {
 			onSettled = typeof handler === "function" ? handler : null;
 		},
+		setOnWarning(handler) { onWarning = handler; },
 	};
 
 	return api;
@@ -1595,6 +1701,7 @@ export function getRunSupervisor(options = {}) {
 		supervisors.set(stateRoot, supervisor);
 	} else if (typeof options.onSettled === "function") {
 		supervisor.setOnSettled(options.onSettled);
+		supervisor.setOnWarning(options.onWarning);
 	}
 	return supervisor;
 }

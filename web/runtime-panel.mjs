@@ -4,19 +4,24 @@ import { open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createGunzip } from "node:zlib";
 import { classifyLeaderMessage, planLeaderMailboxBatch } from "../.pi/lib/runtime-mailbox-delivery.mjs";
+import { pendingWatchDeliveries } from "../.pi/lib/run-supervisor.mjs";
 
 // The supervisor file is shared by all projects and also contains private probe
 // settings. Only send the current worktree's active schedules and display fields.
-export function activeWatches(watches, scope, cwd) {
+export function activeWatches(watches, scope, cwd, snapshot) {
   const due = w => w.at || w.deadlineAt ? Date.parse(w.at || w.deadlineAt) : Infinity;
   return watches.filter(w =>
-    w.status === "watching" &&
+    (w.status === "watching" || w.deliveryState === "pending") &&
     (!w.projectKey || w.projectKey === scope.projectKey) &&
     (w.branchId ?? null) === (scope.branchId ?? null) &&
     (w.workspaceKey ? w.workspaceKey === scope.workspaceKey : w.cwd === cwd)
-  ).map(({ kind, label, ownerActorId, createdAt, at, everyMs, deadlineAt }) => ({
-    kind, label, ownerActorId, createdAt, at, everyMs, deadlineAt,
-  })).sort((a, b) => due(a) - due(b) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  ).map(w => ({
+    kind: w.kind, label: w.label, ownerActorId: w.ownerActorId, createdAt: w.createdAt,
+    at: w.at, everyMs: w.everyMs, deadlineAt: w.deadlineAt, deliveryState: w.deliveryState,
+    lastCheckedAt: w.lastCheckedAt, lastError: w.lastError?.slice(0, 400), settledAt: w.settledAt,
+    sshTarget: w.sshTarget, jobId: w.jobId, slurmState: w.slurmState,
+  })).concat(pendingWatchDeliveries(snapshot, scope))
+    .sort((a, b) => due(a) - due(b) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }
 
 // Project ledgers can contain several worktrees. Use the same Actor ownership

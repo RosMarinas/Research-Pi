@@ -907,29 +907,7 @@ export function mountConversation(
   starters.hidden = true;
   feed.before(starters);
   function leaderRows(s, fromToolEvent = false) {
-    const rows = messages(s.entries, s.idle === false),
-      seen = new Set();
-    for (const row of rows) {
-      if (!row.toolCallId) continue;
-      seen.add(row.toolCallId);
-      const live = liveTools.get(row.toolCallId);
-      if (!live) continue;
-      if (row.phase === "completed" || row.phase === "failed") {
-        row.durationMs ??= live.durationMs;
-        live.committed = true;
-      } else
-        Object.assign(row, {
-          phase: live.phase,
-          isError: live.isError,
-          durationMs: live.durationMs,
-          started: live.started,
-        });
-    }
-    for (const [id, row] of liveTools)
-      if (!seen.has(id) && !row.committed && (fromToolEvent || !s.idle))
-        rows.push(row);
-      else if (!seen.has(id) && !fromToolEvent && s.idle) liveTools.delete(id);
-    return rows;
+    return messages(s.entries, s.idle === false, liveTools, fromToolEvent);
   }
   function render(rows, prepending = false) {
     lastReply = rows.findLast(r => r.kind === "assistant" && r.text)?.text || "";
@@ -985,7 +963,9 @@ export function mountConversation(
       if (next.has(identity)) identity += ":" + start;
       const replacesPreview = m.kind === "assistant" && Number.isFinite(m.timestamp) &&
         m.timestamp === streamView.messageTimestamp;
-      if (!isActivity(m) && !m.event?.receipt) {
+      const errorOnly = m.kind === "error" || (m.error && !m.text?.trim());
+      const countsAsMessage = !isActivity(m) && !m.event?.receipt && !errorOnly;
+      if (countsAsMessage) {
         messageIds.add(identity);
         if (!prepending && !following && !previousMessages.has(identity) &&
             !(replacesPreview && streamView.revision === readRevision)) unread++;
@@ -1009,9 +989,9 @@ export function mountConversation(
         releaseImages(old.node);
         old.node.remove();
       }
-      if (!prepending && !old && rendered.size && start >= renderedCount && !replacesPreview)
+      if (countsAsMessage && !prepending && !old && rendered.size && start >= renderedCount && !replacesPreview)
         node.classList.add("new-message");
-      next.set(identity, { version, node });
+      next.set(identity, { version, node, timestamp: m.timestamp ?? m.started });
     }
     for (const [id, old] of rendered)
       if (!next.has(id)) {
@@ -1021,7 +1001,12 @@ export function mountConversation(
       }
     // Remove expired rows first so a sliding window leaves surviving nodes mounted.
     let cursor = feed.firstElementChild;
-    for (const { node } of next.values()) {
+    for (const { node, timestamp } of next.values()) {
+      // A steer can be committed while an earlier assistant block is still streaming.
+      // Leave that preview before the newer entry until its own message commits.
+      if (cursor?.id === "stream" && Number.isFinite(streamView.messageTimestamp) &&
+          (typeof timestamp === "number" ? timestamp : Date.parse(timestamp)) > streamView.messageTimestamp)
+        cursor = cursor.nextElementSibling;
       if (node !== cursor) feed.insertBefore(node, cursor);
       cursor = node.nextElementSibling;
     }

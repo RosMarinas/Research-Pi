@@ -20,6 +20,8 @@ export const watchRunParameters = Type.Object({
 	exitCodeFile: Type.Optional(Type.String({ maxLength: 1000, description: "Optional exit code file for kind='pid'" })),
 	successFile: Type.Optional(Type.String({ maxLength: 1000, description: "Optional success marker file for kind='pid'" })),
 	jobId: Type.Optional(Type.String({ maxLength: 120, description: "Slurm job ID for kind='slurm'" })),
+	sshTarget: Type.Optional(Type.String({ minLength: 1, maxLength: 255, description: "Slurm only: [user@]host[:port] where squeue and sacct run. Omit only for local Slurm. The label never selects a host." })),
+	grantId: Type.Optional(Type.String({ description: "Optional existing session or project SSH target grant for sshTarget" })),
 	status: Type.Optional(Type.Union([
 		Type.Literal("all"),
 		Type.Literal("watching"),
@@ -33,7 +35,7 @@ export const watchRunParameters = Type.Object({
 
 export const actorWatchTool = {
 	type: "function", name: "watch_run",
-	description: "Monitor a file, PID or Slurm job, or schedule a timer. The Host sends the result to this same conversation after the active turn. Use start, list or cancel for your own watches; finish the current turn instead of polling.",
+	description: "Monitor a file, PID or Slurm job, or schedule a timer. For remote Slurm set sshTarget explicitly. The Host sends the result to this same conversation after the active turn. Use start, list or cancel for your own watches; finish the current turn instead of polling.",
 	inputSchema: watchRunParameters,
 };
 

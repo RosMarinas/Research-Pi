@@ -38,7 +38,7 @@ export function toolArgs(args, tool = "") {
       if (Number.isFinite(args[k])) out[k] = args[k];
   }
   if (["subagent","pi_subagent","analysis_send_to_leader","research_analysis_send","message_leader","research_discussion","consult_research_pi"].includes(tool))
-    for (const key of ["mission","message","body","response","resultSection","audience"])
+    for (const key of ["mission","followUp","message","body","response","resultSection","audience"])
       if (typeof args[key] === "string") out[key] = args[key];
   return out;
 }
@@ -116,10 +116,10 @@ export function activityInfo(row) {
     object = args.query;
   } else if (/subagent|actor[._]|discussion/.test(tool)) {
     const action = args.action;
-    verb = {start: "Start agent", status: "Status check", result: "Result lookup"}[action] || "Called subagent";
+    verb = {start: "Start agent", resume: "Follow-up", status: "Status check", result: "Result lookup"}[action] || "Called subagent";
     unit = "time";
     const mission = args.mission || (action === "status" && row.text?.match(/^Mission: (.+)$/m)?.[1]?.replace(/\.$/, ""));
-    object = mission || args.agent || args.actorId || args.jobId || args.role || args.task;
+    object = mission || args.agent || args.actorId || (action === "resume" && args.followUp) || args.jobId || args.role || args.task;
   } else if (tool === "record_experiment") {
     verb = "Recorded experiment";
     unit = "time";
@@ -207,12 +207,16 @@ export function activitySummary(rows) {
     g.count++;
     groups.set(verb, g);
   }
-  const label = [...groups]
+  // Keep the continuation count visible even in a long, elided tool batch.
+  const followUps = groups.get("Follow-up")?.count;
+  groups.delete("Follow-up");
+  const labels = [...groups]
     .map(([verb, { count, unit }]) => {
       if (unit === "time" && ["Start agent", "Status check", "Result lookup"].includes(verb)) return verb + " × " + count;
       return verb + " " + count + " " + unit + (count === 1 ? "" : unit === "watch" ? "es" : "s");
-    })
-    .join(", ");
+    });
+  if (followUps) labels.unshift(followUps + (followUps === 1 ? " follow-up" : " follow-ups"));
+  const label = labels.join(", ");
   if (running) return { label, phase: "running", running };
   if (tools && failed === tools)
     return { label: tools === 1 ? "1 tool call" : tools + " tool calls", phase: "failed", failure: firstFailure };
