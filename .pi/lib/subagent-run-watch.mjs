@@ -5,14 +5,20 @@ import { createRunSupervisor } from "./run-supervisor.mjs";
 
 export const watchRunParameters = Type.Object({
 	action: Type.Union([Type.Literal("start"), Type.Literal("list"), Type.Literal("cancel")]),
-	kind: Type.Optional(Type.Union([Type.Literal("file"), Type.Literal("pid"), Type.Literal("slurm"), Type.Literal("timer")])),
+	kind: Type.Optional(Type.Union([Type.Literal("timer"), Type.Literal("command"), Type.Literal("file"), Type.Literal("pid"), Type.Literal("slurm")], { description: "Start defaults to timer" })),
 	id: Type.Optional(Type.String({ maxLength: 120, description: "Watch ID for cancel" })),
-	label: Type.Optional(Type.String({ maxLength: 200 })),
+	label: Type.Optional(Type.String({ maxLength: 200, description: "Required timer task or optional watch name" })),
 	afterMs: Type.Optional(Type.Integer({ minimum: 1, description: "Delay before the first timer firing in milliseconds" })),
-	at: Type.Optional(Type.String({ description: "First firing as an ISO timestamp with a time zone, e.g. 2026-11-29T09:00:00+09:00" })),
+	at: Type.Optional(Type.String({ description: "First firing, ISO timestamp with zone" })),
 	everyMs: Type.Optional(Type.Integer({ minimum: 1, description: "Repeat interval in milliseconds; defaults the first firing to one interval from now" })),
 	workstreamId: Type.Optional(Type.String({ maxLength: 120 })),
-	timeoutMs: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
+	timeoutMs: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "Overall probe deadline in ms" })),
+	intervalMs: Type.Optional(Type.Integer({ minimum: 1, description: "Probe interval, required for command. Timers use everyMs." })),
+	maxRuns: Type.Optional(Type.Integer({ minimum: 1, description: "Command attempt limit" })),
+	command: Type.Optional(Type.Union([
+		Type.String({ minLength: 1, maxLength: 32768 }),
+		Type.Array(Type.String({ maxLength: 4096 }), { minItems: 1, maxItems: 128 }),
+	], { description: 'Read-only probe (15s). SSH or full-access shell string, or local argv. Exit 0 and print running, completed, failed or changed, optionally as {"status":"running","summary":"..."}.' })),
 	path: Type.Optional(Type.String({ maxLength: 1000, description: "File path for kind='file'" })),
 	nonEmpty: Type.Optional(Type.Boolean({ description: "Wait for non-empty file for kind='file'" })),
 	matchPattern: Type.Optional(Type.String({ maxLength: 500, description: "Regex pattern for kind='file'" })),
@@ -20,12 +26,13 @@ export const watchRunParameters = Type.Object({
 	exitCodeFile: Type.Optional(Type.String({ maxLength: 1000, description: "Optional exit code file for kind='pid'" })),
 	successFile: Type.Optional(Type.String({ maxLength: 1000, description: "Optional success marker file for kind='pid'" })),
 	jobId: Type.Optional(Type.String({ maxLength: 120, description: "Slurm job ID for kind='slurm'" })),
-	sshTarget: Type.Optional(Type.String({ minLength: 1, maxLength: 255, description: "Slurm only: [user@]host[:port] where squeue and sacct run. Omit only for local Slurm. The label never selects a host." })),
-	grantId: Type.Optional(Type.String({ description: "Optional existing session or project SSH target grant for sshTarget" })),
+	sshTarget: Type.Optional(Type.String({ minLength: 1, maxLength: 255, description: "Remote command or Slurm: [user@]host[:port]. Defaults to local." })),
+	grantId: Type.Optional(Type.String({ description: "Session or project SSH target or local command grant" })),
 	status: Type.Optional(Type.Union([
 		Type.Literal("all"),
 		Type.Literal("watching"),
 		Type.Literal("completed"),
+		Type.Literal("changed"),
 		Type.Literal("failed"),
 		Type.Literal("timed_out"),
 		Type.Literal("cancelled"),
@@ -35,7 +42,7 @@ export const watchRunParameters = Type.Object({
 
 export const actorWatchTool = {
 	type: "function", name: "watch_run",
-	description: "Monitor a file, PID or Slurm job, or schedule a timer. For remote Slurm set sshTarget explicitly. The Host sends the result to this same conversation after the active turn. Use start, list or cancel for your own watches; finish the current turn instead of polling.",
+	description: "Start, list or cancel your watches. Choose the method and cadence. A timer wakes this conversation by default. Finish the turn while waiting.",
 	inputSchema: watchRunParameters,
 };
 
@@ -54,10 +61,12 @@ export async function executeActorWatch(stateRoot, owner, params) {
 	const supervisor = createRunSupervisor({ stateRoot, registrationOnly: true });
 	try {
 		if (params.action === "start") {
+			const advisor = owner.role === "advisor" || owner.mode === "advisor";
+			if (advisor && params.kind === "command") throw Error("Read-only advisors can use timers or dedicated probes");
 			const watch = await supervisor.start({
 				...params, id: undefined, ownerActorId: actorId, ownerJobId, cwd, projectRoot: cwd,
 				ownerThreadId: owner.threadId ?? null,
-				ownerFullAccess: owner.role !== "advisor" && owner.fullAccess === true,
+				ownerFullAccess: !advisor && owner.fullAccess === true,
 				projectKey, branchId, workspaceKey, workstreamId,
 				runtimeRoot: owner.runtimeRoot ?? process.env.RESEARCH_PI_RUNTIME_DIR ?? join(stateRoot, "runtime", "projects"),
 				researchTrackRef: owner.researchTrackRef ?? "project:initial",

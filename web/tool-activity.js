@@ -33,8 +33,10 @@ export function toolArgs(args, tool = "") {
     if (Array.isArray(args.artifacts)) out.artifacts = args.artifacts.filter(x => typeof x === "string");
   }
   if (tool === "watch_run") {
+    delete out.command;
+    if (args.action === "start" && !args.kind) out.kind = "timer";
     if (typeof args.at === "string") out.at = args.at;
-    for (const k of ["afterMs", "everyMs", "timeoutMs"])
+    for (const k of ["afterMs", "everyMs", "intervalMs", "timeoutMs"])
       if (Number.isFinite(args[k])) out[k] = args[k];
   }
   if (["subagent","pi_subagent","analysis_send_to_leader","research_analysis_send","message_leader","research_discussion","consult_research_pi"].includes(tool))
@@ -157,10 +159,10 @@ export function activityInfo(row) {
   }
   const extra = [];
   if (tool === "watch_run" && args.action === "start" && !row.isError) {
-    const { at, deadlineAt, everyMs } = row.watch ?? args;
+    const { at, deadlineAt, everyMs, intervalMs } = row.watch ?? args;
     if (at) extra.push((everyMs ? "First " : "At ") + watchClock(at));
     else if (args.afterMs) extra.push("After " + watchInterval(args.afterMs));
-    if (everyMs) extra.push("Every " + watchInterval(everyMs));
+    if (everyMs || intervalMs) extra.push("Every " + watchInterval(everyMs || intervalMs));
     if (deadlineAt) extra.push("Timeout " + watchClock(deadlineAt));
     else if (args.timeoutMs) extra.push("Timeout " + watchInterval(args.timeoutMs));
   }
@@ -228,8 +230,8 @@ export function activitySummary(rows) {
 // Keep only the fields the card uses; a result can contain a full job snapshot.
 export function researchReceipt(tool, details) {
   if (tool === "watch_run" && details?.watch) {
-    const { label, at, deadlineAt, everyMs } = details.watch;
-    return { watch: { label, at, deadlineAt, everyMs } };
+    const { label, at, deadlineAt, everyMs, intervalMs } = details.watch;
+    return { watch: { label, at, deadlineAt, everyMs, intervalMs } };
   }
   const messageId = details?.messageId || details?.message?.id;
   if (!["subagent", "pi_subagent"].includes(tool) || !details)

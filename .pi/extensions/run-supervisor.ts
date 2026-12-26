@@ -22,10 +22,10 @@ function formatSettledMessageBody(watch: any): string {
 		return `SCHEDULED TASK\nWatch: ${watch.id}\nScheduled for: ${watch.at}\nSummary: ${watch.label}`;
 	}
 	const lines = [
-		"EXTERNAL RUN SETTLED",
+		watch.kind === "command" ? "COMMAND WATCH SETTLED" : "EXTERNAL RUN SETTLED",
 		`Watch: ${watch.id} (${watch.kind})`,
 		`Label: ${watch.label}`,
-		watch.sshTarget ? `Slurm host: ${watch.sshTarget}` : null,
+		watch.sshTarget ? `Probe host: ${watch.sshTarget}` : null,
 		`Status: ${watch.status}`,
 		watch.workstreamId ? `Workstream: ${watch.workstreamId}` : null,
 		`Summary: ${watch.summary ?? `${watch.label} settled as ${watch.status}.`}`,
@@ -73,10 +73,12 @@ function formatWatchSummaryLine(watch: any): string {
 	let target;
 	switch (watch.kind) {
 		case "timer": target = `at=${watch.at}${watch.everyMs ? ` every=${watch.everyMs}ms` : ""}`; break;
+		case "command": target = `host=${watch.sshTarget || "local"} checks=${watch.runs}${watch.maxRuns ? "/" + watch.maxRuns : ""}`; break;
 		case "file": target = watch.path; break;
 		case "pid": target = `pid=${watch.pid}`; break;
 		default: target = `slurm=${watch.jobId} host=${watch.sshTarget || "local"}${watch.slurmState ? ` (${watch.slurmState})` : ""}`;
 	}
+	if (watch.intervalMs) target += ` every=${watch.intervalMs}ms${watch.nextCheckAt ? " next=" + watch.nextCheckAt : ""}`;
 	const workstream = watch.workstreamId ? ` workstream=${watch.workstreamId}` : "";
 	const summary = watch.summary ? ` — ${watch.summary}` : "";
 	const status = watch.deliveryState === "pending" ? (watch.lastError ? "delivery failed" : "pending delivery")
@@ -135,15 +137,9 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "watch_run",
 		label: "Watch Run or Schedule Task",
-		description:
-			"Monitor a file, PID, or Slurm job, or schedule a task for the Leader by time. The Host delivers due tasks to the workstream mailbox.",
-		promptSnippet: "Start, list, or cancel external watches and scheduled tasks",
-		promptGuidelines: [
-			"Use watch_run instead of sleeping or polling in bash for Slurm jobs, PIDs, or output files.",
-			"For remote Slurm always set sshTarget to the cluster login alias. Omitting it runs locally. A label does not route probes. Check list for probe errors and undelivered notifications.",
-			"For reminders and scheduled tasks, use kind=timer with the task in label. Set afterMs for a delay, at for a timestamp, or everyMs for a fixed interval. Missed intervals produce one catch-up when the Host resumes.",
-			"start and cancel require the attached Leader Session; list is read-only and allowed from Analysis Sessions too.",
-		],
+		description: "Start, list or cancel watches. A timer wakes the Leader by default. Analysis can only list.",
+		promptSnippet: "Schedule a wake-up or monitor a condition",
+		promptGuidelines: ["Choose the watch method and cadence for the task. Finish the turn while waiting."],
 		parameters: watchRunParameters,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -223,7 +219,6 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 				};
 			}
 
-			if (!params.kind) throw new Error("watch_run action='start' requires kind ('file' | 'pid' | 'slurm' | 'timer')");
 			const targetCwd = runtime.workspaceRoot ?? ctx.cwd;
 			const capabilitySessionId = process.env.RESEARCH_PI_CAPABILITY_SESSION_ID ?? sessionId;
 
@@ -245,6 +240,9 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 				everyMs: params.everyMs,
 				workstreamId,
 				timeoutMs: params.timeoutMs,
+				command: params.command,
+				intervalMs: params.intervalMs,
+				maxRuns: params.maxRuns,
 				path: params.path,
 				nonEmpty: params.nonEmpty,
 				matchPattern: params.matchPattern,
@@ -264,7 +262,7 @@ export default function runSupervisorExtension(pi: ExtensionAPI) {
 				capabilitySessionId,
 			});
 			return {
-				content: [{ type: "text", text: ["timer","slurm"].includes(watch.kind) ? formatWatchSummaryLine(watch) : `Started watch ${watch.id} (${watch.kind}: ${watch.label}).` }],
+				content: [{ type: "text", text: ["timer","slurm","command"].includes(watch.kind) ? formatWatchSummaryLine(watch) : `Started watch ${watch.id} (${watch.kind}: ${watch.label}).` }],
 				details: { action: "start", watch },
 			};
 		},
