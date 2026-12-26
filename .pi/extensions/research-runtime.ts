@@ -50,6 +50,7 @@ import {
 import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
 import { CODEX_ANALYSIS_HANDOFF_MAX_CHARS, normalizeCodexAnalysisHandoff } from "../lib/research-analysis-bridge.mjs";
 import { runtimeCompactionReserved } from "../lib/runtime-compaction-gate.mjs";
+import { webTree } from "../lib/web-tree.mjs";
 import { createRuntimeMailboxWatcher } from "../lib/runtime-mailbox-watch.mjs";
 import { deriveLeaderAttachmentReason, planLeaderMailboxBatch } from "../lib/runtime-mailbox-delivery.mjs";
 import { projectResearchContextMessages } from "../lib/research-context.mjs";
@@ -154,6 +155,9 @@ function ctxHasPendingMessages(ctx: ExtensionContext): boolean {
 }
 
 function editorHasDraft(ctx: ExtensionContext): boolean {
+	// A resident editor can retain text after the last TUI detaches. The Web
+	// bridge is only an observer and has its own composer. Never erase either.
+	if (webTree()?.hasInteractiveTerminal?.() === false) return false;
 	return Boolean(ctx.hasUI && typeof ctx.ui?.getEditorText === "function" && ctx.ui.getEditorText()?.trim());
 }
 const UI_DENSITY = process.env.RESEARCH_PI_UI_DENSITY === "compact" ? "compact" : "balanced";
@@ -1877,13 +1881,20 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					ctx,
 				});
 			}
-			await deliverLeaderMailbox(activeRuntime, ctx, {
-				snapshot,
-				triggerTurn: false,
-				deferWhenBusy: true,
-				wakeOnly: false,
-				framingMode: "background",
-			});
+			// Startup background injection marks a receipt delivered without a
+			// model turn. Leave queued watch results for the first idle scan.
+			const scheduledWake = snapshot.messages.some(message => message.status === "queued" &&
+				message.to === RESEARCH_LEADER_ACTOR_ID && message.from === "run-supervisor" &&
+				message.type === "result" && message.metadata?.watchId);
+			if (!scheduledWake) {
+				await deliverLeaderMailbox(activeRuntime, ctx, {
+					snapshot,
+					triggerTurn: false,
+					deferWhenBusy: true,
+					wakeOnly: false,
+					framingMode: "background",
+				});
+			}
 		} else {
 			await emitLeaderAttachmentChanged({
 				type: "detached",

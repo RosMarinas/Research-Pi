@@ -135,7 +135,7 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
   mode.showExtensionEditor = (...args) => { const pending = showEditor(...args), view = mode.extensionEditor; if (view) view.handleOpenExternalEditor = () => externalEdit(view.editor, view.externalEditorCommand); return pending; };
   await chmod(terminalSocket,0o600);
   configureMode({ mode, terminal, navigate: target => desktop.broadcast({ type: "navigate", target }) });
-  const releaseWebTree = bindWebTree(runtime, mode);
+  const releaseWebTree = bindWebTree(runtime, mode, () => Boolean(desktop.activeClient()));
   const ready = mode.init();
   await ready;
   // Original input/command loop: no replicated slash parser or substitute editor.

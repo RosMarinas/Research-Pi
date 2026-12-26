@@ -5,7 +5,7 @@ import {webControls} from "./web-controls.mjs";
 const slot = Symbol.for("research-pi.web-tree");
 export const webTree = () => globalThis[slot];
 
-export function bindWebTree(runtime, mode) {
+export function bindWebTree(runtime, mode, hasInteractiveTerminal) {
   const operations = new Map();
   let running;
   function lookup(sessionId, id) {
@@ -16,6 +16,7 @@ export function bindWebTree(runtime, mode) {
   const workflow = createWebWorkflow(runtime,mode);
   const tree = {
     workflow,
+    hasInteractiveTerminal,
     prompt(text, options, onError) {
       const session = runtime.session;
       return new Promise((resolve, reject) => {

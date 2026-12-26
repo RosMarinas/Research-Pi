@@ -1009,7 +1009,7 @@ const server = http.createServer(async (req, res) => {
                   : w.cwd === tree.cwd),
             )
             .map((w) => ({
-              status: w.slurmState || w.status,
+              status: w.lastError ? "probe failed" : w.slurmState || w.status,
               updatedAt: w.updatedAt,
             }))
             .at(-1) || null,
@@ -1088,7 +1088,7 @@ const server = http.createServer(async (req, res) => {
       const mailbox = runtimeMailboxState(snapshot, runtimeApi);
       return output(200, {
         rows,
-        watches: activeWatches(await readWatches(), scope, tree.cwd),
+        watches: activeWatches(await readWatches(), scope, tree.cwd, snapshot),
         ...mailbox,
       });
     }

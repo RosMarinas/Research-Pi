@@ -312,6 +312,10 @@ export function createFeedRenderer({
       .join(" · ");
     detail.append(summary);
     fillOnOpen(detail, keepOpen(detail, info.phase, expanded), () => {
+      if (row.args?.action === "resume" && row.args.followUp) {
+        if (row.args.jobId) detail.append(el("small", "tool-meta", row.args.jobId));
+        detail.append(el("pre", "body tool-output", row.args.followUp));
+      }
       const command = row.command || row.args?.command;
       if (command)
         detail.append(el("code", "tool-command", "$ " + command));
@@ -609,7 +613,8 @@ export function createFeedRenderer({
           ),
         );
       }
-      fillOnOpen(box, keepOpen(box, m.phase, expanded), () => {
+      box.toggleAttribute("data-running", m.phase === "running");
+      fillOnOpen(box, expanded.has(box.id), () => {
         const body = el("div", "body rich event-detail"), project = getProject();
         body.dataset.key = key;
         body.append(messageText(card.body || card.summary, {root, projectId:project.id, cwd:project.cwd}, false));
