@@ -844,7 +844,7 @@ export function createSubagentSessionManager(options = {}) {
 		if (resumeMessage) await beginTurn(job, task, resumeMessage.from, resumeMessage.id, false);
 		else await beginTurn(job, `${buildWorkerPrompt(job)}
 
-Research Pi Host tool: watch_run monitors a file, pid, slurm job or timer and returns the eventual result to this conversation. Invoke the tool by returning exactly one JSON object as your entire response, for example {"watch_run":{"action":"start","kind":"slurm","jobId":"12345","label":"training"}}. For a file use path and optional matchPattern/nonEmpty; for a pid use pid; for a timer use afterMs, at or everyMs. Use {"watch_run":{"action":"list"}} or {"watch_run":{"action":"cancel","id":"watch-..."}} for your own watches. The Host will give you a tool receipt in this conversation; finish your current turn when waiting for a watch. Only emit this envelope when you intend to call the tool.
+Research Pi Host tool: watch_run monitors a file, pid, slurm job or timer and returns the eventual result to this conversation. Invoke the tool by returning exactly one JSON object as your entire response, for example {"watch_run":{"action":"start","kind":"slurm","jobId":"12345","label":"training"}}. For remote Slurm, add sshTarget with the approved SSH alias. Without sshTarget the check runs locally. For a file use path and optional matchPattern/nonEmpty; for a pid use pid; for a timer use afterMs, at or everyMs. Use {"watch_run":{"action":"list"}} or {"watch_run":{"action":"cancel","id":"watch-..."}} for your own watches. The Host will give you a tool receipt in this conversation; finish your current turn when waiting for a watch. Only emit this envelope when you intend to call the tool.
 
 Task: ${task}`);
 	};

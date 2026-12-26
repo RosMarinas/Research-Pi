@@ -65,9 +65,9 @@ function toolEvent(row, actor) {
   }
   if (name !== "subagent" && name !== "pi_subagent") return;
   const target = a.mission || a.agent || row.eventActor || a.actorId || a.role || a.jobId;
-  if (["start","resume"].includes(a.action)) return event("dispatch", route(actor, target), [a.task, row.eventResult ? null : text].filter(Boolean).join("\n\n"), a.task || a.mission || text);
+  if (a.action === "start") return event("dispatch", route(actor, target), [a.task, row.eventResult ? null : text].filter(Boolean).join("\n\n"), a.task || a.mission || text);
   if (["respond","steer","send"].includes(a.action)) return event("message", route(actor, target), a.message || a.response || text, null, key);
-  if (a.action === "result" && !a.resultSection) return {...event("result", route(target, actor), row.eventResult || text, row.eventResult || field(text,"Result") || field(text,"Summary"), key), jobId:a.jobId, lookup:true};
+  if (a.action === "result" && !a.resultSection && !row.isError) return {...event("result", route(target, actor), row.eventResult || text, row.eventResult || field(text,"Result") || field(text,"Summary"), key), jobId:a.jobId, lookup:true};
 }
 
 // Old Hosts deliver digest summaries as numbered, indented sections with explicit receipt IDs.
@@ -115,10 +115,14 @@ export function researchEventRows(rows, actor) {
         continue;
       }
       const card = row.event || (row.mail ? mailbox(row.mail, row.text || "") : row.kind === "tool" ? toolEvent(row, actor) : null);
-      if (!card) { output.push(row); continue; }
-      const keys = [card.key, row.toolCallId && "call:" + row.toolCallId].filter(Boolean);
+      // Continuing an existing job is activity, not a second dispatch. A
+      // synchronous continuation can still carry a distinct result.
+      const continuation = row.kind === "tool" && ["subagent","pi_subagent"].includes(row.tool || row.label) && row.args?.action === "resume";
+      if (!card && !continuation) { output.push(row); continue; }
+      const keys = [card?.key, row.toolCallId && "call:" + row.toolCallId].filter(Boolean);
       const index = keys.map(key => seen.get(key)).find(i => i !== undefined);
       if (index !== undefined) {
+        if (continuation) continue;
         for (const key of keys) seen.set(key,index);
         // Prefer a full delivery/tool body over a compact digest, keeping its original position.
         const previous = output[index].event;
@@ -150,8 +154,8 @@ export function researchEventRows(rows, actor) {
         continue;
       }
       for (const key of keys) seen.set(key, output.length);
-      output.push({...row, kind:"research-event", event:card});
-      if (card.kind === "dispatch" && row.eventJob && typeof row.eventResult === "string" &&
+      output.push(continuation ? row : {...row, kind:"research-event", event:card});
+      if ((card?.kind === "dispatch" || continuation) && row.eventJob && typeof row.eventResult === "string" &&
           ["completed","failed","cancelled"].includes(row.eventStatus)) {
         output.push({
           ...row,
@@ -167,15 +171,32 @@ export function researchEventRows(rows, actor) {
       }
     }
   }
-  const delivered = new Set(output.filter(r => r.event?.kind === "result" && !r.event.lookup).map(r => r.event.jobId).filter(Boolean));
-  const reads = new Map();
-  const unique = output.filter(r => {
-    const e = r.event;
-    if (!e?.lookup || !e.jobId) return true;
-    if (delivered.has(e.jobId) || reads.get(e.jobId) === e.body) return false;
-    reads.set(e.jobId, e.body);
-    return true;
-  });
+  // A mailbox receipt may land after a result lookup and intervening user
+  // messages. Enrich the first visible result instead of moving it to the end.
+  const unique = [], results = new Map();
+  for (const row of output) {
+    const e = row.event;
+    if (row.kind === "tool" && row.args?.action === "resume") results.delete(row.args.jobId);
+    if (e?.kind !== "result" || !e.jobId) {
+      unique.push(row);
+      continue;
+    }
+    const index = results.get(e.jobId);
+    const prior = unique[index];
+    if (e.lookup) {
+      if (prior && (!prior.event.lookup || prior.event.body === e.body)) continue;
+      if (!e.body) {
+        // A running lookup or a CodeMode call with no captured output.
+        unique.push({ ...row, kind: "tool", event: undefined });
+        continue;
+      }
+    } else if (prior?.event.lookup) {
+      unique[index] = { ...row, id: prior.id, timestamp: prior.timestamp ?? row.timestamp };
+      continue;
+    }
+    results.set(e.jobId, unique.length);
+    unique.push(row);
+  }
   // Compare only within a turn, after merging lookup, digest and mailbox copies.
   let lastAnswerRaw = "",
     lastAnswerNorm = "";
