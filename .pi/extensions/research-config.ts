@@ -428,8 +428,9 @@ export default function researchConfigExtension(pi: ExtensionAPI) {
 	// Re-read the allowlist on /reload; the launcher's --skill arguments are fixed.
 	pi.on("resources_discover", (event) => ({
 		skillPaths: [...new Set([
-			// Also discover the new bundled skill on /reload in an existing Host.
+			// Existing Hosts keep their original launcher arguments until restart.
 			fileURLToPath(new URL("../skills/research-html", import.meta.url)),
+			fileURLToPath(new URL("../skills/research-paper-writing", import.meta.url)),
 			...readResearchPiConfig(configPath).resources.skills,
 		]
 			.map((path: string) => resolve(event.cwd, path.startsWith("~/") ? join(homedir(), path.slice(2)) : path))
