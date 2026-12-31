@@ -12,6 +12,7 @@ const TABS = [
 	["inbox", "Inbox & Cards"],
 	["vault", "Memory Vault"],
 	["routines", "Routines & Scope"],
+	["access", "Access"],
 	["settings", "Settings & Dots"],
 ];
 const LEGACY_TAB_MAP = {
@@ -91,7 +92,7 @@ export function mountCompanion(page, shell) {
 		h("div", { class: "cp-card-head" }, glyph("compass"), insTitle, fedBadge),
 		h("div", { class: "cp-head-actions" }, refreshBtn, closeBtn),
 	);
-	const insTabs = h("nav", { class: "cp-ins-tabs", role: "tablist" });
+	const insTabs = h("nav", { class: "cp-ins-tabs", role: "tablist", "aria-label": "Vault sections" });
 	const noticeEl = h("p", { class: "cp-notice", hidden: true });
 	const insBody = h("div", { class: "cp-ins-body" });
 	inspector.append(insHead, insTabs, noticeEl, insBody);
@@ -165,29 +166,69 @@ export function mountCompanion(page, shell) {
 	}
 	reopenBtn.onclick = () => toggleInspector(true);
 
+	function selectTab(key, { focus = false } = {}) {
+		activeTab = key;
+		insBody.scrollTop = 0;
+		syncUrl();
+		renderInspector();
+		if (key === "routines" && !pulse) void loadPulse();
+		if (focus) {
+			insTabs.querySelector('[role="tab"][aria-selected="true"]')?.focus();
+		}
+	}
+
+	function clickableProps(className, onActivate) {
+		return {
+			class: className,
+			role: "button",
+			tabIndex: 0,
+			onclick: () => void onActivate(),
+			onkeydown: (e) => {
+				if (
+					e.target !== e.currentTarget &&
+					e.target?.closest?.("button, a, input, select, textarea")
+				)
+					return;
+				if (e.key === "Enter" || e.key === " ") {
+					e.preventDefault();
+					void onActivate();
+				}
+			},
+		};
+	}
+
 	function renderTabs() {
+		const keepFocus = document.activeElement?.parentElement === insTabs;
 		insTabs.replaceChildren(
-			...TABS.map(([key, label]) =>
+			...TABS.map(([key, label], index) =>
 				h(
 					"button",
 					{
 						type: "button",
 						class: `cp-ins-tab ${activeTab === key ? "active" : ""}`.trim(),
 						role: "tab",
+						tabIndex: activeTab === key ? 0 : -1,
 						"aria-selected": String(activeTab === key),
-						onclick: () => {
-							activeTab = key;
-							insBody.scrollTop = 0;
-							syncUrl();
-							renderTabs();
-							renderInspector();
-							if (key === "routines" && !pulse) void loadPulse();
+						onclick: () => selectTab(key),
+						onkeydown: (e) => {
+							let nextIndex = -1;
+							if (e.key === "ArrowRight") nextIndex = (index + 1) % TABS.length;
+							else if (e.key === "ArrowLeft")
+								nextIndex = (index - 1 + TABS.length) % TABS.length;
+							else if (e.key === "Home") nextIndex = 0;
+							else if (e.key === "End") nextIndex = TABS.length - 1;
+							if (nextIndex < 0) return;
+							e.preventDefault();
+							selectTab(TABS[nextIndex][0], { focus: true });
 						},
 					},
 					label,
 				),
 			),
 		);
+		if (keepFocus) {
+			insTabs.querySelector('[role="tab"][aria-selected="true"]')?.focus();
+		}
 	}
 
 	function openModal(title, bodyNodes, actions = []) {
@@ -731,13 +772,13 @@ export function mountCompanion(page, shell) {
 			{ class: "cp-grid-2" },
 			h(
 				"div",
-				{ class: "cp-card cp-clickable", onclick: () => void openDocModal("MIND.md") },
+				clickableProps("cp-card cp-clickable", () => openDocModal("MIND.md")),
 				h("div", { class: "cp-item-top" }, h("strong", null, "MIND.md"), h("span", { class: "cp-badge ok" }, "Approval-guarded")),
 				h("p", { class: "cp-muted cp-note-preview" }, ov.mindPreview || "Core cognitive identity, abstractions & guardrails."),
 			),
 			h(
 				"div",
-				{ class: "cp-card cp-clickable", onclick: () => void openDocModal("THREADS.md") },
+				clickableProps("cp-card cp-clickable", () => openDocModal("THREADS.md")),
 				h("div", { class: "cp-item-top" }, h("strong", null, "THREADS.md"), h("span", { class: "cp-badge" }, "Frontiers")),
 				h("p", { class: "cp-muted cp-note-preview" }, ov.threadsPreview || "Active cross-project hypotheses & tensions."),
 			),
@@ -755,7 +796,7 @@ export function mountCompanion(page, shell) {
 					const stale = Boolean(n.staleFlag || n.frontmatter?.stale_flag);
 					return h(
 						"div",
-						{ class: "cp-item cp-clickable", onclick: () => void openDocModal(docPath) },
+						clickableProps("cp-item cp-clickable", () => openDocModal(docPath)),
 						h(
 							"div",
 							{ class: "cp-item-top" },
@@ -788,7 +829,7 @@ export function mountCompanion(page, shell) {
 					...history.map((c) =>
 						h(
 							"div",
-							{ class: "cp-item compact cp-clickable", onclick: () => void openDiffModal(c) },
+							clickableProps("cp-item compact cp-clickable", () => openDiffModal(c)),
 							h("div", { class: "cp-item-top" }, h("strong", null, c.subject), h("small", { class: "cp-muted cp-mono" }, c.shortHash)),
 							h("small", { class: "cp-muted" }, shortTime(c.at)),
 						),
@@ -1198,8 +1239,46 @@ export function mountCompanion(page, shell) {
 		);
 	}
 
+	async function renderAccess() {
+		const panel = h("section", { class: "cp-section cp-access" });
+		insBody.replaceChildren(panel);
+		const muted = text => h("p", { class: "cp-muted" }, text);
+		const name = p => p.nodeId + " · " + p.name + " / " + p.branch;
+		const pair = item => h("strong", { title: item.source.ref + " → " + item.target.ref },
+			name(item.source), " → ", name(item.target));
+		const heading = (label, n) => h("div", { class: "cp-section-head" }, h("h3", null, label), h("small", null, String(n)));
+		try {
+			const { nodeId, grants, events, transfers } = await api("/api/project-access");
+			panel.append(muted("Permissions granted on " + nodeId + ". Revoke here to block future requests. Access in the reverse direction requires a separate grant."),
+				heading("Active permissions", grants.length));
+			if (!grants.length) panel.append(muted("No active grants on this device."));
+			for (const g of grants) {
+				panel.append(h("article", { class: "cp-card" }, pair(g),
+					muted(g.kind + (g.resource ? " · " + g.resource : "")),
+					h("div", { class: "cp-section-head" },
+						muted(g.expires ? "Session · until " + shortTime(g.expires) : "Until revoked"),
+						btn("Revoke", async () => {
+							await api("/api/project-access", { action: "revoke", id: g.id });
+							showNotice("Permission revoked.");
+							if (activeTab === "access") await renderAccess();
+						}, "xs danger"))));
+			}
+			panel.append(heading("Transfer outcomes", transfers.length));
+			for (const t of transfers) panel.append(h("details", { class: "cp-card" },
+				h("summary", null, t.outcome + " · " + t.hypothesis), pair(t), muted(t.boundary),
+				muted("Source · " + t.reference), muted("Local · " + t.localRef)));
+			panel.append(heading("Recent access", events.length));
+			for (const e of events) panel.append(h("details", { class: "cp-card" },
+				h("summary", null, h("span", { class: "cp-badge " + (["served", "allowed"].includes(e.status) ? "ok" : "warn") }, e.status),
+					e.op + " · " + shortTime(e.at)), pair(e), muted(e.reason),
+				muted([e.resource, e.scope, e.requestId].filter(Boolean).join(" · ")),
+				...e.references.map(muted)));
+		} catch (err) { panel.replaceChildren(muted(err.message)); }
+	}
+
 	function renderInspector() {
 		renderTabs();
+		if (activeTab === "access") { fedBadge.hidden = true; void renderAccess(); return; }
 		if (!data) {
 			fedBadge.hidden = true;
 			insBody.replaceChildren(h("p", { class: "cp-muted" }, "Loading Digital Twin Vault…"));

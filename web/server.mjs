@@ -48,7 +48,7 @@ import {
 } from "./preview-server.mjs";
 import http from "node:http";
 import https from "node:https";
-import { gzip, gunzip } from "node:zlib";
+import { constants as zlibConstants, gzip, gunzip } from "node:zlib";
 import {
 	peerJsonRequest,
 	readFederationStatus,
@@ -60,7 +60,7 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
-import { dirname, basename, join, isAbsolute } from "node:path";
+import { dirname, basename, join, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { projectImage, upload, download, imageType } from "./files.mjs";
 import { readImageBlob, resolveMediaBlobsDir } from "../.pi/lib/session-media-blobs.mjs";
@@ -82,11 +82,293 @@ import {
 
 const run = promisify(execFile);
 const unzip = promisify(gunzip);
+const zip = promisify(gzip);
 const here = dirname(fileURLToPath(import.meta.url));
+
+export const JSON_GZIP_THRESHOLD = 4096;
+export const PEER_PROXY_CONNECT_TIMEOUT_MS = 10_000;
+export const PEER_PROXY_HEADER_TIMEOUT_MS = 45_000;
+export const PEER_PROXY_BODY_IDLE_TIMEOUT_MS = 30_000;
+
+export function acceptsGzip(req) {
+  const header = req.headers["accept-encoding"];
+  if (!header) return false;
+  return String(header)
+    .split(",")
+    .some((part) => {
+      const [encoding, q] = part.trim().split(/\s*;\s*q=/i);
+      return (
+        encoding.toLowerCase() === "gzip" &&
+        (q === undefined || Number(q) > 0)
+      );
+    });
+}
+
+export function createJsonOutput(req, res, { compress = zip } = {}) {
+  const canGzip = acceptsGzip(req);
+  return (code, data) => {
+    if (res.destroyed || res.writableEnded) return;
+    const body = JSON.stringify(data);
+    if (res.destroyed || res.writableEnded) return;
+    if (
+      body !== undefined &&
+      canGzip &&
+      Buffer.byteLength(body) >= JSON_GZIP_THRESHOLD
+    ) {
+      return (async () => {
+        try {
+          const compressed = await compress(Buffer.from(body), {
+            level: zlibConstants.Z_BEST_SPEED,
+          });
+          if (res.destroyed || res.writableEnded || res.headersSent) return;
+          res.writeHead(code, {
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+            "Content-Length": compressed.length,
+            Vary: "Accept-Encoding",
+          });
+          res.end(compressed);
+        } catch {
+          if (res.destroyed || res.writableEnded || res.headersSent) return;
+          res.writeHead(code, { "Content-Type": "application/json" });
+          res.end(body);
+        }
+      })();
+    }
+    res.writeHead(code, { "Content-Type": "application/json" });
+    res.end(body);
+  };
+}
+
+export function proxyPeerHttp({
+  req,
+  res,
+  targetOrigin,
+  targetPath,
+  search = "",
+  token,
+  options = {},
+}) {
+  return new Promise((resolveProxy) => {
+    const targetUrl = new URL(`${targetPath}${search}`, targetOrigin);
+    const isTls = targetUrl.protocol === "https:";
+    const transport = isTls ? https : http;
+    const connectTimeoutMs =
+      options?.connectTimeoutMs ?? PEER_PROXY_CONNECT_TIMEOUT_MS;
+    const headerTimeoutMs =
+      options?.headerTimeoutMs ?? PEER_PROXY_HEADER_TIMEOUT_MS;
+    const bodyIdleTimeoutMs =
+      options?.bodyIdleTimeoutMs ?? PEER_PROXY_BODY_IDLE_TIMEOUT_MS;
+
+    const headers = {};
+    if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
+    if (req.headers["accept"]) headers["accept"] = req.headers["accept"];
+    if (req.headers["content-length"]) headers["content-length"] = req.headers["content-length"];
+    if (req.headers["last-event-id"]) headers["last-event-id"] = req.headers["last-event-id"];
+    headers["authorization"] = `Bearer ${token}`;
+
+    let finished = false;
+    let timeoutError = null;
+    let connectTimer = null;
+    let headerTimer = null;
+    let bodyIdleTimer = null;
+    let attachedSocket = null;
+    let socketConnectEvent = null;
+    let onSocketConnected = null;
+
+    const clearConnectTimer = () => {
+      if (connectTimer) {
+        clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (attachedSocket && socketConnectEvent && onSocketConnected) {
+        attachedSocket.off?.(socketConnectEvent, onSocketConnected);
+      }
+      attachedSocket = null;
+      socketConnectEvent = null;
+      onSocketConnected = null;
+    };
+
+    const clearHeaderTimer = () => {
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = null;
+      }
+    };
+
+    const clearBodyIdleTimer = () => {
+      if (bodyIdleTimer) {
+        clearTimeout(bodyIdleTimer);
+        bodyIdleTimer = null;
+      }
+    };
+
+    const clearAllTimers = () => {
+      clearConnectTimer();
+      clearHeaderTimer();
+      clearBodyIdleTimer();
+    };
+
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      clearAllTimers();
+      resolveProxy();
+    };
+
+    const requestOptions = { method: req.method, headers };
+    if (options?.agent !== undefined) requestOptions.agent = options.agent;
+
+    const upstream = transport.request(targetUrl, requestOptions, (upRes) => {
+      clearConnectTimer();
+      clearHeaderTimer();
+      const outHeaders = {};
+      for (const key of ["content-type", "cache-control", "content-disposition", "content-length"]) {
+        if (upRes.headers[key] !== undefined) outHeaders[key] = upRes.headers[key];
+      }
+      const isSse = String(upRes.headers["content-type"] || "").toLowerCase().includes("text/event-stream");
+      upstream.setTimeout(0);
+      upRes.socket?.setTimeout?.(0);
+      if (isSse) {
+        outHeaders["cache-control"] ??= "no-cache";
+        clearBodyIdleTimer();
+      }
+      if (!res.headersSent) {
+        res.writeHead(upRes.statusCode || 502, outHeaders);
+        res.flushHeaders?.();
+      }
+      const resetBodyIdleTimer = () => {
+        clearBodyIdleTimer();
+        if (finished || isSse || bodyIdleTimeoutMs <= 0) return;
+        bodyIdleTimer = setTimeout(() => {
+          if (finished) return;
+          timeoutError = "Peer response body timed out";
+          clearAllTimers();
+          const err = new Error(timeoutError);
+          upRes.destroy(err);
+          upstream.destroy(err);
+          res.destroy();
+          done();
+        }, bodyIdleTimeoutMs);
+      };
+      upRes.pipe(res);
+      if (!isSse && bodyIdleTimeoutMs > 0) {
+        resetBodyIdleTimer();
+        upRes.on("data", resetBodyIdleTimer);
+      }
+      upRes.on("end", () => {
+        clearAllTimers();
+        done();
+      });
+      upRes.on("close", () => {
+        clearAllTimers();
+        done();
+      });
+      upRes.on("error", () => {
+        clearAllTimers();
+        res.destroy();
+        done();
+      });
+    });
+
+    if (connectTimeoutMs > 0) {
+      connectTimer = setTimeout(() => {
+        if (finished) return;
+        timeoutError = "Peer connect timed out";
+        clearAllTimers();
+        req.unpipe?.(upstream);
+        upstream.destroy(new Error(timeoutError));
+      }, connectTimeoutMs);
+    }
+
+    if (headerTimeoutMs > 0) {
+      headerTimer = setTimeout(() => {
+        if (finished) return;
+        timeoutError = "Peer response headers timed out";
+        clearAllTimers();
+        req.unpipe?.(upstream);
+        upstream.destroy(new Error(timeoutError));
+      }, headerTimeoutMs);
+    }
+
+    const handleSocket = (socket) => {
+      if (finished) return;
+      if (socket.connecting) {
+        attachedSocket = socket;
+        socketConnectEvent = isTls ? "secureConnect" : "connect";
+        onSocketConnected = () => clearConnectTimer();
+        socket.once(socketConnectEvent, onSocketConnected);
+      } else {
+        clearConnectTimer();
+      }
+    };
+    upstream.on("socket", handleSocket);
+    if (upstream.socket) handleSocket(upstream.socket);
+
+    upstream.on("error", (err) => {
+      clearAllTimers();
+      req.unpipe?.(upstream);
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+        res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            error:
+              timeoutError ||
+              `Hub connection failed: ${err?.message || "network error"}`,
+          }),
+        );
+      } else {
+        res.destroy();
+      }
+      done();
+    });
+
+    upstream.on("close", () => {
+      clearAllTimers();
+    });
+
+    req.on("close", () => {
+      if (!req.complete && !finished) {
+        clearAllTimers();
+        req.unpipe?.(upstream);
+        upstream.destroy();
+        done();
+      }
+    });
+
+    req.on("error", () => {
+      if (!finished) {
+        clearAllTimers();
+        req.unpipe?.(upstream);
+        upstream.destroy();
+        done();
+      }
+    });
+
+    res.on("finish", done);
+    res.on("close", () => {
+      if (!res.writableEnded && !finished) {
+        clearAllTimers();
+        req.unpipe?.(upstream);
+        upstream.destroy();
+        done();
+      }
+    });
+
+    if (req.method === "GET" || req.method === "HEAD") {
+      upstream.end();
+    } else {
+      req.pipe(upstream);
+    }
+  });
+}
+
+async function startServer() {
 const install = await resolveInstallRoot(here);
 const root = process.env.RESEARCH_PI_STATE_DIR || join(install, ".pi");
 const companionDir = join(root, "memory", "companion");
 const companion = createCompanionApi({ install, stateRoot: root });
+const projectPaths = { harnessRoot: install, stateRoot: root, memoryDir: join(root, "memory"), agentDir: join(root, "agent") };
 const highlightCode = createShikiService(install);
 const bridges = createHostBridgePool({ stateRoot: root });
 
@@ -194,13 +476,35 @@ async function readWatches() {
   return Array.isArray(saved?.watches) ? saved.watches : [];
 }
 const hostsDir = join(root, "native-hosts");
+const PROJECT_BY_ID_TTL_MS = 750;
+const PROJECT_BY_ID_MAX_ENTRIES = 64;
+const projectByIdCache = new Map();
+
 async function projectById(id) {
   if (!/^[a-f0-9]{24}(?:-analysis)?$/.test(id)) return null;
+  const now = Date.now();
+  const cached = projectByIdCache.get(id);
+  if (cached && now - cached.at < PROJECT_BY_ID_TTL_MS) {
+    try {
+      if (!Number.isInteger(cached.value.pid) || cached.value.pid <= 0) {
+        throw new Error("Invalid PID");
+      }
+      process.kill(cached.value.pid, 0);
+      projectByIdCache.delete(id);
+      projectByIdCache.set(id, cached);
+      return cached.value;
+    } catch {
+      projectByIdCache.delete(id);
+    }
+  } else if (cached) {
+    projectByIdCache.delete(id);
+  }
   try {
     const directory = join(hostsDir, id);
     const host = await json(join(directory, "access.json"));
+    if (!Number.isInteger(host.pid) || host.pid <= 0) return null;
     process.kill(host.pid, 0);
-    return {
+    const value = {
       id,
       pid: host.pid,
       cwd: await realpath(host.cwd),
@@ -211,7 +515,14 @@ async function projectById(id) {
       directory,
       connected: true,
     };
+    projectByIdCache.delete(id);
+    projectByIdCache.set(id, { at: Date.now(), value });
+    while (projectByIdCache.size > PROJECT_BY_ID_MAX_ENTRIES) {
+      projectByIdCache.delete(projectByIdCache.keys().next().value);
+    }
+    return value;
   } catch {
+    projectByIdCache.delete(id);
     return null;
   }
 }
@@ -220,6 +531,7 @@ let projectsCache = null;
 let projectsInFlight = null;
 function invalidateWorkspaceState() {
   projectsCache = null;
+  projectByIdCache.clear();
   invalidateWorkspaceIndex(root);
 }
 async function projectForRead(id) {
@@ -233,7 +545,9 @@ async function projectForRead(id) {
 }
 async function projects({ fresh = false } = {}) {
   const now = Date.now();
-  if (!fresh && projectsCache && now - projectsCache.at < PROJECTS_TTL_MS) {
+  if (fresh) {
+    projectByIdCache.clear();
+  } else if (projectsCache && now - projectsCache.at < PROJECTS_TTL_MS) {
     return projectsCache.value;
   }
   if (!fresh && projectsInFlight) return await projectsInFlight;
@@ -378,85 +692,83 @@ try {
   }
 } catch {}
 
-const files = bundleManifest
-  ? new Map([
-      ["/", "index.html"],
-      ["/diagram.html", "diagram.html"],
-      ["/vendor/mermaid-12.4.1.min.js", "vendor/mermaid-12.4.1.min.js"],
-      ...(bundleManifest.jsFiles || []).map((name) => ["/" + name, "dist/" + name]),
-    ])
-  : new Map([
-      ["/", "index.html"],
-      ["/live.js", "live.js"],
-      ["/resume.js", "resume.js"],
-      ...[
-        "diagrams.js",
-        "diagram.html",
-        "diagram-frame.js",
-        "vendor/mermaid-12.4.1.min.js",
-      ].map((x) => ["/" + x, x]),
-      ["/appearance.js", "appearance.js"],
-      ...[
-        "artifact-drawer",
-        "rollout-links",
-        "file-links",
-        "media-player",
-        "media-compare",
-        "image-compare",
-        "diff-preview",
-        "workspace",
-        "companion",
-        "entry",
-        "api",
-        "drafts",
-        "clipboard",
-        "session-files",
-        "session-controls",
-        "session-workflow",
-        "tiles",
-        "file-layout",
-        "experiment-history",
-        "stream-view",
-        "pane-poll",
-        "pane-dialog",
-        "pane-styles",
-        "composer-size",
-        "runtime-graph",
-        "worktree-tree",
-        "feed-rows",
-        "tool-activity",
-        "watch-times",
-        "research-events",
-        "evidence",
-        "feed-render",
-        "feed-nav",
-        "charts",
-        "tabular",
-        "research-cards",
-        "quick-jump",
-        "usage",
-        "starter-cards",
-        "status",
-        "icons",
-        "workspace-events",
-        "sidebar",
-        "ui",
-        "experiment-views",
-        "code-blocks",
-        "code-highlight",
-        "image-data",
-        "image-dimensions",
-        "frame-times",
-      ].map((name) => ["/" + name + ".js", name + ".js"]),
-      ["/preview.js", "preview.js"],
-      ["/history.js", "history.js"],
-      ["/models-panel.js", "models-panel.js"],
-      ["/compaction-limits.js", "../.pi/lib/compaction-limits.mjs"],
-      ["/attachments.js", "attachments.js"],
-      ["/render.js", "render.js"],
-      ["/commands.js", "commands.js"],
-      ["/mention-picker.js", "mention-picker.js"],
-    ]);
+const files = new Map([
+  ["/", "index.html"],
+  ["/live.js", "live.js"],
+  ["/resume.js", "resume.js"],
+  ...[
+    "diagrams.js",
+    "diagram.html",
+    "diagram-frame.js",
+    "vendor/mermaid-12.4.1.min.js",
+  ].map((x) => ["/" + x, x]),
+  ["/appearance.js", "appearance.js"],
+  ...[
+    "artifact-drawer",
+    "rollout-links",
+    "file-links",
+    "media-player",
+    "media-compare",
+    "image-compare",
+    "diff-preview",
+    "workspace",
+    "companion",
+    "entry",
+    "api",
+    "drafts",
+    "clipboard",
+    "session-files",
+    "session-controls",
+    "session-workflow",
+    "tiles",
+    "file-layout",
+    "experiment-history",
+    "stream-view",
+    "pane-poll",
+    "pane-dialog",
+    "pane-styles",
+    "composer-size",
+    "runtime-graph",
+    "worktree-tree",
+    "feed-rows",
+    "tool-activity",
+    "watch-times",
+    "research-events",
+    "evidence",
+    "feed-render",
+    "feed-nav",
+    "charts",
+    "tabular",
+    "research-cards",
+    "quick-jump",
+    "usage",
+    "starter-cards",
+    "status",
+    "icons",
+    "workspace-events",
+    "sidebar",
+    "ui",
+    "experiment-views",
+    "code-blocks",
+    "code-highlight",
+    "image-data",
+    "image-dimensions",
+    "frame-times",
+  ].map((name) => ["/" + name + ".js", name + ".js"]),
+  ["/preview.js", "preview.js"],
+  ["/history.js", "history.js"],
+  ["/models-panel.js", "models-panel.js"],
+  ["/compaction-limits.js", "../.pi/lib/compaction-limits.mjs"],
+  ["/attachments.js", "attachments.js"],
+  ["/render.js", "render.js"],
+  ["/commands.js", "commands.js"],
+  ["/mention-picker.js", "mention-picker.js"],
+]);
+if (bundleManifest) {
+  for (const name of bundleManifest.jsFiles || []) {
+    files.set("/" + name, "dist/" + name);
+  }
+}
 for (const asset of ["katex.mjs", "marked-cjk-friendly.mjs", "katex.min.css"]) {
   files.set("/vendor/" + asset, "vendor/" + asset);
 }
@@ -500,7 +812,9 @@ const css = bundleManifest?.cssFile
     );
 build.update("/workspace.css").update(css);
 assets.set("/workspace.css", { bytes: css, packed: false });
-const prefix = "/assets/" + build.digest("hex").slice(0, 20);
+const buildHash = build.digest("hex").slice(0, 20);
+const prefix = "/assets/" + buildHash;
+const indexEtag = `"${buildHash}"`;
 let indexHtml = assets.get("/").bytes.toString();
 if (bundleManifest) {
   const preloads = ["/entry.js", ...(bundleManifest.entryPreloads || [])]
@@ -512,13 +826,23 @@ if (bundleManifest) {
   );
 }
 const index = indexHtml.replace(/(href|src)="\/(?!\/)/g, '$1="' + prefix + "/");
-const zip = promisify(gzip);
+
+function stripWeakEtag(tag) {
+  const trimmed = tag.trim();
+  return trimmed.startsWith("W/") ? trimmed.slice(2).trim() : trimmed;
+}
+
+function etagMatches(header, etag) {
+  if (!header || !etag) return false;
+  const trimmed = String(header).trim();
+  if (trimmed === "*") return true;
+  const target = stripWeakEtag(etag);
+  return trimmed.split(",").some((part) => stripWeakEtag(part) === target);
+}
+
 const server = http.createServer(async (req, res) => {
-  const output = (code, data) => {
-    if (res.destroyed) return;
-    res.writeHead(code, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(data));
-  };
+  const canGzip = acceptsGzip(req);
+  const output = createJsonOutput(req, res);
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Frame-Options", "SAMEORIGIN");
   res.setHeader("Referrer-Policy", "no-referrer");
@@ -532,6 +856,12 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, ctx.origin);
     let path = url.pathname;
     if (req.method === "GET" && path === "/") {
+      res.setHeader("Cache-Control", "private, no-cache");
+      res.setHeader("ETag", indexEtag);
+      if (etagMatches(req.headers["if-none-match"], indexEtag)) {
+        res.writeHead(304);
+        return res.end();
+      }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       return res.end(index);
     }
@@ -546,21 +876,18 @@ const server = http.createServer(async (req, res) => {
         return output(404, { error: "Frontend version updated; please refresh" });
       res.setHeader("Cache-Control", "private, max-age=31536000, immutable");
       res.setHeader("Vary", "Accept-Encoding");
-      const accepts = (req.headers["accept-encoding"] || "")
-        .split(",")
-        .some((part) => {
-          const [encoding, q] = part.trim().split(/\s*;\s*q=/i);
-          return (
-            encoding.toLowerCase() === "gzip" &&
-            (q === undefined || Number(q) > 0)
-          );
-        });
-      let bytes = asset.bytes;
-      if (
-        accepts &&
+      const willGzip =
+        canGzip &&
         (asset.packed ||
-          (bytes.length > 2048 && /\.(js|mjs|css|html)$/.test(name)))
-      ) {
+          (asset.bytes.length > 2048 && /\.(js|mjs|css|html)$/.test(name)));
+      const assetEtag = willGzip ? `W/"${buildHash}"` : `"${buildHash}"`;
+      res.setHeader("ETag", assetEtag);
+      if (etagMatches(req.headers["if-none-match"], assetEtag)) {
+        res.writeHead(304);
+        return res.end();
+      }
+      let bytes = asset.bytes;
+      if (willGzip) {
         res.setHeader("Content-Encoding", "gzip");
         if (!asset.packed) bytes = await (asset.gzip ??= zip(bytes));
       } else if (asset.packed) bytes = await unzip(bytes);
@@ -586,6 +913,10 @@ const server = http.createServer(async (req, res) => {
         return output(401, { error: "Unauthorized peer token" });
       }
       peerAuthorized = true;
+      if (req.method === "POST" && path === "/api/companion/peer/project-access") {
+        const { handleProjectPeer } = await import("../.pi/lib/project-access.mjs");
+        return output(200, await handleProjectPeer(projectPaths, await readJsonBody(req)));
+      }
       if (req.method === "GET" && path === "/api/companion/peer/info") {
         return output(200, readFederationStatus(companionDir));
       }
@@ -719,11 +1050,17 @@ const server = http.createServer(async (req, res) => {
       const project = await projectById(transfer[1]);
       if (!project) throw Error("Project is not connected");
       const result = await sessionTransfer({action:transfer[2], req, res, query:url.searchParams, project, bridge:await bridges.ensure(project)});
-      if (!res.headersSent) output(200,result);
+      if (!res.headersSent) return output(200, result);
       return;
     }
     if (req.method === "POST") {
       input = await readJsonBody(req);
+    }
+    if (!peerAuthorized && path === "/api/project-access" && ["GET","POST"].includes(req.method)) {
+      const { projectAccessReport, revokeProjectGrant } = await import("../.pi/lib/project-access-store.mjs");
+      if (req.method === "POST" && (input.action !== "revoke" || typeof input.id !== "string" || !revokeProjectGrant(projectPaths, input.id)))
+        return output(404, { error: "Unknown local project grant" });
+      return output(200, { nodeId: readTwinSettings(companionDir).federation.nodeId, ...projectAccessReport(projectPaths) });
     }
     if (req.method === "POST" && path === "/api/companion")
       return output(200, await companion(input));
@@ -784,6 +1121,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && path === "/api/highlight")
       return output(200, await highlightCode(input));
+    if (req.method === "POST" && path === "/api/highlight-batch")
+      return output(200, await highlightCode.batch(input));
     if (req.method === "POST" && path === "/api/run-metrics")
       return output(200, await cloudSeries(input, here));
     if (req.method === "POST" && path === "/api/slurm-job")
@@ -850,14 +1189,17 @@ const server = http.createServer(async (req, res) => {
       const project = await projectById(lifecycleRoute[1]);
       if (!project) return output(404, { error: "Project is not running" });
       if (lifecycleRoute[2] === "stop") {
+        projectByIdCache.delete(project.id);
         await stopNativeRuntime(project);
         await bridges.dispose(project.id);
         invalidateWorkspaceState();
         return output(200, { ok: true, id: project.id });
       }
+      projectByIdCache.delete(project.id);
       try {
         await runHostCommand(["restart", "--workspace", project.cwd, "--background", "--no-web"]);
       } catch {
+        projectByIdCache.delete(project.id);
         throw Error("Failed to restart Host; check the project's Host logs");
       }
       invalidateWorkspaceState();
@@ -1316,11 +1658,21 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== "GET") return output(405, { error: "Method not allowed" });
       const project = await projectForRead(fileSearchRoute[1]);
       if (!project) return output(404, { error: "Worktree not found" });
+      const kind = url.searchParams.get("kind") || "";
+      const rawLimit = url.searchParams.get("limit");
+      const parsedLimit =
+        rawLimit !== null && rawLimit !== "" ? Number(rawLimit) : undefined;
+      const limit =
+        parsedLimit !== undefined && Number.isFinite(parsedLimit)
+          ? Math.max(1, Math.min(Math.trunc(parsedLimit), 100))
+          : undefined;
       return output(
         200,
         await searchWorktreeFiles(
           project.cwd,
           url.searchParams.get("q") || "",
+          limit,
+          { kind },
         ),
       );
     }
@@ -1680,7 +2032,7 @@ const server = http.createServer(async (req, res) => {
     }
     return output(200, data);
   } catch (e) {
-    if (!res.headersSent) output(e.status || 400, { error: e.message });
+    if (!res.headersSent) return output(e.status || 400, { error: e.message });
     else res.destroy();
   }
 });
@@ -1689,72 +2041,6 @@ let tailnetServe = null;
 let closing = false;
 let federatedCompanionHostId = null;
 
-function proxyPeerHttp({ req, res, targetOrigin, targetPath, search = "", token }) {
-  return new Promise((resolveProxy) => {
-    const targetUrl = new URL(`${targetPath}${search}`, targetOrigin);
-    const transport = targetUrl.protocol === "https:" ? https : http;
-    const headers = {};
-    if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
-    if (req.headers["accept"]) headers["accept"] = req.headers["accept"];
-    if (req.headers["content-length"]) headers["content-length"] = req.headers["content-length"];
-    if (req.headers["last-event-id"]) headers["last-event-id"] = req.headers["last-event-id"];
-    headers["authorization"] = `Bearer ${token}`;
-
-    let finished = false;
-    const done = () => {
-      if (finished) return;
-      finished = true;
-      resolveProxy();
-    };
-
-    const upstream = transport.request(
-      targetUrl,
-      { method: req.method, headers },
-      (upRes) => {
-        const outHeaders = {};
-        for (const key of ["content-type", "cache-control", "content-disposition", "content-length"]) {
-          if (upRes.headers[key] !== undefined) outHeaders[key] = upRes.headers[key];
-        }
-        if (String(upRes.headers["content-type"] || "").includes("text/event-stream")) {
-          outHeaders["cache-control"] ??= "no-cache";
-        }
-        if (!res.headersSent) {
-          res.writeHead(upRes.statusCode || 502, outHeaders);
-          res.flushHeaders?.();
-        }
-        upRes.pipe(res);
-        upRes.on("end", done);
-        upRes.on("error", () => {
-          res.destroy();
-          done();
-        });
-      },
-    );
-
-    upstream.on("error", (err) => {
-      if (!res.headersSent) {
-        res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: `Hub connection failed: ${err?.message || "network error"}` }));
-      } else {
-        res.destroy();
-      }
-      done();
-    });
-
-    res.on("close", () => {
-      if (!res.writableEnded && !finished) {
-        upstream.destroy();
-        done();
-      }
-    });
-
-    if (req.method === "GET" || req.method === "HEAD") {
-      upstream.end();
-    } else {
-      req.pipe(upstream);
-    }
-  });
-}
 async function shutdown(signalName) {
   if (closing) return;
   closing = true;
@@ -1811,3 +2097,13 @@ if (process.env.RESEARCH_PI_DISABLE_AUTO_TWIN !== "1" && !process.env.NODE_TEST_
   companion.startScheduler?.();
 }
 void projects().catch(() => {});
+}
+
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  (await realpath(process.argv[1]).catch(() => resolve(process.argv[1]))) ===
+    (await realpath(fileURLToPath(import.meta.url)).catch(() => fileURLToPath(import.meta.url)));
+
+if (isMainModule) {
+  await startServer();
+}

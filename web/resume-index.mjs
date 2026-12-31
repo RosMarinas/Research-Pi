@@ -7,8 +7,15 @@ import { sessionLines } from "./session-lines.mjs";
 
 export const idPattern = /^[a-zA-Z0-9-]{8,80}$/;
 const directories = new Map();
+const CATALOG_CONCURRENCY = 8;
 const compact = text => text.replace(/\s+/g, " ").trim();
 const folded = text => compact(text).toLowerCase();
+
+async function matchesOwner(dataRawCwd, base, rawCwd, resolveReal) {
+  if (base === null) return dataRawCwd === rawCwd;
+  const owner = await resolveReal(dataRawCwd);
+  return owner !== null ? owner === base : dataRawCwd === rawCwd;
+}
 
 function messageText(content) {
   if (typeof content === "string") return content;
@@ -37,23 +44,27 @@ function indexLine(index, line) {
   }
 }
 
-async function readSession(path, file, base, stat, previous) {
+async function readSession(path, file, info, base, rawCwd, resolveReal, previous) {
   const f = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const first = Buffer.alloc(Math.min(stat.size, 32768));
+    const first = Buffer.alloc(Math.min(info.size, 32768));
     const { bytesRead } = await f.read(first, 0, first.length, 0);
     const nl = first.indexOf(10);
     let header;
     try { header = JSON.parse(first.toString("utf8", 0, nl < 0 ? bytesRead : nl)); } catch { return null; }
     if (header?.type !== "session" || typeof header.id !== "string" || !idPattern.test(header.id) || !file.endsWith("_" + header.id + ".jsonl")
       || typeof header.cwd !== "string" || !header.cwd) return null;
-    const owner = await realpath(header.cwd).catch(() => null);
-    const info = { owner, id: header.id, file, modified: stat.mtime.toISOString(),
-      parentFile: typeof header.parentSession === "string" ? header.parentSession.split(/[\\/]/).pop() : null };
-    if (owner !== base) return info;
+    const data = {
+      rawCwd: header.cwd,
+      id: header.id,
+      file,
+      modified: info.mtime.toISOString(),
+      parentFile: typeof header.parentSession === "string" ? header.parentSession.split(/[\\/]/).pop() : null,
+    };
+    if (!(await matchesOwner(data.rawCwd, base, rawCwd, resolveReal))) return data;
 
     // Pi appends entries. Reuse the parsed prefix only for growth on the same file.
-    const prefix = previous?.index;
+    const prefix = previous?.id === header.id ? previous.index : null;
     const index = prefix ? { ...prefix, messages: prefix.messages.slice(), nameIds: new Set(prefix.nameIds) }
       : { messages: [], nameIds: new Set(), turns: 0, analysis: false, offset: nl + 1 };
     if (nl >= 0) {
@@ -62,7 +73,7 @@ async function readSession(path, file, base, stat, previous) {
         index.offset = terminated ? nextOffset : null;
       }
     }
-    return { ...info, index };
+    return { ...data, index };
   } finally {
     await f.close();
   }
@@ -70,40 +81,70 @@ async function readSession(path, file, base, stat, previous) {
 
 // Scan only the requested worktree, on demand. One shared directory may
 // contain many unrelated projects. Never resolve a path from parentSession.
-async function catalog(directory, base) {
-  let files = directories.get(directory);
-  if (!files) directories.set(directory, files = new Map());
-  const names = new Set((await readdir(directory).catch(error => {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  })).filter(name => name.endsWith(".jsonl")));
-  for (const name of files.keys()) if (!names.has(name)) files.delete(name);
-  const rows = [], queue = names.values();
+async function scanFiles(directory, base, rawCwd, files, candidates, resolveReal) {
+  const rows = [];
+  const queue = candidates.values();
   async function worker() {
     for (const file of queue) {
       const path = join(directory, file);
       try {
-        const stat = await lstat(path);
-        if (!stat.isFile() || !stat.size) { files.delete(file); continue; }
-        const inode = stat.dev + ":" + stat.ino;
-        const tag = [inode, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
-        let cached = files.get(file);
-        if (cached?.tag !== tag || (cached.data?.owner === base && !cached.data.index)) {
-          const append = cached?.inode === inode && cached.size < stat.size &&
-            cached.data?.owner === base && cached.data.index?.offset === cached.size;
-          const data = await readSession(path, file, base, stat, append ? cached.data : null);
-          cached = { tag, inode, size: stat.size, data };
-          files.set(file, cached);
+        const info = await lstat(path);
+        if (!info.isFile() || !info.size) {
+          files.delete(file);
+          continue;
         }
-        if (cached.data?.owner === base && cached.data.index) rows.push(cached.data);
+        const inode = info.dev + ":" + info.ino;
+        const tag = [inode, info.size, info.mtimeMs, info.ctimeMs].join(":");
+        let cached = files.get(file);
+        let owned = false;
+        if (cached?.tag !== tag) {
+          const append = cached?.inode === inode && cached.size < info.size &&
+            cached.data?.index?.offset === cached.size;
+          const data = await readSession(path, file, info, base, rawCwd, resolveReal, append ? cached.data : null);
+          cached = { tag, inode, size: info.size, data };
+          files.set(file, cached);
+          owned = Boolean(data && (await matchesOwner(data.rawCwd, base, rawCwd, resolveReal)));
+        } else if (cached.data) {
+          owned = await matchesOwner(cached.data.rawCwd, base, rawCwd, resolveReal);
+          if (owned && !cached.data.index) {
+            const data = await readSession(path, file, info, base, rawCwd, resolveReal, null);
+            cached = { tag, inode, size: info.size, data };
+            files.set(file, cached);
+            owned = Boolean(data && (await matchesOwner(data.rawCwd, base, rawCwd, resolveReal)));
+          }
+        }
+        if (owned && cached.data?.index) {
+          rows.push(cached.data);
+        }
       } catch (error) {
         files.delete(file);
         if (!["ENOENT", "ELOOP"].includes(error.code)) throw error;
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(4, names.size) }, worker));
+  const count = Array.isArray(candidates) ? candidates.length : candidates.size;
+  await Promise.all(Array.from({ length: Math.min(CATALOG_CONCURRENCY, count) }, worker));
   return rows;
+}
+
+async function catalog(directory, base, rawCwd) {
+  let files = directories.get(directory);
+  if (!files) directories.set(directory, files = new Map());
+  const realpathMemo = new Map();
+  const resolveReal = (target) => {
+    let pending = realpathMemo.get(target);
+    if (!pending) {
+      pending = realpath(target).catch(() => null);
+      realpathMemo.set(target, pending);
+    }
+    return pending;
+  };
+  const names = new Set((await readdir(directory).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  })).filter(name => name.endsWith(".jsonl")));
+  for (const name of files.keys()) if (!names.has(name)) files.delete(name);
+  return await scanFiles(directory, base, rawCwd, files, names, resolveReal);
 }
 
 const chatter = /^(?:(?:好[的吧]?|是的|嗯|行|同意|确认|可以|没问题|继续|请继续|开始|推进|执行|下一步|谢谢|ok(?:ay)?|yes|no|thanks|go ahead|continue|proceed)[\s，,。.!！]*)+$/i;
@@ -191,8 +232,8 @@ function searchHit(item, messages, own, query) {
 }
 
 export async function listSessions(directory, cwd, withFilename = false, search = "") {
-  const base = await realpath(cwd);
-  const rows = await catalog(directory, base);
+  const base = await realpath(cwd).catch(() => null);
+  const rows = await catalog(directory, base, cwd);
   const byFile = new Map(rows.map(row => [row.file, row]));
   const query = folded(search);
   const results = [];

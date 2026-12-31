@@ -1,4 +1,4 @@
-/* Companion Split View: native chat pane + clean 3-tab Inspector */
+/* Companion Split View: native chat pane + polished 5-tab Inspector */
 #companion-open {
   margin: 9px 13px 0;
   padding: 0 11px;
@@ -10,6 +10,7 @@
   font-size: 13px;
   font-weight: 540;
   border-radius: 9px;
+  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
 }
 #companion-open > span {
   display: flex;
@@ -21,7 +22,9 @@
 }
 #companion-open[aria-pressed="true"] {
   background: var(--primary-container);
-  color: var(--primary);
+  color: var(--on-primary-container);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 24%, var(--line)), var(--shadow-sm);
 }
 
 #app.view-companion > .tile-board {
@@ -92,14 +95,20 @@
   border-radius: 8px;
   padding: 5px 10px;
   min-height: 30px;
-  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-sm);
   color: var(--ink);
   font: 540 12.5px/1.2 var(--body-font);
   white-space: nowrap;
   cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 .cp-reopen-btn:hover {
-  border-color: var(--outline);
+  border-color: var(--line-strong);
+  background: var(--surface);
+  box-shadow: 0 2px 8px var(--shadow);
 }
 .cp-reopen-btn[hidden] {
   display: none;
@@ -143,47 +152,76 @@
   justify-content: space-between;
   gap: 8px;
   padding: 10px 14px;
-  min-height: 50px;
+  min-height: 52px;
   border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--theme-header, var(--surface)) 92%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
 }
-.cp-ins-head strong {
+.cp-ins-head strong,
+.cp-title {
   font-size: 14px;
-  font-weight: 620;
+  font-weight: 630;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.cp-card-head > .cp-icon {
+  color: var(--primary);
 }
 .cp-head-actions {
   display: flex;
   align-items: center;
   gap: 2px;
+  flex: none;
 }
 
 .cp-ins-tabs {
   flex: none;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
-  padding: 6px 12px;
+  padding: 7px 12px;
   border-bottom: 1px solid var(--line);
   background: var(--surface-low);
 }
 .cp-ins-tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  border: 0;
+  gap: 5px;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  font: 540 12.5px/1.3 var(--body-font);
-  padding: 6px 10px;
+  font: 540 12px/1.3 var(--body-font);
+  padding: 5px 9px;
   border-radius: 7px;
   cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 .cp-ins-tab:hover {
-  background: var(--surface-container);
+  background: color-mix(in srgb, var(--surface-container) 78%, var(--surface));
   color: var(--ink);
 }
 .cp-ins-tab[aria-selected="true"] {
-  background: var(--primary-container);
+  background: var(--surface);
   color: var(--primary);
+  font-weight: 620;
+  border-color: color-mix(in srgb, var(--primary) 26%, var(--line));
+  box-shadow: var(--shadow-sm);
+}
+.cp-ins-tab:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
 }
 
 .cp-notice {
@@ -208,6 +246,8 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--outline) 42%, transparent) transparent;
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -224,7 +264,7 @@
   min-width: 0;
 }
 
-#companion-page :where(input, textarea, select) {
+:where(#companion-page) :where(input, textarea, select) {
   background: var(--surface);
   color: var(--ink);
   font: inherit;
@@ -232,10 +272,15 @@
   padding: 7px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast), background-color var(--dur-fast);
 }
-#companion-page :where(input, textarea, select):focus {
+:where(#companion-page) :where(input, textarea, select):hover {
+  border-color: var(--line-strong);
+}
+:where(#companion-page) :where(input, textarea, select):focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 1px;
+  border-color: var(--primary);
 }
 
 .cp-stats {
@@ -276,10 +321,11 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 11px 12px;
+  padding: 12px 13px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 11px;
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 .cp-card > summary {
   cursor: pointer;
@@ -328,9 +374,9 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 10px 11px;
+  padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--surface-low);
 }
 .cp-item.compact {
@@ -338,6 +384,24 @@
 }
 .cp-item.is-reverted {
   opacity: 0.58;
+}
+.cp-clickable {
+  cursor: pointer;
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast), transform var(--dur-fast), background-color var(--dur-fast);
+}
+.cp-clickable:hover {
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--line));
+  background: color-mix(in srgb, var(--primary-container) 20%, var(--surface));
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+.cp-clickable:active {
+  transform: translateY(0);
+}
+.cp-clickable:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  border-color: var(--primary);
 }
 .cp-item-top {
   display: flex;
@@ -364,22 +428,34 @@
 
 .cp-badge {
   flex: none;
-  font-size: 11px;
-  font-weight: 580;
-  padding: 1px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  padding: 2px 7px;
   border-radius: 999px;
   color: var(--muted);
   background: var(--surface);
   border: 1px solid var(--line);
+  white-space: nowrap;
 }
 .cp-badge.ok {
   color: var(--success-ink);
+  border-color: color-mix(in srgb, var(--success-ink) 32%, var(--line));
+  background: color-mix(in srgb, var(--success-ink) 10%, var(--surface));
 }
 .cp-badge.warn {
   color: var(--warning-ink);
+  border-color: color-mix(in srgb, var(--warning-ink) 36%, var(--line));
+  background: color-mix(in srgb, var(--warning-ink) 10%, var(--surface));
 }
 .cp-badge.err {
   color: var(--error);
+  border-color: color-mix(in srgb, var(--error) 36%, var(--line));
+  background: color-mix(in srgb, var(--error) 10%, var(--surface));
 }
 
 .cp-muted {
@@ -407,6 +483,8 @@
   font-size: 12.5px;
   color: var(--primary);
   font-weight: 550;
+  border-color: color-mix(in srgb, var(--primary) 36%, var(--line));
+  background: color-mix(in srgb, var(--primary-container) 36%, var(--surface));
 }
 
 .cp-sub-details {
@@ -547,6 +625,7 @@
 }
 .cp-briefing {
   border-color: color-mix(in srgb, var(--warning-ink) 35%, var(--line));
+  border-left: 3px solid color-mix(in srgb, var(--warning-ink) 65%, var(--line));
 }
 .cp-headings {
   display: flex;
@@ -604,23 +683,55 @@
 }
 .cp-scope-select {
   font: inherit;
-  font-size: 11px;
-  padding: 3px 6px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface, transparent);
-  color: inherit;
+  font-size: 11.5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), box-shadow var(--dur-fast);
+}
+.cp-scope-select:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-low);
+}
+.cp-scope-select:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+  border-color: var(--primary);
 }
 .cp-approval-card {
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--primary) 52%, var(--line));
+  border-left: 3px solid var(--primary);
+  background: color-mix(in srgb, var(--primary-container) 32%, var(--surface-low));
+  box-shadow: var(--shadow-sm);
 }
 .cp-btn.warn {
-  border-color: var(--warn, #b45309);
-  color: var(--warn, #b45309);
+  border-color: color-mix(in srgb, var(--warning-ink) 45%, var(--line));
+  background: color-mix(in srgb, var(--warning-ink) 7%, var(--surface));
+  color: var(--warning-ink);
+}
+.cp-btn.warn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--warning-ink) 68%, var(--line));
+  background: color-mix(in srgb, var(--warning-ink) 15%, var(--surface));
 }
 .cp-btn.danger {
-  border-color: var(--danger, #b91c1c);
-  color: var(--danger, #b91c1c);
+  border-color: color-mix(in srgb, var(--error) 45%, var(--line));
+  background: color-mix(in srgb, var(--error) 7%, var(--surface));
+  color: var(--error);
+}
+.cp-btn.danger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--error) 68%, var(--line));
+  background: color-mix(in srgb, var(--error) 15%, var(--surface));
+}
+.cp-btn.quiet.danger {
+  border-color: transparent;
+  background: transparent;
+  color: var(--error);
+}
+.cp-btn.quiet.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--error) 12%, var(--surface));
 }
 
 @media (max-width: 720px) {
@@ -640,3 +751,8 @@
     grid-area: 1 / 1;
   }
 }
+
+.cp-access { overflow-wrap: anywhere; font-size: 13px; line-height: 1.45; }
+.cp-access .cp-section-head:not(:first-child) { margin-top: 6px; }
+.cp-access .cp-card[open] > summary { margin-bottom: 8px; }
+.cp-access .cp-card[open] p { padding-top: 4px; }

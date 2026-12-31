@@ -67,6 +67,27 @@ export function createCompanionApi({
 	};
 
 	let lastJob = null;
+	const inFlightOverview = new Map();
+	const inFlightPulse = new Map();
+	const READ_ONLY_ACTIONS = new Set(["overview", "pulse", "search", "readDoc", "job", "diff"]);
+
+	function clearInFlightReads() {
+		inFlightOverview.clear();
+		inFlightPulse.clear();
+	}
+
+	function coalesceRead(map, key, load) {
+		const existing = map.get(key);
+		if (existing) return existing;
+		const promise = Promise.resolve()
+			.then(load)
+			.finally(() => {
+				if (map.get(key) === promise) map.delete(key);
+			});
+		map.set(key, promise);
+		return promise;
+	}
+
 	const scheduler = createTwinResidentScheduler({
 		paths,
 		hostKind: "web-hub",
@@ -243,43 +264,60 @@ export function createCompanionApi({
 		ensureTwinFiles(root);
 		const settings = readTwinSettings(root);
 		const localNodeId = settings.federation?.nodeId || "local";
+		const localOnly = input.localOnly === true;
+		const scopeTag = typeof input.scope === "string" ? input.scope : "";
+		const isMutating = !READ_ONLY_ACTIONS.has(action);
+		if (isMutating) clearInFlightReads();
 
+		try {
 		// Spoke transparent Web UI mode -> Hub
-		if (input.localOnly !== true && isSpokeRole(settings) && settings.federation?.hub?.enabled) {
+		if (!localOnly && isSpokeRole(settings) && settings.federation?.hub?.enabled) {
 			if (action === "syncNow") {
 				const flushed = await flushSpokeToHub(root, paths);
 				const mirrored = await syncVaultMirrorFromHub(root, { force: Boolean(input.force) });
 				return { ok: true, flushed, mirrored, federation: readFederationStatus(root) };
 			}
+			if (action === "overview") {
+				const key = `hub\0${localOnly ? "1" : "0"}\0${scopeTag}`;
+				return await coalesceRead(inFlightOverview, key, async () => {
+					try {
+						const remoteRes = await callHubUi(root, input);
+						if (remoteRes && typeof remoteRes === "object") {
+							return {
+								...remoteRes,
+								federation: {
+									...(remoteRes.federation ?? {}),
+									hubOnline: true,
+									viewingViaSpoke: {
+										nodeId: localNodeId,
+										nodeLabel: settings.federation.nodeLabel || localNodeId,
+										hubNodeId: settings.federation.hub.nodeId,
+										hubUrl: settings.federation.hub.url,
+									},
+								},
+							};
+						}
+						return remoteRes;
+					} catch {
+						const fallback = buildLocalOverviewPayload({ hubOffline: true, localSettings: settings });
+						fallback.federation.viewingViaSpoke = {
+							nodeId: localNodeId,
+							nodeLabel: settings.federation.nodeLabel || localNodeId,
+							hubNodeId: settings.federation.hub.nodeId,
+							hubUrl: settings.federation.hub.url,
+						};
+						return fallback;
+					}
+				});
+			}
+			if (action === "pulse") {
+				const key = `hub\0${localOnly ? "1" : "0"}\0${scopeTag}`;
+				return await coalesceRead(inFlightPulse, key, () => callHubUi(root, input));
+			}
 			try {
 				const remoteRes = await callHubUi(root, input);
-				if (action === "overview" && remoteRes && typeof remoteRes === "object") {
-					return {
-						...remoteRes,
-						federation: {
-							...(remoteRes.federation ?? {}),
-							hubOnline: true,
-							viewingViaSpoke: {
-								nodeId: localNodeId,
-								nodeLabel: settings.federation.nodeLabel || localNodeId,
-								hubNodeId: settings.federation.hub.nodeId,
-								hubUrl: settings.federation.hub.url,
-							},
-						},
-					};
-				}
 				return remoteRes;
 			} catch (err) {
-				if (action === "overview") {
-					const fallback = buildLocalOverviewPayload({ hubOffline: true, localSettings: settings });
-					fallback.federation.viewingViaSpoke = {
-						nodeId: localNodeId,
-						nodeLabel: settings.federation.nodeLabel || localNodeId,
-						hubNodeId: settings.federation.hub.nodeId,
-						hubUrl: settings.federation.hub.url,
-					};
-					return fallback;
-				}
 				if (action === "search") return { hits: searchTwinIndex(root, input), hubOffline: true };
 				if (action === "readDoc") return { ...readTwinDoc(root, input.path), hubOffline: true };
 				if (action === "capture" || action === "signal") {
@@ -301,8 +339,10 @@ export function createCompanionApi({
 		}
 
 		switch (action) {
-			case "overview":
-				return buildLocalOverviewPayload({ localSettings: settings });
+			case "overview": {
+				const key = `local\0${localOnly ? "1" : "0"}\0${scopeTag}`;
+				return await coalesceRead(inFlightOverview, key, () => buildLocalOverviewPayload());
+			}
 
 			case "syncNow": {
 				const pulse = await readPortfolioPulse(paths, { includePeers: true });
@@ -477,8 +517,10 @@ export function createCompanionApi({
 				return localSyncWorkspaces();
 			}
 
-			case "pulse":
-				return await readPortfolioPulse(paths);
+			case "pulse": {
+				const key = `local\0${localOnly ? "1" : "0"}\0${scopeTag}`;
+				return await coalesceRead(inFlightPulse, key, () => readPortfolioPulse(paths));
+			}
 
 			case "diff":
 				return readTwinCommitDiff(root, input.hash);
@@ -492,6 +534,9 @@ export function createCompanionApi({
 			default:
 				throw new Error(`Unknown companion action: ${action}`);
 		}
+		} finally {
+			if (isMutating) clearInFlightReads();
+		}
 	}
 
 	companion.scheduler = scheduler;
@@ -499,8 +544,13 @@ export function createCompanionApi({
 	companion.stopScheduler = () => scheduler.stop();
 
 	companion.handlePeerSignal = async (body = {}) => {
+		clearInFlightReads();
 		ensureTwinFiles(root);
-		return await ingestPeerSignalPayload(root, body);
+		try {
+			return await ingestPeerSignalPayload(root, body);
+		} finally {
+			clearInFlightReads();
+		}
 	};
 
 	companion.handleVaultSnapshot = (sinceCommit) => {
@@ -510,24 +560,28 @@ export function createCompanionApi({
 
 	companion.handlePeerRpc = async (body = {}) => {
 		ensureTwinFiles(root);
-		const curSettings = readTwinSettings(root);
 		const op = String(body?.op ?? "").trim();
 		const params = body?.params && typeof body.params === "object" ? body.params : {};
 		switch (op) {
 			case "pulse": {
-				const pulse = await readPortfolioPulse(paths, {
-					includePeers: false,
-					maxProjects: body.maxProjects ?? 16,
+				const maxProjects = body.maxProjects ?? 16;
+				const key = `peer-rpc\0${maxProjects}`;
+				return await coalesceRead(inFlightPulse, key, async () => {
+					const latestSettings = readTwinSettings(root);
+					const pulse = await readPortfolioPulse(paths, {
+						includePeers: false,
+						maxProjects,
+					});
+					const disc = discoverPortfolioWorkspaces(paths);
+					return {
+						nodeId: latestSettings.federation?.nodeId || "local",
+						nodeLabel: latestSettings.federation?.nodeLabel || latestSettings.federation?.nodeId || "local",
+						projects: pulse.projects ?? [],
+						registered: Object.keys(latestSettings.scope?.projects ?? {}),
+						discovered: disc.discovered ?? [],
+						modes: latestSettings.scope?.projects ?? {},
+					};
 				});
-				const disc = discoverPortfolioWorkspaces(paths);
-				return {
-					nodeId: curSettings.federation?.nodeId || "local",
-					nodeLabel: curSettings.federation?.nodeLabel || curSettings.federation?.nodeId || "local",
-					projects: pulse.projects ?? [],
-					registered: Object.keys(curSettings.scope?.projects ?? {}),
-					discovered: disc.discovered ?? [],
-					modes: curSettings.scope?.projects ?? {},
-				};
 			}
 			case "recent":
 				return await readRecentPortfolioEvidence(paths, { perProject: body.perProject ?? 4 });
@@ -538,16 +592,20 @@ export function createCompanionApi({
 			case "propose":
 				return await proposeToProjectLeader(paths, { ...params, fromPeerRpc: true });
 			case "set_scope":
+				clearInFlightReads();
 				return setProjectScopeMode(root, body.path || body.workspacePath, body.mode, body.extra ?? {});
 			case "add":
+				clearInFlightReads();
 				return localAddWorkspace(body.path, body.mode || "full");
 			case "remove": {
+				clearInFlightReads();
 				const target = String(body.path || body.workspacePath || "").trim();
 				const canonical = target ? canonicalProjectRootForPath(target) : target;
 				const next = removeProjectScope(root, canonical || target);
 				return { registered: Object.keys(next.scope.projects ?? {}), settings: next };
 			}
 			case "sync_workspaces":
+				clearInFlightReads();
 				return localSyncWorkspaces();
 			default:
 				throw new Error(`Unknown peer RPC op: ${op}`);

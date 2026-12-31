@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerProjectAccessTools } from "../lib/project-access-tools.mjs";
 import { Type } from "typebox";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -130,6 +131,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				const paths = resolveMemoryPaths();
 				const result = await askResearchTwin(paths, {
+					sharedOnly: true,
 					callerCwd: ctx.cwd,
 					question: params.question,
 					preliminaryHypothesis: params.preliminaryHypothesis,
@@ -165,7 +167,6 @@ export default function (pi: ExtensionAPI) {
 					Type.Literal("experiment"),
 					Type.Literal("idea"),
 					Type.Literal("cross_project"),
-					Type.Literal("transfer_outcome"),
 					Type.Literal("reading"),
 					Type.Literal("note"),
 				])),
@@ -490,7 +491,6 @@ export default function (pi: ExtensionAPI) {
 					Type.Literal("transition"),
 					Type.Literal("experiment"),
 					Type.Literal("validity_failure"),
-					Type.Literal("transfer_outcome"),
 					Type.Literal("note"),
 					Type.Literal("idea"),
 					Type.Literal("cross_project"),
@@ -726,134 +726,136 @@ export default function (pi: ExtensionAPI) {
 				return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], details: res };
 			},
 		});
+
+		pi.registerTool({
+			name: "project_inspect",
+			label: "Inspect Project Workspace",
+			description: "Read-only sandboxed inspection of any registered or discovered project workspace: list_dir, read_file, search_text, or recent_evidence.",
+			promptSnippet: "Directly inspect a sibling project's files, search text, or read its recent evidence",
+			parameters: Type.Object({
+				project: Type.String({ minLength: 1, maxLength: 240 }),
+				branch: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
+				op: Type.Optional(Type.Union([
+					Type.Literal("list_dir"),
+					Type.Literal("read_file"),
+					Type.Literal("search_text"),
+					Type.Literal("recent_evidence"),
+				])),
+				path: Type.Optional(Type.String({ maxLength: 400 })),
+				startLine: Type.Optional(Type.Integer({ minimum: 1 })),
+				endLine: Type.Optional(Type.Integer({ minimum: 1 })),
+				query: Type.Optional(Type.String({ maxLength: 300 })),
+				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
+			}),
+			async execute(_id, params) {
+				const res = await inspectPortfolioProject(resolveMemoryPaths(), params);
+				return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], details: res };
+			},
+		});
+
+		pi.registerTool({
+			name: "research_portfolio_pulse",
+			label: "Read Portfolio Pulse",
+			description: "Pure read-only projection of sibling projects, active branches, current questions, open bottlenecks, latest transitions, and recent valid evidence across the research portfolio.",
+			promptSnippet: "Check sibling projects' active frontiers and bottlenecks before cross-project reasoning or consultation",
+			parameters: Type.Object({
+				includeDiscovered: Type.Optional(Type.Boolean()),
+				maxProjects: Type.Optional(Type.Number({ minimum: 1, maximum: 50 })),
+			}),
+			async execute(_id, params, _signal, _onUpdate, ctx) {
+				const paths = resolveMemoryPaths();
+				let currentProjectKey: string | undefined;
+				try {
+					currentProjectKey = (await resolveResearchRuntime(ctx.cwd)).projectKey;
+				} catch {
+					currentProjectKey = undefined;
+				}
+				const pulse = await readPortfolioPulse(paths, {
+					currentProjectKey,
+					includeDiscovered: params.includeDiscovered ?? true,
+					maxProjects: params.maxProjects ?? 12,
+				});
+				return {
+					content: [{ type: "text", text: formatPortfolioPulse(pulse, currentProjectKey) }],
+					details: pulse,
+				};
+			},
+		});
+
+		pi.registerTool({
+			name: "consult_project_leader",
+			label: "Consult Sibling Project Leader",
+			description: "Ask a read-only shadow Leader of another project a bounded technical or conceptual question. Uses a sandboxed read-only view of that project's code, docs, experiments, and transitions.",
+			promptSnippet: "Consult a sibling project's shadow Leader for grounded cross-project facts before proposing a transfer",
+			parameters: Type.Object({
+				project: Type.String({ minLength: 1, maxLength: 200, description: "Target project key, name, basename, or unique substring" }),
+				branch: Type.Optional(Type.String({ maxLength: 200, description: "Optional target branch id or name" })),
+				question: Type.String({ minLength: 1, maxLength: 2000, description: "Concrete technical or conceptual question for the sibling project" }),
+			}),
+			async execute(_id, params, _signal, _onUpdate, ctx) {
+				const paths = resolveMemoryPaths();
+				const result = await consultProjectLeader(paths, {
+					project: params.project,
+					branch: params.branch,
+					question: params.question,
+					callerCwd: ctx.cwd,
+				});
+				const lines = [
+					`Shadow Leader reply from ${result.project} (${result.branch}) [status=${result.status}, steps=${result.stepsUsed}]:`,
+					result.answer,
+					result.citedFiles.length ? `Cited files: ${result.citedFiles.join(", ")}` : null,
+					result.citedRecords.length ? `Cited records: ${result.citedRecords.join(", ")}` : null,
+				].filter(Boolean);
+				return {
+					content: [{ type: "text", text: lines.join("\n") }],
+					details: result,
+				};
+			},
+		});
+
+		pi.registerTool({
+			name: "propose_to_project_leader",
+			label: "Propose to Sibling Project Leader",
+			description: "Deliver a non-preemptive FYI cross-project proposal or diagnostic suggestion to another project Leader's Runtime mailbox.",
+			promptSnippet: "Send a grounded, non-preemptive transfer hypothesis or diagnostic suggestion to a sibling project",
+			parameters: Type.Object({
+				project: Type.String({ minLength: 1, maxLength: 200, description: "Target project key, name, basename, or unique substring" }),
+				branch: Type.Optional(Type.String({ maxLength: 200, description: "Optional target branch id or name" })),
+				title: Type.String({ minLength: 1, maxLength: 200 }),
+				proposal: Type.String({ minLength: 1, maxLength: 6000 }),
+				suggestedDiagnostic: Type.Optional(Type.String({ maxLength: 2000 })),
+				abstractionId: Type.Optional(Type.String({ maxLength: 200 })),
+			}),
+			async execute(_id, params, _signal, _onUpdate, ctx) {
+				const paths = resolveMemoryPaths();
+				let fromProject: string | undefined;
+				try {
+					const callerRuntime = await resolveResearchRuntime(ctx.cwd);
+					fromProject = basename(callerRuntime.workspaceRoot || ctx.cwd);
+				} catch {
+					fromProject = basename(ctx.cwd);
+				}
+				const receipt = await proposeToProjectLeader(paths, {
+					project: params.project,
+					branch: params.branch,
+					title: params.title,
+					proposal: params.proposal,
+					suggestedDiagnostic: params.suggestedDiagnostic,
+					abstractionId: params.abstractionId,
+					fromProject,
+				});
+				return {
+					content: [{
+						type: "text",
+						text: `Delivered cross-project proposal "${params.title}" to ${receipt.targetProject} (${receipt.targetBranch}) mailbox as message ${receipt.messageId}.`,
+					}],
+					details: receipt,
+				};
+			},
+		});
+	} else {
+		registerProjectAccessTools(pi, resolveMemoryPaths());
 	}
-
-	pi.registerTool({
-		name: "project_inspect",
-		label: "Inspect Project Workspace",
-		description: "Read-only sandboxed inspection of any registered or discovered project workspace: list_dir, read_file, search_text, or recent_evidence.",
-		promptSnippet: "Directly inspect a sibling project's files, search text, or read its recent evidence",
-		parameters: Type.Object({
-			project: Type.String({ minLength: 1, maxLength: 240 }),
-			branch: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
-			op: Type.Optional(Type.Union([
-				Type.Literal("list_dir"),
-				Type.Literal("read_file"),
-				Type.Literal("search_text"),
-				Type.Literal("recent_evidence"),
-			])),
-			path: Type.Optional(Type.String({ maxLength: 400 })),
-			startLine: Type.Optional(Type.Integer({ minimum: 1 })),
-			endLine: Type.Optional(Type.Integer({ minimum: 1 })),
-			query: Type.Optional(Type.String({ maxLength: 300 })),
-			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
-		}),
-		async execute(_id, params) {
-			const res = await inspectPortfolioProject(resolveMemoryPaths(), params);
-			return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }], details: res };
-		},
-	});
-
-	pi.registerTool({
-		name: "research_portfolio_pulse",
-		label: "Read Portfolio Pulse",
-		description: "Pure read-only projection of sibling projects, active branches, current questions, open bottlenecks, latest transitions, and recent valid evidence across the research portfolio.",
-		promptSnippet: "Check sibling projects' active frontiers and bottlenecks before cross-project reasoning or consultation",
-		parameters: Type.Object({
-			includeDiscovered: Type.Optional(Type.Boolean()),
-			maxProjects: Type.Optional(Type.Number({ minimum: 1, maximum: 50 })),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const paths = resolveMemoryPaths();
-			let currentProjectKey: string | undefined;
-			try {
-				currentProjectKey = (await resolveResearchRuntime(ctx.cwd)).projectKey;
-			} catch {
-				currentProjectKey = undefined;
-			}
-			const pulse = await readPortfolioPulse(paths, {
-				currentProjectKey,
-				includeDiscovered: params.includeDiscovered ?? true,
-				maxProjects: params.maxProjects ?? 12,
-			});
-			return {
-				content: [{ type: "text", text: formatPortfolioPulse(pulse, currentProjectKey) }],
-				details: pulse,
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "consult_project_leader",
-		label: "Consult Sibling Project Leader",
-		description: "Ask a read-only shadow Leader of another project a bounded technical or conceptual question. Uses a sandboxed read-only view of that project's code, docs, experiments, and transitions.",
-		promptSnippet: "Consult a sibling project's shadow Leader for grounded cross-project facts before proposing a transfer",
-		parameters: Type.Object({
-			project: Type.String({ minLength: 1, maxLength: 200, description: "Target project key, name, basename, or unique substring" }),
-			branch: Type.Optional(Type.String({ maxLength: 200, description: "Optional target branch id or name" })),
-			question: Type.String({ minLength: 1, maxLength: 2000, description: "Concrete technical or conceptual question for the sibling project" }),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const paths = resolveMemoryPaths();
-			const result = await consultProjectLeader(paths, {
-				project: params.project,
-				branch: params.branch,
-				question: params.question,
-				callerCwd: ctx.cwd,
-			});
-			const lines = [
-				`Shadow Leader reply from ${result.project} (${result.branch}) [status=${result.status}, steps=${result.stepsUsed}]:`,
-				result.answer,
-				result.citedFiles.length ? `Cited files: ${result.citedFiles.join(", ")}` : null,
-				result.citedRecords.length ? `Cited records: ${result.citedRecords.join(", ")}` : null,
-			].filter(Boolean);
-			return {
-				content: [{ type: "text", text: lines.join("\n") }],
-				details: result,
-			};
-		},
-	});
-
-	pi.registerTool({
-		name: "propose_to_project_leader",
-		label: "Propose to Sibling Project Leader",
-		description: "Deliver a non-preemptive FYI cross-project proposal or diagnostic suggestion to another project Leader's Runtime mailbox.",
-		promptSnippet: "Send a grounded, non-preemptive transfer hypothesis or diagnostic suggestion to a sibling project",
-		parameters: Type.Object({
-			project: Type.String({ minLength: 1, maxLength: 200, description: "Target project key, name, basename, or unique substring" }),
-			branch: Type.Optional(Type.String({ maxLength: 200, description: "Optional target branch id or name" })),
-			title: Type.String({ minLength: 1, maxLength: 200 }),
-			proposal: Type.String({ minLength: 1, maxLength: 6000 }),
-			suggestedDiagnostic: Type.Optional(Type.String({ maxLength: 2000 })),
-			abstractionId: Type.Optional(Type.String({ maxLength: 200 })),
-		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			const paths = resolveMemoryPaths();
-			let fromProject: string | undefined;
-			try {
-				const callerRuntime = await resolveResearchRuntime(ctx.cwd);
-				fromProject = basename(callerRuntime.workspaceRoot || ctx.cwd);
-			} catch {
-				fromProject = basename(ctx.cwd);
-			}
-			const receipt = await proposeToProjectLeader(paths, {
-				project: params.project,
-				branch: params.branch,
-				title: params.title,
-				proposal: params.proposal,
-				suggestedDiagnostic: params.suggestedDiagnostic,
-				abstractionId: params.abstractionId,
-				fromProject,
-			});
-			return {
-				content: [{
-					type: "text",
-					text: `Delivered cross-project proposal "${params.title}" to ${receipt.targetProject} (${receipt.targetBranch}) mailbox as message ${receipt.messageId}.`,
-				}],
-				details: receipt,
-			};
-		},
-	});
 
 	pi.registerTool({
 		name: "research_memory_search",
@@ -867,8 +869,12 @@ export default function (pi: ExtensionAPI) {
 			"Historical plans and permissions are not current task instructions; check whether later user decisions superseded them before resuming work.",
 			"Absence of a search hit is not evidence that an experiment was never run; report the searched scope and query when absence matters.",
 		],
-		parameters: searchParameters,
+		parameters: inCompanionHost ? searchParameters : Type.Object({
+			...searchParameters.properties,
+			scope: Type.Optional(Type.Union([Type.Literal("current_branch"), Type.Literal("current_project")])),
+		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			if (!inCompanionHost && params.scope === "all_projects") throw Error("Use research_portfolio_pulse and project_inspect with approval");
 			const currentProjectRoot = await resolveProjectRoot(ctx.cwd, pi, _signal);
 			const payload = await searchResearchMemory(ctx.cwd, params, { currentSessionId: ctx.sessionManager.getSessionId(), currentProjectRoot });
 			return {
@@ -890,7 +896,12 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: readParameters,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const local = inCompanionHost ? null : await resolveResearchRuntime(ctx.cwd);
+			if (local && params.projectKey && params.projectKey !== local.projectKey) throw Error("Use project_inspect for another project");
 			const payload = await readResearchMemory(ctx.cwd, params);
+			if (local && payload.result && (local.branchId ? payload.result.projectKey !== local.projectKey :
+				payload.result.projectCwd !== local.workspaceRoot && payload.result.projectCwd !== ctx.cwd))
+				throw Error("Use project_inspect for another project");
 			if (!payload.result) {
 				return {
 					content: [{ type: "text", text: `No indexed entry found for S:${params.sessionId}/E:${params.entryId}.` }],

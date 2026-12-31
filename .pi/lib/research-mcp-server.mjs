@@ -437,12 +437,12 @@ export async function readSessionTail(path, { limit = 20, maxChars = 12000 } = {
 	}
 }
 
-async function leaderSessions(workspace, { branchId, sessionId, limit = 20 }) {
-	let runtime = await resolveResearchRuntime(workspace);
+export async function leaderSessions(workspace, { branchId, sessionId, limit = 20, directory = sessionDir, targetRuntime }) {
+	let runtime = targetRuntime ?? await resolveResearchRuntime(workspace);
 	if (branchId && branchId !== runtime.branchId) runtime = await selectResearchBranch(runtime, branchId);
 	const snapshot = await readRuntimeSnapshot(runtime);
 	const current = snapshot.attachments.find(item => item.actorId === RESEARCH_LEADER_ACTOR_ID)?.sessionId;
-	const candidates = discoverSessionHeaders(sessionDir)
+	const candidates = discoverSessionHeaders(directory)
 		.filter(header => (!sessionId || header.id === sessionId) && typeof header.cwd === "string")
 		.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
 	const sessions = [];

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { redactConversationText } from "./sensitive-text.mjs";
 
@@ -212,15 +212,58 @@ export function computeEffectiveConfidence(frontmatter = {}) {
 
 // --- SQLite Index Engine ---
 
+const MAX_INDEX_CACHE_ENTRIES = 64;
+const initializedIndexDbs = new Set();
+const syncFreshness = new Map();
+
+function boundedSetAdd(set, key, max = MAX_INDEX_CACHE_ENTRIES) {
+	set.delete(key);
+	set.add(key);
+	while (set.size > max) {
+		const oldest = set.values().next().value;
+		if (oldest === undefined) break;
+		set.delete(oldest);
+	}
+}
+
+function boundedMapSet(map, key, value, max = MAX_INDEX_CACHE_ENTRIES) {
+	map.delete(key);
+	map.set(key, value);
+	while (map.size > max) {
+		const oldest = map.keys().next().value;
+		if (oldest === undefined) break;
+		map.delete(oldest);
+	}
+}
+
+function indexDbIdentity(dbPath) {
+	try {
+		const st = statSync(dbPath);
+		if (!st.isFile() || st.size === 0) return null;
+		return `${resolve(dbPath)}\0${st.dev}:${st.ino}`;
+	} catch {
+		return null;
+	}
+}
+
 export function indexDbPath(root) {
 	return join(root, "twin-index-v4.sqlite");
 }
 
 function openIndexDb(root) {
-	const db = new DatabaseSync(indexDbPath(root));
-	db.exec("PRAGMA busy_timeout=5000;");
-	db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-	db.exec(`
+	const dbPath = indexDbPath(root);
+	const existingKey = indexDbIdentity(dbPath);
+	const alreadyInitialized = existingKey !== null && initializedIndexDbs.has(existingKey);
+	const db = new DatabaseSync(dbPath);
+	if (alreadyInitialized) {
+		db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;");
+		boundedSetAdd(initializedIndexDbs, existingKey);
+		return db;
+	}
+	try {
+		db.exec("PRAGMA busy_timeout=5000;");
+		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+		db.exec(`
 		CREATE TABLE IF NOT EXISTS twin_meta (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
@@ -305,8 +348,14 @@ function openIndexDb(root) {
 			motifs_json TEXT NOT NULL DEFAULT '[]'
 		);
 	`);
-	db.prepare("INSERT OR REPLACE INTO twin_meta(key, value) VALUES('schema_version', ?)").run(INDEX_SCHEMA_VERSION);
-	return db;
+		db.prepare("INSERT OR REPLACE INTO twin_meta(key, value) VALUES('schema_version', ?)").run(INDEX_SCHEMA_VERSION);
+		const createdKey = indexDbIdentity(dbPath);
+		if (createdKey) boundedSetAdd(initializedIndexDbs, createdKey);
+		return db;
+	} catch (error) {
+		db.close();
+		throw error;
+	}
 }
 
 function listDocFilesOnDisk(root) {
@@ -423,11 +472,45 @@ function parseDocForIndex(file, rawText, st) {
 	};
 }
 
-export function syncTwinIndex(root) {
+export function syncTwinIndex(root, { force = false } = {}) {
 	if (!existsSync(root)) return { synced: 0, deleted: 0 };
+	const rootKey = resolve(root);
+	const dbPath = indexDbPath(root);
+	const files = listDocFilesOnDisk(root);
+	const fileStats = new Array(files.length);
+	const currentSigs = new Map();
+	for (let i = 0; i < files.length; i += 1) {
+		const file = files[i];
+		const st = statSync(file.absPath);
+		fileStats[i] = st;
+		currentSigs.set(file.relPath, `${st.mtimeMs}:${st.size}:${st.ino}`);
+	}
+
+	const preDbKey = indexDbIdentity(dbPath);
+	const cached = syncFreshness.get(rootKey);
+	if (
+		!force
+		&& cached
+		&& preDbKey !== null
+		&& cached.dbKey === preDbKey
+		&& initializedIndexDbs.has(preDbKey)
+		&& cached.files.size === currentSigs.size
+	) {
+		let allMatch = true;
+		for (const [relPath, sig] of currentSigs) {
+			if (cached.files.get(relPath) !== sig) {
+				allMatch = false;
+				break;
+			}
+		}
+		if (allMatch) {
+			boundedMapSet(syncFreshness, rootKey, cached);
+			return { synced: 0, deleted: 0 };
+		}
+	}
+
 	const db = openIndexDb(root);
 	try {
-		const files = listDocFilesOnDisk(root);
 		const diskPaths = new Set(files.map((f) => f.relPath));
 		const existingRows = db.prepare("SELECT path, mtime_ms, content_hash FROM twin_docs").all();
 		const existingByPath = new Map(existingRows.map((r) => [r.path, r]));
@@ -473,16 +556,21 @@ export function syncTwinIndex(root) {
 			const insOrig = db.prepare("INSERT OR REPLACE INTO twin_doc_origins(doc_id, origin_ref, proposer, root_hash) VALUES(?, ?, ?, ?)");
 			const clearWatch = db.prepare("DELETE FROM twin_watches WHERE doc_id = ?");
 			const insWatch = db.prepare("INSERT INTO twin_watches(doc_id, project_key, project_name, watch_kind, watch_value) VALUES(?, ?, ?, ?, ?)");
+			const updateMtime = db.prepare("UPDATE twin_docs SET mtime_ms = ? WHERE path = ?");
 
 			let synced = 0;
-			for (const file of files) {
-				const st = statSync(file.absPath);
+			for (let i = 0; i < files.length; i += 1) {
+				const file = files[i];
+				const st = fileStats[i];
 				const prev = existingByPath.get(file.relPath);
-				if (prev && prev.mtime_ms === Math.floor(st.mtimeMs)) continue;
+				const prevSig = cached?.files?.get(file.relPath);
+				const curSig = currentSigs.get(file.relPath);
+				const sameMsMutation = prevSig !== undefined && prevSig !== curSig;
+				if (prev && !sameMsMutation && prev.mtime_ms === Math.floor(st.mtimeMs)) continue;
 				const rawText = readFileSync(file.absPath, "utf8");
 				const hash = sha256(rawText);
 				if (prev && prev.content_hash === hash) {
-					db.prepare("UPDATE twin_docs SET mtime_ms = ? WHERE path = ?").run(Math.floor(st.mtimeMs), file.relPath);
+					updateMtime.run(Math.floor(st.mtimeMs), file.relPath);
 					continue;
 				}
 				const doc = parseDocForIndex(file, rawText, st);
@@ -508,6 +596,8 @@ export function syncTwinIndex(root) {
 				synced += 1;
 			}
 			db.exec("COMMIT");
+			const postDbKey = indexDbIdentity(dbPath);
+			if (postDbKey) boundedMapSet(syncFreshness, rootKey, { dbKey: postDbKey, files: currentSigs });
 			return { synced, deleted };
 		} catch (error) {
 			db.exec("ROLLBACK");
@@ -520,13 +610,14 @@ export function syncTwinIndex(root) {
 
 export function rebuildTwinIndex(root) {
 	if (!existsSync(root)) return { synced: 0, deleted: 0 };
+	syncFreshness.delete(resolve(root));
 	const db = openIndexDb(root);
 	try {
 		db.exec("DELETE FROM twin_doc_origins; DELETE FROM twin_watches; DELETE FROM twin_docs;");
 	} finally {
 		db.close();
 	}
-	return syncTwinIndex(root);
+	return syncTwinIndex(root, { force: true });
 }
 
 function formatIndexedRow(row, score = 0) {

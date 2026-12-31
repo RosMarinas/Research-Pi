@@ -170,6 +170,8 @@ pi companion dots                                              # 查看 Dots / C
 
 MCP 服务 `pi companion mcp`（v4.0.0）提供 15 个对等工具：`twin_overview`、`twin_search`、`twin_read_doc`、`twin_patch_doc`、`twin_write_doc`、`twin_delete_note`、`twin_signal`、`twin_pending_signals`、`twin_cards`、`twin_routines`、`twin_settings`、`twin_history`、`project_pulse`、`project_inspect`、`project_consult`。
 
+普通项目 Leader 可以通过审批读取本机和另一台已配对设备上的项目。权限管理、跨项目咨询、历史记录和迁移反馈见 [Leader 跨项目访问](project-access.md)。
+
 ## 2. 怎样描述科研任务
 
 不需要写成固定表单。至少让 Pi 知道研究目标、现象或已有证据，以及什么结果会改变判断。例如：
@@ -258,7 +260,7 @@ Git 项目首次启动时，Research Pi 会通过本地 `.git/info/exclude` 隐�
 - `subagent`：把工具密集或长程执行交给独立 Codex 上下文，或请求一个只读第二意见。进度使用自然语言 `phase=commentary`，结构化结果由一次性的 `submit_research_pi_result` 提交，最后只保留简短 `phase=final_answer` acknowledgement；executor 用 `outcome=succeeded|partial|blocked|failed` 与 `goal_satisfied` 表达委派结果，不把 turn 的 `completed` 当作任务成功。Pi 仍负责研究规划与证据判断。
 - `/watch`：按需打开 Codex 客观执行面板；左右切换 Action，Tab 或上下切换 overview/activity/agents，`q`/`Esc` 关闭。观察内容不进入模型上下文。
 - `/actors`（等同 `/actors active`）、`/inbox`：查看当前 active/waiting 的 project Runtime Actors 与 durable mailbox；`/actors all` 查看历史注册和 suspended Actors。
-- `/message`、`/steer`：面向 Actor 通信；在当前会话直接输入或使用 `/squeue 内容` 可排队，`/steer 内容` 可引导当前任务。
+- `/message`、`/steer`：面向 Actor 通信；任务运行中，Enter 默认以 Steer 引导当前任务。选择 Queue 或输入 `/squeue 内容` 可等任务结束后发送。展开 Web 的 Queued 面板即可编辑、删除或把单条排队消息转为 Steer。终端输入 `/squeue` 可管理当前会话的排队消息。忙碌的 Antigravity 仅支持排队。
 - `/runtime`（或 `/runtime board`）：打开 Project 控制面；左右或 Tab 切换 overview/actors/messages/sessions，`r` 手动刷新，`v` 查看完整 ProjectView。Actors 页用上下键选择，Enter 或 `w` 直接打开对应 Codex Watch。面板不进入模型上下文，也不后台轮询。需要注意的 Runtime 状态会通过 editor 上方的自折叠 Dock 显示。
 - `/runtime health|recommend|view`：查看 Project Runtime 健康度、只读生命周期建议或当前 ProjectView。
 - `/runtime analysis [reason]`：把当前 Session 原地切为 Analysis Session；释放 Leader attachment，但保留 ProjectView 供只读讨论。

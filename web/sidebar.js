@@ -23,11 +23,31 @@ export function createSidebar({
   openTile,
   runtimePane,
   refreshRoster,
+  getActorUnread = () => null,
+  getWorktreeUnread = () => null,
 }) {
   const groupHeaders = new Map();
   const treeViews = new WeakMap();
   let activeMenuId = null;
   const busyHosts = new Set();
+  function formatUnread(count) {
+    return count > 99 ? "99+" : String(count);
+  }
+  function updateUnreadBadge(badge, info) {
+    const count = Number(info?.count) || 0;
+    if (count <= 0) return false;
+    const urgent = Boolean(info?.urgent);
+    const text = formatUnread(count);
+    if (badge.textContent !== text) badge.textContent = text;
+    badge.dataset.urgent = String(urgent);
+    const label =
+      count +
+      (count === 1 ? " unread message" : " unread messages") +
+      (urgent ? " (needs attention)" : "");
+    badge.title = label;
+    badge.setAttribute("aria-label", label);
+    return true;
+  }
   if (typeof document !== "undefined") {
     document.addEventListener("pointerdown", (event) => {
       if (activeMenuId && !event.target?.closest?.(".worktree-line")) {
@@ -50,6 +70,7 @@ export function createSidebar({
     const titleSpan = make("span", "");
     const statusBadge = make("small", "actor-status");
     const branchBadge = make("small", "tree-branch");
+    const unreadBadge = make("span", "unread-badge");
     button.append(branch, titleSpan);
     button.onclick = () => {
       const ws = getWorkspace();
@@ -171,7 +192,12 @@ export function createSidebar({
       };
 
       const results = make("div", "actor-results");
-      let lastRoster, lastCurrent, lastIsCurrent, lastLoading, lastError;
+      let lastRoster,
+        lastCurrent,
+        lastIsCurrent,
+        lastLoading,
+        lastError,
+        lastUnreadSig;
       const rowCache = new Map();
       const filter = make("input", "");
       filter.type = "search";
@@ -189,13 +215,21 @@ export function createSidebar({
         isCurrent = p === getWorkspace().project,
         force = false,
       ) => {
+        const unreadSig = rows
+          .map((a) => {
+            const u = getActorUnread(p, a.id);
+            return u?.count ? `${a.id}:${u.count}:${u.urgent ? 1 : 0}` : "";
+          })
+          .filter(Boolean)
+          .join(",");
         if (
           !force &&
           rows === lastRoster &&
           current === lastCurrent &&
           isCurrent === lastIsCurrent &&
           items.loading === lastLoading &&
-          items.error === lastError
+          items.error === lastError &&
+          unreadSig === lastUnreadSig
         )
           return;
         lastRoster = rows;
@@ -203,6 +237,7 @@ export function createSidebar({
         lastIsCurrent = isCurrent;
         lastLoading = items.loading;
         lastError = items.error;
+        lastUnreadSig = unreadSig;
         filter.hidden = !isCurrent || (!items.search && !items.query);
         find.hidden = !isCurrent || rows.length < 5;
         const next = [];
@@ -215,6 +250,7 @@ export function createSidebar({
                 .includes(query)
             : items.all ||
               a.id === current ||
+              (getActorUnread(p, a.id)?.count || 0) > 0 ||
               (["completed", "cancelled"].includes(a.status) &&
                 Date.now() - Date.parse(a.updatedAt) < 300000) ||
               [
@@ -257,6 +293,17 @@ export function createSidebar({
           }
           statusLabel(status, a.status);
           if (a.role) status.append(document.createTextNode(" · " + a.role));
+          const actorUnread = getActorUnread(p, a.id);
+          let actorUnreadBadge = b.querySelector(".unread-badge");
+          if (actorUnread?.count > 0) {
+            if (!actorUnreadBadge) {
+              actorUnreadBadge = make("span", "unread-badge");
+              b.append(actorUnreadBadge);
+            }
+            updateUnreadBadge(actorUnreadBadge, actorUnread);
+          } else if (actorUnreadBadge) {
+            actorUnreadBadge.remove();
+          }
           next.push(cached.node);
         }
         if (!rows.length)
@@ -328,14 +375,13 @@ export function createSidebar({
         if (showStatus) statusLabel(statusBadge, hostPhase || p.leaderStatus);
         else if (showBranch && branchBadge.textContent !== p.treeLabel)
           branchBadge.textContent = p.treeLabel;
-        reconcile(
-          button,
-          showStatus
-            ? [branch, titleSpan, statusBadge]
-            : showBranch
-              ? [branch, titleSpan, branchBadge]
-              : [branch, titleSpan],
-        );
+        const worktreeUnread = getWorktreeUnread(p);
+        const hasWorktreeUnread = updateUnreadBadge(unreadBadge, worktreeUnread);
+        const buttonChildren = [branch, titleSpan];
+        if (showStatus) buttonChildren.push(statusBadge);
+        else if (showBranch) buttonChildren.push(branchBadge);
+        if (hasWorktreeUnread) buttonChildren.push(unreadBadge);
+        reconcile(button, buttonChildren);
         const shouldDrag = isCurrent && Boolean(p.connected);
         if (shouldDrag && !dragBound) {
           bindDrag(button, "leader", p);
@@ -392,18 +438,43 @@ export function createSidebar({
       const label = trees[0].projectName || trees[0].name;
       const inGroup = trees.some((p) => p === project);
       const expanded = expandedRepos.has(groupKey);
-      let groupButton = groupHeaders.get(groupKey);
-      if (!groupButton) {
-        groupButton = make("button", "project");
-        groupHeaders.set(groupKey, groupButton);
-        groupButton.append(
-          make("span", "", "▱"),
-          make("b", "", label),
-          make("span", "", expanded ? "⌄" : "›"),
-        );
+      let group = groupHeaders.get(groupKey);
+      if (!group) {
+        const button = make("button", "project");
+        const folder = make("span", "", "▱");
+        const title = make("b", "", label);
+        const badge = make("span", "unread-badge");
+        const chevron = make("span", "", expanded ? "⌄" : "›");
+        button.append(folder, title, chevron);
+        group = { button, folder, title, badge, chevron };
+        groupHeaders.set(groupKey, group);
       }
-      groupButton.querySelector("b").textContent = label;
-      icon(groupButton.lastElementChild, expanded ? "⌄" : "›");
+      const groupButton = group.button;
+      group.title.textContent = label;
+      icon(group.chevron, expanded ? "⌄" : "›");
+      let groupUnreadCount = 0;
+      let groupUnreadUrgent = false;
+      if (!expanded) {
+        for (const tree of trees) {
+          const u = getWorktreeUnread(tree);
+          if (u?.count > 0) {
+            groupUnreadCount += u.count;
+            if (u.urgent) groupUnreadUrgent = true;
+          }
+        }
+      }
+      const hasGroupUnread =
+        !expanded &&
+        updateUnreadBadge(group.badge, {
+          count: groupUnreadCount,
+          urgent: groupUnreadUrgent,
+        });
+      reconcile(
+        groupButton,
+        hasGroupUnread
+          ? [group.folder, group.title, group.badge, group.chevron]
+          : [group.folder, group.title, group.chevron],
+      );
       groupButton.setAttribute("aria-expanded", String(expanded));
       groupButton.title = trees.find((p) => p.main)?.cwd || trees[0].cwd;
       groupButton.onclick = () => {

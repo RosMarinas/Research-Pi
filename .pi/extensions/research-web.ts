@@ -39,6 +39,7 @@ const RECONNECT_MAX_MS = 10_000;
 const TOOL_UPDATE_THROTTLE_MS = 250;
 const ACTIVE_TURN_STATE_DEBOUNCE_MS = 400;
 const MAX_SEEN_EVENT_ACTORS = 64;
+const MAX_LAST_TOOL_UPDATE_ENTRIES = 256;
 
 function slimWebAgentEvent(type: string, event: any): any | null {
 	if (!event) return null;
@@ -151,9 +152,12 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 	});
 	let statsLeaf: string | null | undefined;
 	let tokens: unknown;
+	let cachedEntriesKey: string | undefined;
+	let cachedEntries: any[] | undefined;
 	const state = () => {
 		const ctx = context;
 		if (!ctx) return { ready: false };
+		const sessionId = ctx.sessionManager.getSessionId();
 		const leafId = ctx.sessionManager.getLeafId();
 		if (statsLeaf !== leafId || !tokens) {
 			try {
@@ -162,11 +166,22 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 			} catch {}
 		}
 		const blobsDir = resolveMediaBlobsDir(ctx.sessionManager?.getSessionFile?.());
+		const branch = ctx.sessionManager.getBranch();
+		const lastBranchId = branch.length ? (branch[branch.length - 1]?.id ?? "") : "";
+		const entriesKey = `${sessionId}\0${leafId ?? ""}\0${branch.length}\0${lastBranchId}\0${blobsDir ?? ""}`;
+		let entries: any[];
+		if (cachedEntries !== undefined && cachedEntriesKey === entriesKey) {
+			entries = cachedEntries;
+		} else {
+			entries = publicWebEntries(branch, { blobsDir });
+			cachedEntriesKey = entriesKey;
+			cachedEntries = entries;
+		}
 		return {
-			ready: true, sessionId: ctx.sessionManager.getSessionId(), name: pi.getSessionName() ?? "Research Pi",
+			ready: true, sessionId, name: pi.getSessionName() ?? "Research Pi",
 			cwd: ctx.cwd, idle: ctx.isIdle(), model: modelView(ctx.model), thinking: pi.getThinkingLevel(),
 			leafId, tokens, webCatalogId, preferences:webTree()?.preferences(), treeNavigation: !!webTree(), skipBranchSummaryPrompt: webTree()?.skipPrompt,
-			turn: webTree()?.turnState(), usage: ctx.getContextUsage(), entries: publicWebEntries(ctx.sessionManager.getBranch(), { blobsDir }),
+			turn: webTree()?.turnState(), usage: ctx.getContextUsage(), entries,
 			dialogs: dialogs?.list() ?? [], nativePrompt, statuses: Object.fromEntries(statuses),
 		};
 	};
@@ -255,6 +270,11 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				return sessionHost.workflow.start(request.sessionId,request.id,params.name,params);
 			case "workflow.action": return sessionHost?.workflow.action(request.sessionId,params);
 			case "session.controls": {
+				if (params.name === "queue.item" && params.change?.actorId) {
+					if (!watch) throw Error("Runtime is not ready");
+					const { changeQueuedSubagentTurn } = await import("../lib/runtime-subagents.mjs");
+					return changeQueuedSubagentTurn(watch.runtime, ctx, params.change);
+				}
 				if (!sessionHost || (params.change && (nativePrompt || dialogs?.list().length))) throw Error("Finish the pending dialog first");
 				return sessionHost.controls(params.name,params.change);
 			}
@@ -279,9 +299,9 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 					content.push({ type: "image", mimeType: image.mimeType, data: image.data });
 				}
 				if (sessionHost) return sessionHost.prompt(message || "Describe these images.", {
-					images, expandPromptTemplates:false, streamingBehavior:params.behavior === "steer" ? "steer" : "followUp",
+					images, expandPromptTemplates:false, streamingBehavior:params.behavior === "followUp" ? "followUp" : "steer",
 				}, (err: Error) => publish({type:"notice", message:err.message, kind:"error"}));
-				pi.sendUserMessage(images.length ? content : message, { deliverAs: params.behavior === "steer" ? "steer" : "followUp" });
+				pi.sendUserMessage(images.length ? content : message, { deliverAs: params.behavior === "followUp" ? "followUp" : "steer" });
 				return { accepted: true };
 			}
 			case "tree.navigate":
@@ -426,6 +446,8 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		generation++;
 		webCatalogId = randomUUID();
 		context = ctx;
+		cachedEntriesKey = undefined;
+		cachedEntries = undefined;
 		connected = false;
 		reconnectDelayMs = RECONNECT_MIN_MS;
 		unsubscribeTurn?.();
@@ -552,7 +574,13 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				const now = Date.now();
 				const last = lastToolUpdateAt.get(key) ?? 0;
 				if (now - last < TOOL_UPDATE_THROTTLE_MS) return;
+				lastToolUpdateAt.delete(key);
 				lastToolUpdateAt.set(key, now);
+				while (lastToolUpdateAt.size > MAX_LAST_TOOL_UPDATE_ENTRIES) {
+					const oldestKey = lastToolUpdateAt.keys().next().value;
+					if (oldestKey === undefined) break;
+					lastToolUpdateAt.delete(oldestKey);
+				}
 			} else if (type === "tool_execution_end") {
 				lastToolUpdateAt.delete(String((event as any)?.toolCallId ?? ""));
 			}
@@ -583,6 +611,6 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 		if (connected) publish({ type: "state", state: { ready: false } });
 		connected = false;
 		socket?.end(); socket = undefined;
-		watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); tokens = undefined; seenEvents.clear(); lastToolUpdateAt.clear();
+		watch = undefined; nativePrompt = undefined; sends.clear(); statuses.clear(); tokens = undefined; cachedEntriesKey = undefined; cachedEntries = undefined; seenEvents.clear(); lastToolUpdateAt.clear();
 	});
 }

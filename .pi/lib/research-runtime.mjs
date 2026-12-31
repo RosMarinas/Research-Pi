@@ -77,6 +77,7 @@ export const SUPPORTED_RUNTIME_EVENT_TYPES = Object.freeze(new Set([
 	"actor.attached",
 	"actor.detached",
 	"message.queued",
+	"message.revised",
 	"message.delivered",
 	"message.consumed",
 	"message.superseded",
@@ -130,13 +131,104 @@ export function analysisSessionActorId(sessionId) {
 	return `analysis:${shortHash(String(sessionId ?? "unknown"), 24)}`;
 }
 
+const BRANCH_LIFECYCLE_CACHE_LIMIT = 64;
+const branchLifecycleCache = new Map();
+
+function branchLifecycleCacheKey(runtime) {
+	return resolve(runtime.ledgerPath);
+}
+
+function recordBranchLifecycle(runtime, statInfo, lifecycle) {
+	if (!runtime?.branchId || !statInfo || !lifecycle) return;
+	const key = branchLifecycleCacheKey(runtime);
+	const ino = Number(statInfo.ino);
+	const size = Number(statInfo.size);
+	const mtimeNs = typeof statInfo.mtimeNs === "bigint" ? statInfo.mtimeNs : null;
+	const mtimeMs = mtimeNs !== null ? Number(mtimeNs / 1_000_000n) : Number(statInfo.mtimeMs);
+	branchLifecycleCache.delete(key);
+	branchLifecycleCache.set(key, { ino, size, mtimeMs, mtimeNs, lifecycle });
+	while (branchLifecycleCache.size > BRANCH_LIFECYCLE_CACHE_LIMIT) {
+		const oldestKey = branchLifecycleCache.keys().next().value;
+		if (oldestKey === undefined) break;
+		branchLifecycleCache.delete(oldestKey);
+	}
+}
+
+function matchesBranchLifecycleStat(cached, statInfo) {
+	if (!cached || !statInfo) return false;
+	if (cached.ino !== Number(statInfo.ino) || cached.size !== Number(statInfo.size)) return false;
+	if (cached.mtimeNs !== null && typeof statInfo.mtimeNs === "bigint") {
+		return cached.mtimeNs === statInfo.mtimeNs;
+	}
+	const mtimeMs = typeof statInfo.mtimeNs === "bigint"
+		? Number(statInfo.mtimeNs / 1_000_000n)
+		: Number(statInfo.mtimeMs);
+	return cached.mtimeMs === mtimeMs;
+}
+
+async function updateBranchLifecycleAfterWrite(runtime, events) {
+	if (!runtime?.branchId || !events.length) return;
+	const key = branchLifecycleCacheKey(runtime);
+	let explicitLifecycle = null;
+	for (const event of events) {
+		if (event?.type === "branch.archived") explicitLifecycle = "archived";
+		else if (event?.type === "branch.restored") explicitLifecycle = "active";
+	}
+	const priorLifecycle = branchLifecycleCache.get(key)?.lifecycle ?? null;
+	const nextLifecycle = explicitLifecycle ?? priorLifecycle;
+	if (!nextLifecycle) {
+		branchLifecycleCache.delete(key);
+		return;
+	}
+	const fileStat = await stat(runtime.ledgerPath, { bigint: true }).catch(() => null);
+	if (fileStat) recordBranchLifecycle(runtime, fileStat, nextLifecycle);
+	else branchLifecycleCache.delete(key);
+}
+
 async function withRuntimeLedgerLock(runtime, operation, options = {}) {
 	return await withOwnerFileLock(`${runtime.ledgerPath}.lock`, async () => {
 		if (runtime.legacySealed) throw new Error("This legacy Runtime was migrated and is read-only; reopen the workspace on its research branch");
-		if (runtime.branchId && !options.allowArchived && (await readRuntimeSnapshot(runtime)).lifecycle === "archived") {
-			throw new Error("This research branch is archived and read-only. Use pi branch restore before writing.");
+		let seededMissingKey = null;
+		if (runtime.branchId && !options.allowArchived) {
+			const key = branchLifecycleCacheKey(runtime);
+			let fileStat = null;
+			try {
+				fileStat = await stat(runtime.ledgerPath, { bigint: true });
+			} catch (error) {
+				if (error?.code !== "ENOENT") throw error;
+			}
+			if (!fileStat) {
+				branchLifecycleCache.delete(key);
+				branchLifecycleCache.set(key, { ino: null, size: -1, mtimeMs: -1, mtimeNs: null, lifecycle: "active" });
+				while (branchLifecycleCache.size > BRANCH_LIFECYCLE_CACHE_LIMIT) {
+					const oldestKey = branchLifecycleCache.keys().next().value;
+					if (oldestKey === undefined) break;
+					branchLifecycleCache.delete(oldestKey);
+				}
+				seededMissingKey = key;
+			} else {
+				const cached = branchLifecycleCache.get(key);
+				let lifecycle;
+				if (matchesBranchLifecycleStat(cached, fileStat)) {
+					branchLifecycleCache.delete(key);
+					branchLifecycleCache.set(key, cached);
+					lifecycle = cached.lifecycle;
+				} else {
+					lifecycle = (await readRuntimeSnapshot(runtime)).lifecycle;
+					recordBranchLifecycle(runtime, fileStat, lifecycle);
+				}
+				if (lifecycle === "archived") {
+					throw new Error("This research branch is archived and read-only. Use pi branch restore before writing.");
+				}
+			}
 		}
-		return await operation();
+		try {
+			return await operation();
+		} finally {
+			if (seededMissingKey && branchLifecycleCache.get(seededMissingKey)?.ino === null) {
+				branchLifecycleCache.delete(seededMissingKey);
+			}
+		}
 	}, {
 		attempts: LEDGER_LOCK_ATTEMPTS,
 		waitMs: LEDGER_LOCK_WAIT_MS,
@@ -286,11 +378,13 @@ function prepareRuntimeEvent(runtime, eventType, data = {}, options = {}) {
 
 async function writeRuntimeEvent(runtime, event) {
 	await appendFile(runtime.ledgerPath, `${JSON.stringify(event)}\n`, { encoding: "utf8", mode: 0o600 });
+	await updateBranchLifecycleAfterWrite(runtime, [event]);
 }
 
 async function writeRuntimeEvents(runtime, events) {
 	if (!events.length) return;
 	await appendFile(runtime.ledgerPath, `${events.map((event) => JSON.stringify(event)).join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
+	await updateBranchLifecycleAfterWrite(runtime, events);
 }
 
 export async function appendRuntimeEvent(runtime, eventType, data = {}, options = {}) {
@@ -587,6 +681,7 @@ async function loadRuntimeSnapshot(runtime, { retainCache = true } = {}) {
 		fileStat = await stat(runtime.ledgerPath, { bigint: true });
 	} catch (error) {
 		if (error?.code === "ENOENT") {
+			if (runtime.branchId) branchLifecycleCache.delete(branchLifecycleCacheKey(runtime));
 			if (retainCache) {
 				dropSnapshotCursor(key);
 				await removeResearchSnapshotFile(runtime);
@@ -637,6 +732,7 @@ async function loadRuntimeSnapshot(runtime, { retainCache = true } = {}) {
 				const { events: deltaEvents, consumedBytes, newIds } = parsed;
 				const nextState = deltaEvents.length > 0 ? projectRuntimeEvents(runtime, deltaEvents, cursor.state) : cursor.state;
 				const nextByteOffset = cursor.byteOffset + consumedBytes;
+				if (nextByteOffset === range.size) recordBranchLifecycle(runtime, range, nextState.lifecycle);
 				if (!retainCache) {
 					if (deltaEvents.length === 0) return cursor.state;
 					const nextStateBytes = computeCursorStateBytes({
@@ -715,6 +811,7 @@ async function loadRuntimeSnapshot(runtime, { retainCache = true } = {}) {
 				const { events: deltaEvents, consumedBytes } = parsed;
 				const nextState = projectRuntimeEvents(runtime, deltaEvents, snap.state);
 				const nextByteOffset = snap.byteOffset + consumedBytes;
+				if (nextByteOffset === range.size) recordBranchLifecycle(runtime, range, nextState.lifecycle);
 				const nextCursor = {
 					ino: range.ino,
 					mtimeNs: range.mtimeNs,
@@ -792,9 +889,25 @@ async function loadRuntimeSnapshot(runtime, { retainCache = true } = {}) {
 			await removeResearchSnapshotFile(runtime);
 		}
 		const frozen = finalizeRuntimeState(state, { cacheBytes: nextCursor.stateBytes, archivePath: null, seen });
+		if (
+			consumedBytes === fileSize
+			&& (!currentStat || (Number(currentStat.ino) === fileIno && Number(currentStat.size) === fileSize && currentStat.mtimeNs === fileStat.mtimeNs))
+		) {
+			recordBranchLifecycle(runtime, fileStat, frozen.lifecycle);
+		}
 		nextCursor.state = frozen;
 		retainSnapshotCursor(key, nextCursor);
 		return frozen;
+	}
+	if (runtime.branchId) {
+		if (!storage.archivePath && consumedBytes === fileSize) {
+			recordBranchLifecycle(runtime, fileStat, state.lifecycle);
+		} else if (storage.archivePath) {
+			const afterStat = await stat(runtime.ledgerPath, { bigint: true }).catch(() => null);
+			if (afterStat && Number(afterStat.ino) === fileIno && Number(afterStat.size) === fileSize && afterStat.mtimeNs === fileStat.mtimeNs) {
+				recordBranchLifecycle(runtime, afterStat, state.lifecycle);
+			}
+		}
 	}
 	const stateBytes = Math.max(1024, rawBuffer.length * 2);
 	return finalizeRuntimeState(state, { cacheBytes: stateBytes, archivePath: storage.archivePath, seen });
@@ -1058,6 +1171,14 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 			case "message.queued":
 				messages.set(data.id, { ...data, status: "queued", queuedAt: event.at });
 				break;
+			case "message.revised": {
+				const current = messages.get(data.messageId);
+				if (current?.status === "queued") messages.set(current.id, {
+					...current, queueVersion: event.id,
+					...(data.steer ? { type: "steer", metadata: { ...current.metadata, afterTurn: false } } : { body: data.body }),
+				});
+				break;
+			}
 			case "message.delivered":
 			case "message.consumed":
 			case "message.superseded": {
@@ -1674,6 +1795,33 @@ function conciseRuntimeField(value, max) {
 	return text && text.length <= max ? text : null;
 }
 
+function sanitizeRuntimeMetrics(metrics) {
+	if (!metrics || typeof metrics !== "object" || Array.isArray(metrics)) return undefined;
+	const out = {};
+	let count = 0;
+	for (const [rawKey, rawVal] of Object.entries(metrics)) {
+		const key = String(rawKey).trim();
+		if (!key || key.length > 64 || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+		let val;
+		if (typeof rawVal === "number") {
+			if (!Number.isFinite(rawVal)) continue;
+			val = Object.is(rawVal, -0) ? 0 : rawVal;
+		} else if (typeof rawVal === "string") {
+			const trimmed = rawVal.trim();
+			if (!trimmed || trimmed.length > 64) continue;
+			val = trimmed;
+		} else {
+			continue;
+		}
+		if (!Object.hasOwn(out, key)) {
+			if (count >= 32) break;
+			count += 1;
+		}
+		out[key] = val;
+	}
+	return count > 0 ? out : undefined;
+}
+
 export async function recordRuntimeEvidence(runtime, record, options = {}) {
 	if (runtime.branchId) {
 		if (!record?.id || !record.contentFingerprint) throw new Error("Branch evidence requires an id and content fingerprint");
@@ -1686,8 +1834,10 @@ export async function recordRuntimeEvidence(runtime, record, options = {}) {
 				return { duplicate: true, data: existing };
 			}
 			const track = resolveRuntimeResearchTrack(snapshot, record.trackRef);
+			const { metrics: rawMetrics, ...restRecord } = record;
+			const metrics = sanitizeRuntimeMetrics(rawMetrics);
 			const event = prepareRuntimeEvent(runtime, "evidence.recorded", {
-				...record, projectKey: runtime.projectKey, branchId: runtime.branchId,
+				...restRecord, ...(metrics ? { metrics } : {}), projectKey: runtime.projectKey, branchId: runtime.branchId,
 				projectRevision: snapshot.revision, trackRef: track.trackRef, trackLabel: record.trackLabel ?? track.trackLabel,
 			}, { id: `evidence:${record.id}` });
 			await writeRuntimeEvent(runtime, event);
@@ -1699,6 +1849,7 @@ export async function recordRuntimeEvidence(runtime, record, options = {}) {
 	const resolvedTrack = resolveRuntimeResearchTrack(snapshot, record.trackRef);
 	const trackRef = resolvedTrack.trackRef;
 	const trackLabel = record.trackLabel ?? resolvedTrack.trackLabel;
+	const metrics = sanitizeRuntimeMetrics(record.metrics);
 	const data = {
 		id: String(record.id),
 		timestamp: record.timestamp ?? now(),
@@ -1730,6 +1881,7 @@ export async function recordRuntimeEvidence(runtime, record, options = {}) {
 			dirty: record.recordedAtGit.dirty ?? null,
 		} : null,
 		artifacts: Array.isArray(record.artifacts) ? record.artifacts.map((item) => boundedRuntimeText(item, 1000)).filter(Boolean).slice(0, 12) : [],
+		...(metrics ? { metrics } : {}),
 		source: {
 			workspaceRoot: boundedRuntimeText(record.source?.workspaceRoot, 4000) || null,
 			ledgerPath: boundedRuntimeText(record.source?.ledgerPath, 4000) || null,

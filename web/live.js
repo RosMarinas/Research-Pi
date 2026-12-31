@@ -7,10 +7,14 @@ import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./sta
 import { mountIcons, actionIcon, agentIcon, icon, iconLabel } from "./icons.js";
 import { mountComposerSize } from "./composer-size.js";
 import { disposeCodeBlocks } from "./code-blocks.js";
-import { setText, waitFor } from "./ui.js";
+import { createDialogChrome, setText, waitFor } from "./ui.js";
 import { messages } from "./feed-rows.js";
 import { adoptPaneStyles } from "./pane-styles.js";
-import { createFeedRenderer, syncMailboxCardStates } from "./feed-render.js";
+import {
+  createFeedRenderer,
+  rowVersionKey,
+  syncMailboxCardStates,
+} from "./feed-render.js";
 import { releaseImages } from "./image-data.js";
 import { createStreamView } from "./stream-view.js";
 import { composeMessage, hasDraft } from "./drafts.js";
@@ -217,6 +221,7 @@ export function mountConversation(
   let transcriptVersion = "",
     renderedCount = 0,
     rendered = new Map(),
+    hasInitialRender = false,
     stateCheckedAt = 0,
     dialogSignature = "",
     busy = false,
@@ -230,7 +235,8 @@ export function mountConversation(
   let commandUI,
     mentionUI,
     scopeSignature = "",
-    deliveryMode = "followUp",
+    deliveryMode = "steer",
+    canSteer = true,
     lastQueue = null,
     runtimeMailbox = {
       mailboxStates: {},
@@ -242,6 +248,7 @@ export function mountConversation(
     clearingQueue = false,
     workingSince = 0,
     workingTimerActive = false,
+    hasRunningToolTimers = false,
     changesRequest = 0,
     recallIndex = -1,
     recallDraft = "",
@@ -253,15 +260,23 @@ export function mountConversation(
     return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
   }
   function paintWorking(status = previousStatus) {
-    for (const timer of feed.querySelectorAll("[data-tool-start]"))
-      setText(timer, formatElapsed(Date.now() - Number(timer.dataset.toolStart)));
+    const running = [...liveTools.values()].findLast((t) => t.phase === "running");
+    if (running || hasRunningToolTimers) {
+      const timers = feed.querySelectorAll("[data-tool-start]");
+      if (timers.length) {
+        const now = Date.now();
+        for (const timer of timers)
+          setText(timer, formatElapsed(now - Number(timer.dataset.toolStart)));
+      } else if (!running) {
+        hasRunningToolTimers = false;
+      }
+    }
     const workingNode = $("#working");
     if (!isWorking(status)) {
       workingNode.hidden = true;
       return;
     }
     workingNode.hidden = false;
-    const running = [...liveTools.values()].findLast((t) => t.phase === "running");
     let label =
       ({ compacting: "Compacting", retrying: "Retrying", starting: "Starting", cancelling: "Cancelling" })[status] ||
       "Working";
@@ -594,6 +609,7 @@ export function mountConversation(
     actor = id;
     currentKey = null;
     liveTools.clear();
+    hasRunningToolTimers = false;
     actorInfo = null;
     nativeHistoryQuery = "";
     lastReply = "";
@@ -605,8 +621,11 @@ export function mountConversation(
     refreshing = false;
     dirty = false;
     rendered = new Map();
+    hasInitialRender = false;
     dialogSignature = "";
-    deliveryMode = "followUp";
+    surface.querySelector(".queue-editor")?.close();
+    canSteer = true;
+    deliveryMode = "steer";
     syncDeliveryMode();
     recallIndex = -1;
     recallDraft = "";
@@ -861,11 +880,14 @@ export function mountConversation(
     }
   }
   earlier.onclick = loadEarlier;
-  function showLatest() {
+  function showLatest(explicit = false) {
     latest.hidden = following;
+    const hadUnread =
+      unread > 0 || (streamView.visible && streamView.revision !== readRevision);
     if (following) {
       unread = 0;
       readRevision = streamView.revision;
+      if (hadUnread || explicit) notifyShell("read-messages");
     }
     const count = unread + Number(streamView.visible && streamView.revision !== readRevision);
     const label = count ? count + (count === 1 ? " new message" : " new messages") : "Jump to latest";
@@ -878,11 +900,13 @@ export function mountConversation(
   }
   latest.onclick = () => {
     following = true;
-    syncReadingPosition();
+    scroll.scrollTop = scroll.scrollHeight;
+    showLatest(true);
   };
   scroll.addEventListener("scroll", () => {
+    const wasFollowing = following;
     following = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 1;
-    showLatest();
+    showLatest(!wasFollowing && following);
     if (!following && scroll.scrollTop < 300 && !historyError) void loadEarlier();
   }, { passive: true, signal });
   let waitingForSelection = false,
@@ -942,6 +966,9 @@ export function mountConversation(
       }
     }
     const oldBottom = scroll.scrollHeight - scroll.scrollTop;
+    const hadRendered = rendered.size > 0 || hasInitialRender;
+    let newIncomingCount = 0;
+    let newUrgent = false;
     const next = new Map();
     const expanded = new Map();
     for (const detail of feed.querySelectorAll("details[open][id]"))
@@ -965,18 +992,33 @@ export function mountConversation(
         m.timestamp === streamView.messageTimestamp;
       const errorOnly = m.kind === "error" || (m.error && !m.text?.trim());
       const countsAsMessage = !isActivity(m) && !m.event?.receipt && !errorOnly;
+      const alreadyReadPreview = replacesPreview && streamView.revision === readRevision;
       if (countsAsMessage) {
         messageIds.add(identity);
         if (!prepending && !following && !previousMessages.has(identity) &&
-            !(replacesPreview && streamView.revision === readRevision)) unread++;
+            !alreadyReadPreview) unread++;
+        if (
+          m.kind !== "user" &&
+          !prepending &&
+          hadRendered &&
+          !previousMessages.has(identity) &&
+          (!following ? !alreadyReadPreview : true)
+        ) {
+          newIncomingCount++;
+          if (
+            m.error ||
+            m.isError ||
+            m.event?.messageType === "ask" ||
+            m.mail?.type === "ask"
+          ) {
+            newUrgent = true;
+          }
+        }
+      } else if (errorOnly && !prepending && hadRendered && !rendered.has(identity)) {
+        newIncomingCount++;
+        newUrgent = true;
       }
-      const version = group
-        .map((r) =>
-          r.rowVersion
-            ? [r.rowVersion, r.phase, r.durationMs].join(":")
-            : JSON.stringify(r),
-        )
-        .join("|");
+      const version = group.map(rowVersionKey).join("|");
       const old = rendered.get(identity);
       const node =
         old?.version === version
@@ -1013,6 +1055,8 @@ export function mountConversation(
     if (actor === "leader") streamView.committed(session.entries);
     previousMessages = messageIds;
     rendered = next;
+    hasInitialRender = true;
+    hasRunningToolTimers = rows.some((r) => !r.isError && r.phase === "running");
     setObservations(rows);
     syncMailboxCardStates(feed, runtimeMailbox);
     renderedCount = rows.length;
@@ -1021,6 +1065,13 @@ export function mountConversation(
       const anchor = anchors.find(a => a.node.isConnected);
       if (anchor) scroll.scrollTop += anchor.node.getBoundingClientRect().top - anchor.y;
       else if (prepending) scroll.scrollTop = scroll.scrollHeight - oldBottom;
+    }
+    if (newIncomingCount > 0) {
+      notifyShell("unread-message", {
+        count: newIncomingCount,
+        urgent: newUrgent,
+        scrolledUp: !following,
+      });
     }
     showLatest();
     refreshNav();
@@ -1167,6 +1218,64 @@ export function mountConversation(
       if (turn === epoch) renderTurnQueue();
     }
   }
+  async function updateQueuedTurn(id, action, row) {
+    const turn = epoch, owner = session.sessionId, actorId = actor === "leader" ? undefined : actor;
+    const current = () => turn === epoch && owner === session?.sessionId;
+    const change = (action, text) => command("session.controls", {
+      name: "queue.item", change: { actorId, id, action, text },
+    });
+    for (const button of row.querySelectorAll("button")) button.disabled = true;
+    try {
+      if (action === "edit") {
+        const original = await change("read");
+        if (!current()) return;
+        const { dlg, body, footer } = createDialogChrome({
+          className: "session-controls-dialog queue-editor", title: "Edit queued message", ariaLabel: "Edit queued message",
+        });
+        const field = el("textarea");
+        field.rows = 6;
+        field.value = original.text;
+        field.setAttribute("aria-label", "Queued message");
+        const error = el("div", "queue-error");
+        error.setAttribute("role", "alert");
+        const cancel = el("button", "ui-btn ui-btn-ghost", "Cancel");
+        const save = el("button", "ui-btn ui-btn-primary", "Save");
+        field.oninput = () => { save.disabled = !field.value.trim(); };
+        field.onkeydown = e => {
+          if (!e.isComposing && e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            save.click();
+          }
+        };
+        cancel.onclick = () => dlg.close();
+        save.onclick = async () => {
+          if (!current()) return dlg.close();
+          save.disabled = true;
+          try {
+            await change("edit", field.value);
+            dlg.close();
+            if (current()) await refresh(turn);
+          } catch (e) {
+            error.textContent = e.message;
+            save.disabled = false;
+          }
+        };
+        body.append(field, error);
+        footer.append(cancel, save);
+        surface.append(dlg);
+        dlg.onclose = () => dlg.remove();
+        dlg.showModal();
+        field.focus();
+      } else {
+        await change(action);
+        if (current()) await refresh(turn);
+      }
+    } catch (error) {
+      if (current()) { notice(error.message, "error"); void refresh(turn); }
+    } finally {
+      for (const button of row.querySelectorAll("button")) button.disabled = false;
+    }
+  }
   function renderTurnQueue() {
     const box = $("#turn-queue");
     const turnQueue = lastQueue;
@@ -1218,7 +1327,7 @@ export function mountConversation(
       mailboxItems,
       autoSuperseded,
       clearingQueue,
-      canManageMailbox,
+      canManageMailbox, canSteer, input.disabled,
       [...expandedMailboxIds].sort(),
     ]);
     if (box.dataset.signature === signature) return;
@@ -1303,14 +1412,26 @@ export function mountConversation(
     let shownTurn = 0;
     for (const [key, label] of [
       ["steering", "Steer"],
-      ["followUp", "Follow-up"],
+      ["followUp", "Queue"],
     ]) {
-      for (const text of turnQueue?.[key] || []) {
+      for (const [index, text] of (turnQueue?.[key] || []).entries()) {
         const li = el("li", "queue-item queue-item-turn");
         const kind = el("span", "queue-kind", label);
         const body = el("span", "queue-text", text);
         body.title = text;
         li.append(kind, body);
+        const id = key === "followUp" && turnQueue.followUpIds?.[index];
+        if (id && !input.disabled) {
+          for (const action of ["edit", "steer", "delete"]) {
+            if (action === "steer" && !canSteer) continue;
+            const button = el("button", "queue-change", action[0].toUpperCase() + action.slice(1));
+            button.type = "button";
+            button.dataset.action = action;
+            button.title = action === "steer" ? "Steer now instead of waiting" : button.textContent + " queued message";
+            button.onclick = () => void updateQueuedTurn(id, action, li);
+            li.append(button);
+          }
+        }
         list.append(li);
         shownTurn++;
       }
@@ -1401,6 +1522,8 @@ export function mountConversation(
   }
   function showTurn(status, queue) {
     const working = isWorking(status);
+    if (!canSteer) deliveryMode = "followUp";
+    $("#delivery-mode [data-mode=steer]").disabled = !canSteer;
     if (working) {
       if (!workingSince) workingSince = Date.now();
       startWorkingTimer();
@@ -1408,9 +1531,9 @@ export function mountConversation(
     } else {
       stopWorkingTimer();
       $("#working").hidden = true;
-      deliveryMode = "followUp";
-      syncDeliveryMode();
+      deliveryMode = canSteer ? "steer" : "followUp";
     }
+    syncDeliveryMode();
     $("#delivery-mode").hidden = !working || input.disabled;
     stopButton.hidden = !stopTarget;
     lastQueue = queue || null;
@@ -1461,8 +1584,11 @@ export function mountConversation(
       return;
     }
     const head = el("div", "pending-head");
-    head.append(el("strong", "", req.title), el("span", "status-badge", "Needs input"));
+    const projectReview = req.kind === "select" && req.title.startsWith("Cross-project access · ");
+    const [first, ...details] = req.title.split("\n");
+    head.append(el("strong", "", projectReview ? first : req.title), el("span", "status-badge", "Needs input"));
     parent.append(head);
+    if (projectReview) parent.append(el("div", "pending-body project-review", details.join("\n")));
     if (req.message) parent.append(el("div", "pending-body", req.message));
     let field;
     if (req.kind === "select") {
@@ -1646,6 +1772,7 @@ export function mountConversation(
       const historySession = view ? view.job?.nativeSessionId : s.sessionId;
       nativeHistoryQuery = historySession ? "session=" + encodeURIComponent(historySession) + (view ? "&source=pi-actor" : "") : "";
       actorInfo = view?.actor;
+      canSteer = !view || view.deliveryModes !== false;
       if (actorInfo) showRole(actorInfo.role || "general");
       actorUsage = view?.job?.usage;
       const key = JSON.stringify([
@@ -1672,6 +1799,7 @@ export function mountConversation(
         fitComposer();
         showQuote();
         rendered = new Map();
+        hasInitialRender = false;
         commandUI.updateScope({
           kind: actor === "leader" ? "leader" : "actor",
           actorId: actor,
@@ -1737,7 +1865,7 @@ export function mountConversation(
             .animate(
               [
                 { background: "var(--primary-container)" },
-                { background: "var(--theme-header)" },
+                { background: "var(--theme-header, var(--surface))" },
               ],
               { duration: 420 },
             );
@@ -1765,6 +1893,7 @@ export function mountConversation(
         if (switching) {
           cancelAnimationFrame(toolRenderFrame);
           toolRenderFrame = 0;
+          hasRunningToolTimers = false;
           disposeCodeBlocks(feed);
           releaseImages(feed);
           feed.replaceChildren();
@@ -2100,7 +2229,7 @@ export function mountConversation(
     const body = composeMessage(d.citations, deliveryCommand?.text ?? raw) + fileReferences(files);
     const steer = deliveryCommand
       ? deliveryCommand.action === "steer"
-      : isWorking(previousStatus) && deliveryMode === "steer";
+      : (actor === "leader" || isWorking(previousStatus)) && deliveryMode === "steer";
     if (actor === "leader") {
       method = "prompt";
       params = { message: body, behavior: steer ? "steer" : "followUp" };

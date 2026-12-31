@@ -117,10 +117,14 @@ export function createShikiService(install) {
     return runTask;
   }
 
-  return async ({ code, language }) => {
+  const MAX_BATCH_ITEMS = 24;
+  const MAX_BATCH_BYTES = 512 * 1024;
+  const MAX_ITEM_BYTES = 96 * 1024;
+
+  const highlightOne = async ({ code, language }) => {
     if (
       typeof code !== "string" ||
-      Buffer.byteLength(code) > 96 * 1024 ||
+      Buffer.byteLength(code) > MAX_ITEM_BYTES ||
       typeof language !== "string" ||
       language.length > 50
     )
@@ -192,4 +196,57 @@ export function createShikiService(install) {
     inFlight.set(cacheKey, task);
     return await task;
   };
+
+  highlightOne.batch = async (input) => {
+    const items = input?.items;
+    if (!Array.isArray(items) || items.length < 1 || items.length > MAX_BATCH_ITEMS) {
+      throw Object.assign(
+        new Error(`Expected 1 to ${MAX_BATCH_ITEMS} highlight items`),
+        { status: 400 },
+      );
+    }
+    let totalBytes = 0;
+    const normalized = new Array(items.length);
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (
+        !item ||
+        typeof item !== "object" ||
+        typeof item.code !== "string" ||
+        typeof item.language !== "string" ||
+        item.language.length > 50
+      ) {
+        throw Object.assign(new Error("Invalid code block"), { status: 400 });
+      }
+      const itemBytes = Buffer.byteLength(item.code);
+      if (itemBytes > MAX_ITEM_BYTES) {
+        throw Object.assign(new Error("Invalid code block"), { status: 400 });
+      }
+      totalBytes += itemBytes;
+      if (totalBytes > MAX_BATCH_BYTES) {
+        throw Object.assign(
+          new Error("Highlight batch exceeds 512 KiB limit"),
+          { status: 400 },
+        );
+      }
+      normalized[i] = {
+        language: item.language.toLowerCase(),
+        code: item.code,
+      };
+    }
+    const dedup = new Map();
+    const promises = normalized.map(({ language, code }) => {
+      const key = language + "\0" + code;
+      let promise = dedup.get(key);
+      if (!promise) {
+        promise = highlightOne({ code, language });
+        dedup.set(key, promise);
+      }
+      return promise;
+    });
+    const results = await Promise.all(promises);
+    return { results };
+  };
+
+  return highlightOne;
 }

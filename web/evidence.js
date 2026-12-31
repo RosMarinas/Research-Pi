@@ -41,14 +41,26 @@ export function evidenceList(values, project, openFile) {
       box.append(a);
       continue;
     }
+    const mediaHash = /#(?:t=(\d+(?:\.\d+)?)|(?:tick|frame)=(\d+))$/i;
     if (
       !ref.includes("\n") &&
-      /\.[a-z\d]{1,8}(?:#L\d+(?:-L?\d+)?)?$/i.test(ref) &&
+      /\.[a-z\d]{1,8}(?:#(?:L\d+(?:-L?\d+)?|t=\d+(?:\.\d+)?|tick=\d+|frame=\d+))?$/i.test(
+        ref,
+      ) &&
       !/^\w+:\/\//.test(ref)
     ) {
       const b = element("button", ref.split("/").at(-1));
       b.title = ref;
-      b.onclick = () => openFile(ref);
+      const match = ref.match(mediaHash);
+      if (match) {
+        const cleanPath = ref.slice(0, match.index);
+        const opts = match[1]
+          ? { videoTime: match[1] }
+          : { videoTick: match[2] };
+        b.onclick = () => openFile(cleanPath, opts);
+      } else {
+        b.onclick = () => openFile(ref);
+      }
       box.append(b);
       continue;
     }

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { createGunzip } from "node:zlib";
 import { classifyLeaderMessage, planLeaderMailboxBatch } from "../.pi/lib/runtime-mailbox-delivery.mjs";
 import { pendingWatchDeliveries } from "../.pi/lib/run-supervisor.mjs";
+import { runtimeResearchTrack } from "../.pi/lib/research-runtime.mjs";
 
 // The supervisor file is shared by all projects and also contains private probe
 // settings. Only send the current worktree's active schedules and display fields.
@@ -76,14 +77,23 @@ export function runtimeRows(
 }
 
 export function experimentHistory(snapshot, scope, localRecords, cwd) {
+  const currentTrack = runtimeResearchTrack(snapshot);
+  const activeTrackRef =
+    (snapshot?.activeTransition?.trackRef && !snapshot?.activeTransition?.id
+      ? snapshot.activeTransition.trackRef
+      : currentTrack?.ref) || "project:initial";
+  const activeTrackLabel =
+    (snapshot?.activeTransition?.to && !snapshot?.activeTransition?.id
+      ? snapshot.activeTransition.to
+      : currentTrack?.label) || "";
   const records = new Map();
   const inTree = (root) => root === cwd || root === scope.workspaceRoot;
-  for (const item of snapshot.evidence) {
+  for (const item of snapshot?.evidence || []) {
     if (scope.branchId || inTree(item.source?.workspaceRoot))
       records.set(item.id, item);
   }
   // The worktree ledger keeps the full text; its Runtime mirror may be truncated.
-  for (const item of localRecords)
+  for (const item of localRecords || [])
     records.set(item.id, { ...records.get(item.id), ...item });
   const events = [];
   for (const item of records.values()) {
@@ -94,9 +104,13 @@ export function experimentHistory(snapshot, scope, localRecords, cwd) {
       at: item.timestamp || item.recordedAt,
       track: item.trackRef || "",
       trackLabel: item.trackLabel,
+      activeTrackRef,
+      activeTrackLabel,
       metrics: Object.fromEntries(
-        Object.entries(item.metrics || {}).filter(([, v]) =>
-          ["string", "number"].includes(typeof v),
+        Object.entries(item.metrics || {}).filter(
+          ([, v]) =>
+            (typeof v === "number" && Number.isFinite(v)) ||
+            (typeof v === "string" && v.trim() !== ""),
         ),
       ),
       title: item.question,
@@ -117,15 +131,17 @@ export function experimentHistory(snapshot, scope, localRecords, cwd) {
       ].filter(([, v]) => v?.length),
     });
   }
-  for (const change of snapshot.transitions) {
+  for (const change of snapshot?.transitions || []) {
     if (!scope.branchId && !inTree(change.workspaceRoot)) continue;
     events.push({
       id: change.id,
       kind: "transition",
       at: change.recordedAt,
-      track: change.trackRef,
+      track: change.trackRef || (change.id ? `transition:${change.id}` : ""),
       previousTrack: change.fromTrackRef,
       trackLabel: change.to,
+      activeTrackRef,
+      activeTrackLabel,
       title: change.to,
       fields: [
         ["Previous track", change.from],

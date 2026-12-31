@@ -146,6 +146,8 @@ Research Pi registers Pi’s native `codemode` through `research-runtime` so mod
 
 Retryable failures such as `fetch failed` use Pi Core's existing capped exponential backoff: up to six retries after the initial attempt, waiting 2, 4, 8, 16, 30 and 30 seconds (90 seconds total). Request execution time is additional, so this is not a 90-second overall deadline. Provider-level retries remain disabled to avoid multiplying attempts. This policy applies to Pi Core sessions, not the separate Codex or Antigravity backends. Restart the Runtime after changing it.
 
+For Pi's OpenAI Codex provider, Research Pi applies a WebSocket recovery patch during installation. After a transport failure the session uses HTTP streaming (SSE) for 60 seconds. The next eligible request tries WebSocket again. Consecutive failures extend the cooldown to 2, 4 and then 5 minutes. One request per session can probe at a time. A successful WebSocket response resets the delay. Explicit SSE mode stays on SSE. Idle sessions send no probes, and the provider does not replay a response after streaming starts. Existing Hosts need a restart to load the patch. Run `node scripts/check-codex-recovery.mjs` in the source checkout for an offline loopback test.
+
 With Antigravity ACP provider 0.1.22, a one-shot timer can keep a prompt open while the ACP stream is quiet. At the 10-minute idle deadline Research Pi checks the current ACP session's native timer logs. Each recorded countdown or firing gives the prompt up to 10 minutes from that event to make further progress. Run `pi restart` in the project when it is safe to interrupt the resident Host to load this change.
 
 ## Subagent runners

@@ -1,4 +1,5 @@
-import {annotateRollouts} from "./rollout-links.js";
+import { annotateRollouts, unwrapFileUri } from "./rollout-links.js";
+export { unwrapFileUri };
 import { setImageData } from "./image-data.js";
 import { diagrams } from "./diagrams.js";
 import { decorateCodeBlocks } from "./code-blocks.js";
@@ -9,18 +10,104 @@ import "./purify.js";
 
 const mathSelector = ".pi-inline-math, .pi-display-math";
 let mathEngine;
-function typeset(nodes, root) {
-  if (!nodes.length) return;
-  if (!mathEngine) {
+let mathCssLink;
+let mathStyleSheet = null;
+const pendingMathRoots = new Set();
+const trackedMathRoots = new WeakSet();
+const listenedMathLinks = new WeakSet();
+
+function buildMathStyleSheet(link) {
+  if (mathStyleSheet) return mathStyleSheet;
+  if (
+    !link?.sheet ||
+    typeof CSSStyleSheet === "undefined" ||
+    typeof CSSStyleSheet.prototype.replaceSync !== "function"
+  ) {
+    return null;
+  }
+  try {
+    const rules = link.sheet.cssRules;
+    const sheet = new CSSStyleSheet({ baseURL: link.href });
+    sheet.replaceSync(Array.from(rules, (rule) => rule.cssText).join("\n"));
+    mathStyleSheet = sheet;
+    return mathStyleSheet;
+  } catch {
+    return null;
+  }
+}
+
+function applyMathStyleToShadowRoot(root, sheet) {
+  const current = Array.from(root.adoptedStyleSheets || []);
+  if (!current.includes(sheet)) {
+    root.adoptedStyleSheets = [...current, sheet];
+  }
+  for (const fallback of root.querySelectorAll?.("link[data-math-style]") || []) {
+    fallback.remove();
+  }
+}
+
+function promoteMathStyleSheet() {
+  const sheet = buildMathStyleSheet(mathCssLink);
+  if (!sheet) return;
+  for (const ref of pendingMathRoots) {
+    const root = ref.deref();
+    if (root && root.isConnected !== false) {
+      applyMathStyleToShadowRoot(root, sheet);
+    }
+  }
+  pendingMathRoots.clear();
+}
+
+function ensureMathCssLink() {
+  if (mathCssLink?.isConnected) return mathCssLink;
+  const existing = document.querySelector?.("link[data-math-style]");
+  if (existing) {
+    mathCssLink = existing;
+  } else {
     const css = document.createElement("link");
     css.dataset.mathStyle = "";
     css.rel = "stylesheet";
-    css.href = new URL("./vendor/katex.min.css", import.meta.url);
+    css.href = new URL("./vendor/katex.min.css", import.meta.url).href;
     document.head.append(css);
+    mathCssLink = css;
+  }
+  if (
+    !mathCssLink.sheet &&
+    !listenedMathLinks.has(mathCssLink) &&
+    typeof mathCssLink.addEventListener === "function"
+  ) {
+    listenedMathLinks.add(mathCssLink);
+    mathCssLink.addEventListener("load", promoteMathStyleSheet, { once: true });
+  }
+  return mathCssLink;
+}
+
+function ensureShadowMathStyle(root) {
+  if (typeof ShadowRoot === "undefined" || !(root instanceof ShadowRoot)) return;
+  const link = ensureMathCssLink();
+  const sheet = buildMathStyleSheet(link);
+  if (sheet) {
+    applyMathStyleToShadowRoot(root, sheet);
+    return;
+  }
+  if (!root.querySelector?.("link[data-math-style]")) {
+    root.prepend(link.cloneNode());
+  }
+  if (!trackedMathRoots.has(root)) {
+    trackedMathRoots.add(root);
+    pendingMathRoots.add(
+      typeof WeakRef === "function" ? new WeakRef(root) : { deref: () => root },
+    );
+  }
+}
+
+function typeset(nodes, root) {
+  if (!nodes.length) return;
+  if (!mathEngine) {
+    ensureMathCssLink();
     mathEngine = import("./vendor/katex.mjs");
   }
-  if (root instanceof ShadowRoot && !root.querySelector("[data-math-style]"))
-    root.prepend(document.querySelector("link[data-math-style]").cloneNode());
+  ensureShadowMathStyle(root);
   mathEngine
     .then(({ default: katex }) => {
       for (const node of nodes) {
@@ -91,6 +178,68 @@ const mathExtensions = [
   },
 ];
 
+let activeRenderCwd = "";
+
+function workspaceRelativeFromFileUri(raw, cwd) {
+  if (!cwd) return null;
+  const unwrapped = unwrapFileUri(raw);
+  if (!unwrapped) return null;
+  const encodedPath = unwrapped.pathname
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  const resolved = resolveWorkspacePath(encodedPath, cwd);
+  const root = cwd.replace(/\/$/, "");
+  if (!resolved || !resolved.startsWith(root + "/")) return null;
+  const relativePath = resolved.slice(root.length + 1);
+  if (!relativePath) return null;
+  const encodedRelative = relativePath
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return encodedRelative + unwrapped.hash;
+}
+
+function decodeBasicEntities(value) {
+  return String(value).replace(/&(?:amp|#38|#x26);/gi, "&");
+}
+
+function escapeHtmlAttr(value) {
+  return String(value).replace(
+    /[&<>"']/g,
+    (ch) =>
+      ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      })[ch],
+  );
+}
+
+function rewriteWorkspaceFileUris(html, cwd) {
+  if (!cwd || !/file:/i.test(html)) return html;
+  return html.replace(
+    /<(a|img|video|source)\b([^>]*)>/gi,
+    (fullTag, tagName, attrs) => {
+      if (!/file:/i.test(attrs)) return fullTag;
+      const rewrittenAttrs = attrs.replace(
+        /(\b(?:href|src)\s*=\s*)(["'])(file:\/\/[^"']*)\2/gi,
+        (fullAttr, prefix, quote, rawUrl) => {
+          const rewritten = workspaceRelativeFromFileUri(
+            decodeBasicEntities(rawUrl),
+            cwd,
+          );
+          if (!rewritten) return fullAttr;
+          return `${prefix}${quote}${escapeHtmlAttr(rewritten)}${quote}`;
+        },
+      );
+      return `<${tagName}${rewrittenAttrs}>`;
+    },
+  );
+}
+
 marked.use({
   extensions: mathExtensions,
   renderer: {
@@ -99,10 +248,13 @@ marked.use({
       // HTML attributes or media elements from the message into the page.
       if(/^\s*<video(?:\s|>)/i.test(token.text)){
         const template=document.createElement("template");template.innerHTML=token.text;
-        const video=template.content.firstElementChild;
-        const src=video?.getAttribute("src")||video?.querySelector("source[src]")?.getAttribute("src");
+        const video=template.content?.firstElementChild;
+        const rawSrc=video?.getAttribute("src")||video?.querySelector?.("source[src]")?.getAttribute("src");
+        const src = rawSrc && activeRenderCwd && /^file:/i.test(rawSrc.trim())
+          ? workspaceRelativeFromFileUri(rawSrc, activeRenderCwd)
+          : rawSrc;
         if(video?.localName==="video" && src && !/^(?:[a-z][\w+.-]*:|\/\/)/i.test(src) &&
-          /\.(mp4|m4v|webm|mov)(?:#.*)?$/i.test(src)){
+          /\.(mp4|m4v|webm|mov|ogv|mkv)(?:#.*)?$/i.test(src)){
           const safe=document.createElement("video");safe.setAttribute("src",src);return safe.outerHTML;
         }
         return "";
@@ -305,11 +457,23 @@ export function citationText(selection, body) {
 export async function restoreMathCitation(button, citation, root) {
   if (!mathEngine || !/\n\S\n\S\n/u.test(citation.text)) return;
   if (!await mathEngine.catch(() => null)) return;
-  const css = root.querySelector("[data-math-style]");
-  if (css && !css.sheet) await new Promise(resolve => {
-    css.addEventListener("load", resolve, { once: true });
-    css.addEventListener("error", resolve, { once: true });
-  });
+  const hasAdoptedMath =
+    typeof ShadowRoot !== "undefined" &&
+    root instanceof ShadowRoot &&
+    mathStyleSheet &&
+    Array.from(root.adoptedStyleSheets || []).includes(mathStyleSheet);
+  if (!hasAdoptedMath) {
+    const css =
+      root?.querySelector?.("link[data-math-style]") ||
+      mathCssLink ||
+      document.querySelector?.("link[data-math-style]");
+    if (css && !css.sheet && typeof css.addEventListener === "function") {
+      await new Promise((resolve) => {
+        css.addEventListener("load", resolve, { once: true });
+        css.addEventListener("error", resolve, { once: true });
+      });
+    }
+  }
   const source = root.getElementById("msg-" + citation.key);
   if (!button.isConnected || !source) return;
   const normalize = text => text.replace(/\u200b/g, "").split("\n").map(line => line.trim()).filter(Boolean).join("\n");
@@ -425,7 +589,15 @@ export function renderMarkdown(
   { projectId, cwd, showDiagrams = true, root } = {},
 ) {
   const safeSource = String(source ?? "");
-  const html = safeMathMarkdown(safeSource);
+  let rawHtml;
+  const previousCwd = activeRenderCwd;
+  activeRenderCwd = cwd || "";
+  try {
+    rawHtml = safeMathMarkdown(safeSource);
+  } finally {
+    activeRenderCwd = previousCwd;
+  }
+  const html = cwd ? rewriteWorkspaceFileUris(rawHtml, cwd) : rawHtml;
   const fragment = window.DOMPurify.sanitize(html, {
     RETURN_DOM_FRAGMENT: true,
     ALLOW_DATA_ATTR: false,

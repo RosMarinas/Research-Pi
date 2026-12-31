@@ -8,6 +8,7 @@ const gitRoots = new Map();
 const statusReads = new Map();
 const fileListCache = new Map();
 const changesCache = new Map();
+const realPaths = new Map();
 const rootTtl = 3000;
 const statusTtl = 2500;
 const changesTtl = 2500;
@@ -17,6 +18,7 @@ const managedCaches = [
   { map: statusReads, ttl: statusTtl },
   { map: fileListCache, ttl: fileListTtl },
   { map: changesCache, ttl: changesTtl },
+  { map: realPaths, ttl: rootTtl },
 ];
 let sweepTimer = null;
 
@@ -153,6 +155,10 @@ function normalizeDirectory(value) {
   return parts.join("/");
 }
 
+async function resolveBase(cwd) {
+  return cacheRead(realPaths, cwd, rootTtl, () => realpath(cwd));
+}
+
 async function directoryPath(base, dir) {
   let current = base;
   let exists = true;
@@ -173,7 +179,7 @@ async function directoryPath(base, dir) {
     if (info.isSymbolicLink()) throw Error("Cannot browse through a symbolic link");
     if (!info.isDirectory()) throw Error("Path is not a directory");
   }
-  if (exists) {
+  if (exists && dir) {
     const target = await realpath(current);
     if (!inside(base, target)) throw Error("Directory is outside the project");
   }
@@ -395,7 +401,7 @@ function publicPath(dir, name) {
 
 export async function listWorktreeFiles(cwd, requestedDir = "") {
   const dir = normalizeDirectory(requestedDir);
-  const base = await realpath(cwd);
+  const base = await resolveBase(cwd);
   const target = await directoryPath(base, dir);
   const repo = await repository(base);
   if (!target.exists && !repo) throw Error("Directory not found");
@@ -563,8 +569,22 @@ async function listAllWorktreePaths(base, repo) {
   );
 }
 
-export async function searchWorktreeFiles(cwd, query = "", limit = 25) {
-  const base = await realpath(cwd);
+const VIDEO_FILE_RE = /\.(?:mp4|m4v|webm|mov|ogv|mkv)$/i;
+
+export async function searchWorktreeFiles(
+  cwd,
+  query = "",
+  limit,
+  { kind = "" } = {},
+) {
+  const normalizedKind = String(kind || "").trim().toLowerCase();
+  const defaultLimit = normalizedKind === "video" ? 60 : 25;
+  const parsedLimit =
+    limit === undefined || limit === null ? defaultLimit : Number(limit);
+  const safeLimit = Number.isFinite(parsedLimit)
+    ? Math.max(1, Math.min(Math.trunc(parsedLimit), 100))
+    : defaultLimit;
+  const base = await resolveBase(cwd);
   const repo = await repository(base);
   const [paths, statuses] = await Promise.all([
     listAllWorktreePaths(base, repo),
@@ -574,6 +594,7 @@ export async function searchWorktreeFiles(cwd, query = "", limit = 25) {
   const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
   const scored = [];
   for (const path of paths) {
+    if (normalizedKind === "video" && !VIDEO_FILE_RE.test(path)) continue;
     const status = statuses.get(path)?.status || "clean";
     if (!q) {
       scored.push({
@@ -599,7 +620,7 @@ export async function searchWorktreeFiles(cwd, query = "", limit = 25) {
       a.path.localeCompare(b.path),
   );
   return {
-    files: scored.slice(0, Math.max(1, Math.min(limit, 100))).map(({ path, status }) => ({
+    files: scored.slice(0, safeLimit).map(({ path, status }) => ({
       path,
       status,
     })),
@@ -607,7 +628,7 @@ export async function searchWorktreeFiles(cwd, query = "", limit = 25) {
 }
 
 export async function summarizeWorktreeChanges(cwd) {
-  const base = await realpath(cwd);
+  const base = await resolveBase(cwd);
   return cacheRead(
     changesCache,
     base,

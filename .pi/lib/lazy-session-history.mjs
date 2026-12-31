@@ -32,19 +32,73 @@ export function indexSessionHistory(path, { cacheBytes = runtimeMemoryPolicy().s
 	const initial = fstatSync(fd);
 	const entries = [], cache = new Map();
 	let bytes = 0, loads = 0, header;
+	let readerFd = null;
+	let readerSize = 0;
+	let readerCloseTimer = null;
+	const closeReader = () => {
+		if (readerCloseTimer !== null) {
+			clearImmediate(readerCloseTimer);
+			readerCloseTimer = null;
+		}
+		if (readerFd !== null) {
+			const handle = readerFd;
+			readerFd = null;
+			readerSize = 0;
+			try { closeSync(handle); } catch {}
+		}
+	};
+	const ensureReader = (requiredEnd) => {
+		if (readerFd === null) {
+			const opened = openSync(path, "r");
+			let current;
+			try {
+				current = fstatSync(opened);
+				if (current.ino !== initial.ino || current.dev !== initial.dev || current.size < requiredEnd) {
+					throw new Error("Session history changed on disk; reopen the Session");
+				}
+			} catch (error) {
+				try { closeSync(opened); } catch {}
+				throw error;
+			}
+			readerFd = opened;
+			readerSize = current.size;
+			readerCloseTimer = setImmediate(closeReader);
+			readerCloseTimer.unref?.();
+			return readerFd;
+		}
+		if (requiredEnd > readerSize) {
+			const current = fstatSync(readerFd);
+			if (current.ino !== initial.ino || current.dev !== initial.dev || current.size < requiredEnd) {
+				closeReader();
+				throw new Error("Session history changed on disk; reopen the Session");
+			}
+			readerSize = current.size;
+		}
+		return readerFd;
+	};
 	const load = (start, length, basic) => {
 		if (cache.has(start)) { const hit = cache.get(start); cache.delete(start); cache.set(start, hit); return hit.value; }
-		const input = openSync(path, "r");
+		const input = ensureReader(start + length);
 		let buffer;
 		try {
-			const current = fstatSync(input);
-			if (current.ino !== initial.ino || current.dev !== initial.dev || current.size < start + length) throw new Error("Session history changed on disk; reopen the Session");
 			buffer = Buffer.allocUnsafe(length);
 			let read = 0;
 			while (read < length) { const n = readSync(input, buffer, read, length - read, start + read); if (!n) throw new Error("Session history was truncated"); read += n; }
-		} finally { closeSync(input); }
-		const value = JSON.parse(buffer.toString("utf8"));
-		if (value.id !== basic.id || value.type !== basic.type) throw new Error("Session history index no longer matches its source");
+		} catch (error) {
+			closeReader();
+			throw error;
+		}
+		let value;
+		try {
+			value = JSON.parse(buffer.toString("utf8"));
+		} catch (error) {
+			closeReader();
+			throw error;
+		}
+		if (value.id !== basic.id || value.type !== basic.type) {
+			closeReader();
+			throw new Error("Session history index no longer matches its source");
+		}
 		loads++;
 		if (length <= cacheBytes) {
 			cache.set(start, { value, length }); bytes += length;
@@ -103,7 +157,7 @@ export function indexSessionHistory(path, { cacheBytes = runtimeMemoryPolicy().s
 		if (carryLength > 0) return null;
 	} finally { closeSync(fd); }
 	if (header?.type !== "session" || header.version !== 3) return null;
-	return { entries, stats: () => ({ cachedBytes: bytes, cachedEntries: cache.size, loads, indexedEntries: entries.length }), clear() { cache.clear(); bytes = 0; } };
+	return { entries, stats: () => ({ cachedBytes: bytes, cachedEntries: cache.size, loads, indexedEntries: entries.length }), clear() { closeReader(); cache.clear(); bytes = 0; } };
 }
 
 export function openLazySession(SessionManager, path, sessionDir, cwd, options) {

@@ -1,3 +1,4 @@
+import { queuedTurns, changeQueuedTurn } from "./turn-queue.mjs";
 import {createWebWorkflow} from "./web-workflows.mjs";
 import {webControls} from "./web-controls.mjs";
 // The native host owns the live AgentSession. Extensions may be loaded through
@@ -39,11 +40,13 @@ export function bindWebTree(runtime, mode, hasInteractiveTerminal) {
     },
     turnState() {
       const session = runtime.session;
-      const preview = messages => messages.slice(0, 16).map(text => text.slice(0, 200));
+      const items = queuedTurns(session, mode);
+      const preview = messages => messages.map(text => text.slice(0, 200));
+      const steering = [...session.getSteeringMessages(), ...(mode.compactionQueuedMessages || []).filter(m => m.mode === "steer").map(m => m.text)];
       return {
         streaming: session.isStreaming, compacting: session.isCompacting, retrying: session.isRetrying,
-        queue: { count: session.pendingMessageCount, steering: preview(session.getSteeringMessages()),
-          followUp: preview(session.getFollowUpMessages()) },
+        queue: { count: steering.length + items.length, steering: preview(steering),
+          followUp: preview(items.map(item => item.text)), followUpIds: items.map(item => item.id) },
       };
     },
     clearQueue() {
@@ -51,7 +54,7 @@ export function bindWebTree(runtime, mode, hasInteractiveTerminal) {
       if (typeof session?.clearQueue !== "function") {
         return { steering: [], followUp: [], cleared: 0 };
       }
-      const cleared = session.clearQueue() || {};
+      const cleared = mode.clearAllQueues?.() ?? session.clearQueue() ?? {};
       const steering = Array.isArray(cleared.steering) ? cleared.steering : [];
       const followUp = Array.isArray(cleared.followUp) ? cleared.followUp : [];
       return {
@@ -111,8 +114,11 @@ export function bindWebTree(runtime, mode, hasInteractiveTerminal) {
         throw Error("Session fork receipt is no longer available");
       return op;
     },
-    controls: (name, change) =>
-      name === "queue.clear" ? tree.clearQueue() : webControls(runtime, mode, name, change),
+    controls(name, change) {
+      if (name === "queue.clear") return tree.clearQueue();
+      if (name === "queue.item") return changeQueuedTurn(runtime.session, mode, change);
+      return webControls(runtime, mode, name, change);
+    },
     compactionSettings: model => runtime.session.settingsManager.getCompactionSettings(model),
     preferences: () => ({doubleEscape:runtime.session.settingsManager.getDoubleEscapeAction(), historyFilter:runtime.session.settingsManager.getTreeFilterMode()}),
     stats: () => runtime.session.getSessionStats(),

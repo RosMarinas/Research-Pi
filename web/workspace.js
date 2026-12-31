@@ -1,7 +1,7 @@
 import { starterCards, stageStarter } from "./starter-cards.js";
 import { createSidebar } from "./sidebar.js";
 import { subscribeWorkspace, openEventStream } from "./workspace-events.js";
-import { statusLabel } from "./status.js";
+import { statusLabel, isWorking } from "./status.js";
 import { skeleton, waitFor, setText } from "./ui.js";
 import { createPanePoller } from "./pane-poll.js";
 import { removeLegacyEmptyPanes } from "./drafts.js";
@@ -28,6 +28,156 @@ const runtimeCache = new Map();
 const runtimeReads = new Set();
 const rosterReads = new Map();
 const paintedRuntime = new WeakMap();
+const unreadState = new Map();
+const knownActorStatus = new Map();
+const seededActorProjects = new Set();
+let leaderStatusSeeded = false;
+const ACTIVE_ACTOR_STATUSES = new Set([
+  "starting",
+  "running",
+  "streaming",
+  "waiting",
+]);
+const NOTIFY_ACTOR_STATUSES = new Set([
+  "completed",
+  "failed",
+  "input_required",
+  "user",
+]);
+const URGENT_ACTOR_STATUSES = new Set(["failed", "input_required", "user"]);
+const LEADER_DONE_STATUSES = new Set([
+  "",
+  "ready",
+  "completed",
+  "waiting",
+  "input_required",
+  "failed",
+  "error",
+]);
+const LEADER_URGENT_STATUSES = new Set([
+  "waiting",
+  "input_required",
+  "failed",
+  "error",
+]);
+function normalizeActorId(actorId) {
+  return !actorId || actorId === "research-leader" ? "leader" : actorId;
+}
+function unreadKey(p, actorId) {
+  const projectId = typeof p === "string" ? p : p?.id;
+  if (!projectId) return "";
+  return projectId + ":" + normalizeActorId(actorId);
+}
+function isActivelyViewing(p, actorId) {
+  if (!p || document.hidden || !companionPage.hidden) return false;
+  if (project?.id !== p.id || !state) return false;
+  const normalized = normalizeActorId(actorId);
+  return leaves(state.tree).some(
+    (n) => n.id === state.active && normalizeActorId(n.actor) === normalized,
+  );
+}
+function addUnread(p, actorId, delta = 1, urgent = false) {
+  const key = unreadKey(p, actorId);
+  if (!key) return;
+  const step = Math.max(1, Number(delta) || 1);
+  const prev = unreadState.get(key) || { count: 0, urgent: false };
+  const next = {
+    count: Math.min(99, prev.count + step),
+    urgent: prev.urgent || Boolean(urgent),
+  };
+  if (next.count === prev.count && next.urgent === prev.urgent) return;
+  unreadState.set(key, next);
+  nav();
+}
+function ensureUrgentUnread(p, actorId) {
+  const key = unreadKey(p, actorId);
+  if (!key) return;
+  const prev = unreadState.get(key) || { count: 0, urgent: false };
+  const next = {
+    count: Math.min(99, Math.max(prev.count, 1)),
+    urgent: true,
+  };
+  if (next.count === prev.count && next.urgent === prev.urgent) return;
+  unreadState.set(key, next);
+  nav();
+}
+function clearUnread(p, actorId) {
+  const key = unreadKey(p, actorId);
+  if (!key || !unreadState.has(key)) return;
+  unreadState.delete(key);
+  nav();
+}
+function clearActiveUnread() {
+  if (!project || !state || document.hidden || !companionPage.hidden) return;
+  const activeLeaf = leaves(state.tree).find((n) => n.id === state.active);
+  if (!activeLeaf) return;
+  if (isActivelyViewing(project, activeLeaf.actor)) {
+    clearUnread(project, activeLeaf.actor);
+  }
+}
+function getActorUnread(p, actorId) {
+  return unreadState.get(unreadKey(p, actorId)) || null;
+}
+function getWorktreeUnread(p) {
+  const projectId = typeof p === "string" ? p : p?.id;
+  if (!projectId) return { count: 0, urgent: false };
+  const prefix = projectId + ":";
+  let count = 0;
+  let urgent = false;
+  for (const [key, entry] of unreadState) {
+    if (!key.startsWith(prefix)) continue;
+    count += entry.count || 0;
+    if (entry.urgent) urgent = true;
+  }
+  return { count, urgent };
+}
+function trackActorStatuses(p, items = [], { isRuntimeRows = false } = {}) {
+  if (!p?.id || !Array.isArray(items)) return;
+  const projectId = p.id;
+  const seeded = seededActorProjects.has(projectId);
+  const runtimeUserIds = !isRuntimeRows
+    ? new Set(
+        (runtimeCache.get(projectId)?.rows || [])
+          .filter((r) => r.group === "user")
+          .map((r) => normalizeActorId(r.id)),
+      )
+    : null;
+  for (const item of items) {
+    const rawId = item?.id;
+    if (!rawId) continue;
+    const actorId = normalizeActorId(rawId);
+    let nextStatus =
+      isRuntimeRows && item.group === "user" ? "user" : item.status || "";
+    if (
+      !isRuntimeRows &&
+      runtimeUserIds?.has(actorId) &&
+      ACTIVE_ACTOR_STATUSES.has(nextStatus)
+    ) {
+      nextStatus = "user";
+    }
+    const key = projectId + ":" + actorId;
+    const prevStatus = knownActorStatus.get(key);
+    knownActorStatus.set(key, nextStatus);
+    if (
+      seeded &&
+      prevStatus &&
+      prevStatus !== nextStatus &&
+      ACTIVE_ACTOR_STATUSES.has(prevStatus) &&
+      NOTIFY_ACTOR_STATUSES.has(nextStatus) &&
+      !isActivelyViewing(p, actorId)
+    ) {
+      addUnread(p, actorId, 1, URGENT_ACTOR_STATUSES.has(nextStatus));
+    }
+    if (
+      isRuntimeRows &&
+      item.group === "user" &&
+      !isActivelyViewing(p, actorId)
+    ) {
+      ensureUrgentUnread(p, actorId);
+    }
+  }
+  seededActorProjects.add(projectId);
+}
 const store = "rpi-workspace-layout-v1";
 const { known: oldKnown, ...saved } = JSON.parse(
   localStorage.getItem(store) || '{"layouts":{},"known":{}}',
@@ -62,6 +212,20 @@ function openQuickJump(opts) {
       roster: readRoster,
       sessions: (p) => api("/api/projects/" + p.id + "/sessions"),
       open: (p, actor) => (actor ? openTile(p, actor) : switchProject(p)),
+      split: (p, actor) => {
+        closeCompanion();
+        if (p !== project) switchProject(p);
+        const targetId = leaves(state.tree).some((n) => n.id === state.active)
+          ? state.active
+          : leaves(state.tree)[0]?.id;
+        if (targetId)
+          place(
+            targetId,
+            "right",
+            !actor || actor === "research-leader" ? "leader" : actor,
+          );
+        document.body.classList.remove("open");
+      },
       resume: async (p, target) => {
         const base = "/api/projects/" + p.id;
         const { result } = await api(base + "/command", {
@@ -222,6 +386,7 @@ function closeCompanion() {
   const url = new URL(location.href);
   for (const k of ["companion", "tab", "run", "item"]) url.searchParams.delete(k);
   history.replaceState(null, "", url);
+  clearActiveUnread();
   draw();
 }
 async function showCompanion() {
@@ -293,6 +458,7 @@ function activate(id) {
   write();
   for (const [k, f] of frames)
     f.parentElement.classList.toggle("focused", k === id);
+  clearActiveUnread();
   nav();
 }
 function animateLayout(change) {
@@ -328,16 +494,25 @@ function place(id, side, actor) {
   state.tree = next.tree;
   state.active = next.selected;
   write();
+  clearActiveUnread();
   animateLayout(draw);
   nav();
 }
 function closePane(id) {
   if (!state.tree.axis) return;
-  const hostId = frames.get(id)?.dataset.actor === analysisPane ? project.id + "-analysis" : project.id;
+  const closedActor = frames.get(id)?.dataset.actor;
+  const hostId = closedActor === analysisPane ? project.id + "-analysis" : project.id;
   state.tree = change(state.tree, id, () => null);
   if (id !== "main")
     localStorage.removeItem("rpi-live-pane-" + id + ":composer:" + hostId);
   if (state.active === id) state.active = leaves(state.tree)[0].id;
+  if (
+    closedActor === analysisPane &&
+    !leaves(state.tree).some((n) => n.actor === analysisPane)
+  ) {
+    clearUnread(project, analysisPane);
+  }
+  clearActiveUnread();
   write();
   animateLayout(draw);
   nav();
@@ -350,6 +525,7 @@ function openTile(p, actor, source) {
     activate(existing.id);
     frames.get(existing.id)?.focus();
   } else place(source || state.active, "center", actor);
+  clearActiveUnread();
   document.body.classList.remove("open");
 }
 async function readRuntime(p, force = false) {
@@ -391,6 +567,9 @@ async function readRuntime(p, force = false) {
     return;
   }
   runtimeCache.set(p.id, { ...data, signature, checked: Date.now() });
+  if (Array.isArray(data.rows)) {
+    trackActorStatuses(p, data.rows, { isRuntimeRows: true });
+  }
   const badge = document.querySelector(".runtime-entry[data-tree='" + p.id + "']");
   if (badge) runtimeBadge(badge, p);
   if (project === p) {
@@ -472,6 +651,28 @@ function makeRuntime(id) {
   const experiments = make("div", "experiment-history");
   const body = make("div", "runtime-body");
   const p = project;
+  const openFrameFile = (frame, path, opts) => {
+    if (
+      opts &&
+      (opts.videoTime != null || opts.videoTick != null) &&
+      frame.shadowRoot
+    ) {
+      const surface = frame.shadowRoot.querySelector(".tile-client");
+      if (surface) {
+        const link = document.createElement("a");
+        link.hidden = true;
+        link.href = "#";
+        link.dataset.projectFile = path;
+        if (opts.videoTime != null) link.dataset.videoTime = String(opts.videoTime);
+        if (opts.videoTick != null) link.dataset.videoTick = String(opts.videoTick);
+        surface.append(link);
+        link.click();
+        setTimeout(() => link.remove(), 10000);
+        return;
+      }
+    }
+    frame.client.openFile(path, opts);
+  };
   let expLoader;
   const load = async () => {
     if (!expLoader) {
@@ -481,12 +682,17 @@ function makeRuntime(id) {
         () => api("/api/worktrees/" + p.id + "/experiments"),
         {
           project: p,
-          openFile: (path) => {
+          openFile: (path, opts) => {
+            if (!p.connected && !browsingOffline) {
+              browsingOffline = true;
+              $("#workspace-error")?.replaceChildren();
+              draw();
+            }
             const existing = leaves(state.tree).find((n) => n.actor === "leader");
             if (!existing) place(id, "right", "leader");
             const frame = frames.get(existing?.id || state.active);
-            if (frame?.client) frame.client.openFile(path);
-            else if (frame) frame.pendingFile = path;
+            if (frame?.client) openFrameFile(frame, path, opts);
+            else if (frame) frame.pendingFile = { path, opts };
           },
         },
       );
@@ -643,6 +849,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     attention.clear();
     document.title = baseTitle;
+    clearActiveUnread();
   }
 });
 function markAttention(p, id, status) {
@@ -709,6 +916,17 @@ function mountChat(content, node) {
     }
     if (action === "attention" && document.hidden) {
       markAttention(workspace, node.actor, actorId);
+    }
+    if (action === "unread-message") {
+      const info = actorId;
+      if (!isActivelyViewing(workspace, node.actor) || info?.scrolledUp) {
+        addUnread(workspace, node.actor, info?.count || 1, Boolean(info?.urgent));
+      }
+    }
+    if (action === "read-messages") {
+      if (isActivelyViewing(workspace, node.actor)) {
+        clearUnread(workspace, node.actor);
+      }
     }
     if (action === "actor") {
       const target = actorId === "research-leader" ? "leader" : actorId;
@@ -786,10 +1004,32 @@ function mountChat(content, node) {
         bindDrag(header, node.actor, workspace, node.id);
         content.client.layout(content.layout);
         runtimeBadge(content.shadowRoot.querySelector("#runtime-count"), workspace);
-        if (browsingOffline && state.active === node.id) content.client.openFiles();
+        if (browsingOffline && state.active === node.id && !content.pendingFile)
+          content.client.openFiles();
         if (content.pendingFile) {
-          content.client.openFile(content.pendingFile);
+          const pending = content.pendingFile;
           delete content.pendingFile;
+          if (typeof pending === "string") {
+            content.client.openFile(pending);
+          } else if (
+            pending.opts &&
+            (pending.opts.videoTime != null || pending.opts.videoTick != null) &&
+            content.shadowRoot?.querySelector(".tile-client")
+          ) {
+            const link = document.createElement("a");
+            link.hidden = true;
+            link.href = "#";
+            link.dataset.projectFile = pending.path;
+            if (pending.opts.videoTime != null)
+              link.dataset.videoTime = String(pending.opts.videoTime);
+            if (pending.opts.videoTick != null)
+              link.dataset.videoTick = String(pending.opts.videoTick);
+            content.shadowRoot.querySelector(".tile-client").append(link);
+            link.click();
+            setTimeout(() => link.remove(), 10000);
+          } else {
+            content.client.openFile(pending.path, pending.opts);
+          }
         }
         // Keep the close button with Chat when Files or Preview takes the right edge.
         header.append(content.paneClose);
@@ -1207,13 +1447,15 @@ const nav = createSidebar({
   stopHost,
   actorListState,
   treeName,
-  activate: id => { closeCompanion(); activate(id); },
+  activate: id => { closeCompanion(); activate(id); clearActiveUnread(); },
   frames,
   place,
   bindDrag,
   runtimeBadge,
   openTile,
   runtimePane,
+  getActorUnread,
+  getWorktreeUnread,
   refreshRoster(p) {
     actorListState(p.id).checked = 0;
     void readRuntime(p, true);
@@ -1239,6 +1481,7 @@ async function readRoster(p) {
       cached.rows = result || [];
       cached.instance = instance;
       cached.checked = Date.now();
+      trackActorStatuses(p, cached.rows);
       return cached.rows;
     })
     .finally(() => {
@@ -1305,6 +1548,7 @@ function switchProject(p) {
   };
   (saved.lastTree ??= {})[p.projectKey || p.id] = p.id;
   saved.project = p.id;
+  clearActiveUnread();
   write();
   nav();
   $("#workspace-error").replaceChildren();
@@ -1473,12 +1717,24 @@ async function refreshLeaderStatuses() {
   if (current !== project) return;
   let changed = false;
   for (const p of projects) {
+    const oldStatus = p.leaderStatus || "";
     const status = states[p.id] || "";
     if (status !== p.leaderStatus) {
       p.leaderStatus = status;
       changed = true;
+      if (leaderStatusSeeded && !isActivelyViewing(p, "leader")) {
+        const finishedWork =
+          isWorking(oldStatus) && LEADER_DONE_STATUSES.has(status);
+        const enteredWaiting =
+          !["waiting", "input_required"].includes(oldStatus) &&
+          ["waiting", "input_required"].includes(status);
+        if (finishedWork || enteredWaiting) {
+          addUnread(p, "leader", 1, LEADER_URGENT_STATUSES.has(status));
+        }
+      }
     }
   }
+  leaderStatusSeeded = true;
   if (changed) nav();
 }
 function startWorkspacePolls() {
