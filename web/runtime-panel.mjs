@@ -5,7 +5,12 @@ import { dirname, join } from "node:path";
 import { createGunzip } from "node:zlib";
 import { classifyLeaderMessage, planLeaderMailboxBatch } from "../.pi/lib/runtime-mailbox-delivery.mjs";
 import { pendingWatchDeliveries } from "../.pi/lib/run-supervisor.mjs";
-import { runtimeResearchTrack } from "../.pi/lib/research-runtime.mjs";
+import {
+  authoritativeResearchTrack,
+  classifyActorDisplayGroup,
+  latestActionsByActor,
+  openUserAsksByActor,
+} from "../.pi/lib/runtime-projection.mjs";
 
 // The supervisor file is shared by all projects and also contains private probe
 // settings. Only send the current worktree's active schedules and display fields.
@@ -33,18 +38,8 @@ export function runtimeRows(
   workspaceKey,
   { runtimeActorBackend, runtimeActorRetired },
 ) {
-  const actions = new Map(
-    snapshot.actions.map((action) => [action.actorId, action]),
-  );
-  const asks = new Map();
-  for (const msg of snapshot.messages) {
-    if (
-      msg.type === "ask" &&
-      msg.to === "user" &&
-      ["queued", "delivered"].includes(msg.status)
-    )
-      asks.set(msg.from, msg);
-  }
+  const actions = latestActionsByActor(snapshot.actions);
+  const asks = openUserAsksByActor(snapshot.messages);
   const rows = [];
   for (const actor of snapshot.actors) {
     if (!runtimeActorBackend(actor) || runtimeActorRetired(actor)) continue;
@@ -56,13 +51,8 @@ export function runtimeRows(
     const action = actions.get(actor.id);
     const ask = asks.get(actor.id);
     const status = action?.status;
-    let group;
-    if (ask) group = "user";
-    else if (status === "input_required" || status === "waiting")
-      group = "waiting";
-    else if (["starting", "running", "cancelling"].includes(status))
-      group = "running";
-    else continue;
+    const group = classifyActorDisplayGroup({ action, ask });
+    if (group === "standby" || group === "retired") continue;
     rows.push({
       id: actor.id,
       label: actor.label || actor.id,
@@ -77,15 +67,7 @@ export function runtimeRows(
 }
 
 export function experimentHistory(snapshot, scope, localRecords, cwd) {
-  const currentTrack = runtimeResearchTrack(snapshot);
-  const activeTrackRef =
-    (snapshot?.activeTransition?.trackRef && !snapshot?.activeTransition?.id
-      ? snapshot.activeTransition.trackRef
-      : currentTrack?.ref) || "project:initial";
-  const activeTrackLabel =
-    (snapshot?.activeTransition?.to && !snapshot?.activeTransition?.id
-      ? snapshot.activeTransition.to
-      : currentTrack?.label) || "";
+  const { ref: activeTrackRef, label: activeTrackLabel } = authoritativeResearchTrack(snapshot);
   const records = new Map();
   const inTree = (root) => root === cwd || root === scope.workspaceRoot;
   for (const item of snapshot?.evidence || []) {
@@ -429,97 +411,93 @@ export async function readRuntimeActionHistory(scope) {
   return await task;
 }
 
-export function actorTimeline(snapshot, workspaceKey, api, ledger = []) {
-  const lanes = new Map(
-    snapshot.actors
-      .filter(
-        (a) =>
-          api.runtimeActorBackend(a) &&
-          (!a.metadata?.workspaceKey ||
-            a.metadata.workspaceKey === workspaceKey),
-      )
-      .map((a) => [a.id, { id: a.id, label: a.label || a.id, events: [] }]),
-  );
-  function add(id, at, label) {
-    if (Number.isFinite(Date.parse(at)))
-      lanes.get(id)?.events.push({ at, label });
-  }
-  const owners = new Map(snapshot.actions.map((a) => [a.id, a.actorId]));
-  let seenActionIds;
-  if (ledger && !Array.isArray(ledger) && ledger.actionHistory) {
-    seenActionIds = ledger.seenActionIds;
-    for (const item of ledger.transitions) {
-      add(item.actorId || owners.get(item.id), item.at, item.status);
+const ACTIVE_EXEC_STATUSES = new Set(["starting", "running", "cancelling"]);
+const RECENT_WAVE_GAP_MS = 2 * 60 * 60 * 1000;
+const RECENT_WAVE_FALLBACK_WINDOW_MS = 6 * 60 * 60 * 1000;
+const BOARD_STEP_LIMIT = 160;
+const KNOWN_MSG_TYPES = new Set(["ask", "steer", "result", "notify", "reply"]);
+
+function computeActiveDurationMs(stateTransitions, fallbackAction, isRunningNow, nowMs) {
+  let total = 0;
+  let burstStart = null;
+  let sawActive = false;
+  for (const item of stateTransitions) {
+    if (!Number.isFinite(item?.ms)) continue;
+    const status = String(item.status || "");
+    if (ACTIVE_EXEC_STATUSES.has(status)) {
+      sawActive = true;
+      if (burstStart === null) burstStart = item.ms;
+    } else if (burstStart !== null) {
+      total += Math.max(0, item.ms - burstStart);
+      burstStart = null;
     }
-  } else {
-    const seenActions = new Map();
-    for (const event of ledger || []) {
-      if (event.type !== "action.upsert") continue;
-      const { id, actorId, status } = event.data || {};
-      if (!status || seenActions.get(id) === status) continue;
-      seenActions.set(id, status);
-      add(actorId || owners.get(id), event.at, status);
+  }
+  if (burstStart !== null) {
+    if (isRunningNow) {
+      total += Math.max(0, nowMs - burstStart);
+    } else {
+      const fallbackEnd = Date.parse(fallbackAction?.updatedAt || "");
+      if (Number.isFinite(fallbackEnd) && fallbackEnd >= burstStart) {
+        total += fallbackEnd - burstStart;
+      }
     }
-    seenActionIds = seenActions;
   }
-  for (const a of snapshot.actions) {
-    if (seenActionIds.has(a.id)) continue;
-    add(a.actorId, a.createdAt, "Started");
-    add(a.actorId, a.updatedAt, a.status);
+  if (!sawActive && fallbackAction?.createdAt) {
+    const start = Date.parse(fallbackAction.createdAt);
+    const end = isRunningNow
+      ? nowMs
+      : Date.parse(fallbackAction.updatedAt || fallbackAction.createdAt);
+    if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+      total = end - start;
+    }
   }
-  for (const m of snapshot.messages) {
-    add(m.from, m.queuedAt, "Sent " + m.type);
-    if (m.to !== m.from) add(m.to, m.queuedAt, "Received " + m.type);
-  }
-  return [...lanes.values()]
-    .filter((l) => l.events.length)
-    .map((l) => ({
-      ...l,
-      events: l.events
-        .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
-        .slice(-80),
-    }));
+  return Math.max(0, Math.round(total));
 }
 
-export function actorNetwork(snapshot, key, api) {
-  const actions = new Map(snapshot.actions.map((a) => [a.actorId, a.status]));
-  const nodes = snapshot.actors
-    .filter(
-      (a) =>
-        a.id === "research-leader" ||
-        (api.runtimeActorBackend(a) &&
-          (!a.metadata?.workspaceKey || a.metadata.workspaceKey === key)),
-    )
-    .map((a) => ({
-      id: a.id,
-      label: a.id === "research-leader" ? "Leader" : a.label || a.id,
-      status: actions.get(a.id),
-    }));
-  const ids = new Set(nodes.map((n) => n.id)),
-    groups = new Map();
-  for (const { from, to } of snapshot.messages) {
-    if (!ids.has(from) || !ids.has(to) || from === to) continue;
-    const k = JSON.stringify([from, to]),
-      edge = groups.get(k) || { from, to, count: 0 };
-    edge.count++;
-    groups.set(k, edge);
+function emptyMsgTypeCounts() {
+  return { ask: 0, steer: 0, result: 0, notify: 0, reply: 0 };
+}
+
+function detectRecentWaveCutoff(timestamps) {
+  if (!timestamps.length) return 0;
+  const sorted = [...timestamps].sort((a, b) => a - b);
+  const latest = sorted[sorted.length - 1];
+  for (let i = sorted.length - 1; i >= 1; i--) {
+    if (sorted[i] - sorted[i - 1] > RECENT_WAVE_GAP_MS) {
+      return sorted[i];
+    }
   }
-  return { nodes, edges: [...groups.values()] };
+  return latest - sorted[0] > RECENT_WAVE_FALLBACK_WINDOW_MS
+    ? latest - RECENT_WAVE_FALLBACK_WINDOW_MS
+    : sorted[0];
 }
 
 export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
-  const retired = (a) => Boolean(api.runtimeActorRetired?.(a));
+  const retired = (a) => Boolean(a?.retiredAt || api.runtimeActorRetired?.(a));
+  const inWorkspace = (a) =>
+    !a.metadata?.workspaceKey || a.metadata.workspaceKey === workspaceKey;
   const actors = (snapshot.actors || []).filter(
     (a) =>
       a.id === "research-leader" ||
-      (api.runtimeActorBackend(a) &&
-        !retired(a) &&
-        (!a.metadata?.workspaceKey || a.metadata.workspaceKey === workspaceKey)),
+      (api.runtimeActorBackend(a) && !retired(a) && inWorkspace(a)),
   );
-  if (!actors.length) return { minAt: 0, maxAt: 0, nodes: [] };
+  const retiredActors = (snapshot.actors || []).filter(
+    (a) =>
+      a.id !== "research-leader" &&
+      api.runtimeActorBackend(a) &&
+      retired(a) &&
+      inWorkspace(a),
+  );
+  if (!actors.length && !retiredActors.length) {
+    return { minAt: 0, maxAt: 0, recentCutoffMs: 0, nodes: [], retiredNodes: [], edges: [], steps: [] };
+  }
   if (!actors.some((a) => a.id === "research-leader")) {
     actors.unshift({ id: "research-leader", label: "Leader", metadata: {} });
   }
+
+  const allActors = [...actors, ...retiredActors];
+  const retiredIds = new Set(retiredActors.map((a) => a.id));
+  const allKnownIds = new Set(allActors.map((a) => a.id));
 
   const actionByActor = new Map();
   const owners = new Map();
@@ -532,20 +510,39 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
 
   const asks = new Set();
   for (const m of snapshot.messages || []) {
-    if (m.type === "ask" && m.to === "user" && ["queued", "delivered"].includes(m.status))
+    if (
+      m.type === "ask" &&
+      m.to === "user" &&
+      ["queued", "delivered"].includes(m.status) &&
+      !retiredIds.has(m.from)
+    )
       asks.add(m.from);
   }
 
-  const eventsMap = new Map(actors.map((a) => [a.id, []]));
+  const eventsMap = new Map(allActors.map((a) => [a.id, []]));
+  const stateTransitionsByActor = new Map(allActors.map((a) => [a.id, []]));
+  const stepEntries = [];
+  const waveTimestamps = [];
+
   const addEvent = (id, at, label) => {
     const ms = Date.parse(at);
     if (Number.isFinite(ms)) eventsMap.get(id)?.push({ at, ms, label });
   };
+  const addStateTransition = (id, at, status) => {
+    const ms = Date.parse(at);
+    if (!Number.isFinite(ms) || !allKnownIds.has(id)) return;
+    stateTransitionsByActor.get(id)?.push({ at, ms, status });
+    stepEntries.push({ kind: "state", actorId: id, status, at, ms });
+    waveTimestamps.push(ms);
+  };
+
   let seenActionIds;
   if (ledger && !Array.isArray(ledger) && ledger.actionHistory) {
     seenActionIds = ledger.seenActionIds;
     for (const item of ledger.transitions) {
-      addEvent(item.actorId || owners.get(item.id), item.at, item.status);
+      const owner = item.actorId || owners.get(item.id);
+      addEvent(owner, item.at, item.status);
+      addStateTransition(owner, item.at, item.status);
     }
   } else {
     const seenActions = new Map();
@@ -554,7 +551,9 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
       const { id, actorId, status } = event.data || {};
       if (!status || seenActions.get(id) === status) continue;
       seenActions.set(id, status);
-      addEvent(actorId || owners.get(id), event.at, status);
+      const owner = actorId || owners.get(id);
+      addEvent(owner, event.at, status);
+      addStateTransition(owner, event.at, status);
     }
     seenActionIds = seenActions;
   }
@@ -562,12 +561,16 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
     if (seenActionIds.has(a.id)) continue;
     addEvent(a.actorId, a.createdAt, "Started");
     addEvent(a.actorId, a.updatedAt, a.status);
+    addStateTransition(a.actorId, a.createdAt, "starting");
+    addStateTransition(a.actorId, a.updatedAt, a.status);
   }
 
   const msgIn = new Map();
   const msgOut = new Map();
   const earliestParentMsg = new Map();
+  const directedMessages = [];
   for (const m of snapshot.messages || []) {
+    const ms = Date.parse(m.queuedAt);
     if (eventsMap.has(m.from)) {
       msgOut.set(m.from, (msgOut.get(m.from) || 0) + 1);
       addEvent(m.from, m.queuedAt, "Sent " + m.type);
@@ -576,57 +579,133 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
       msgIn.set(m.to, (msgIn.get(m.to) || 0) + 1);
       addEvent(m.to, m.queuedAt, "Received " + m.type);
       if (m.from !== m.to && eventsMap.has(m.from)) {
-        const ms = Date.parse(m.queuedAt) || Infinity;
+        const orderMs = Number.isFinite(ms) ? ms : Infinity;
         const prev = earliestParentMsg.get(m.to);
-        if (!prev || ms < prev.ms) earliestParentMsg.set(m.to, { from: m.from, ms });
+        if (!prev || orderMs < prev.ms) earliestParentMsg.set(m.to, { from: m.from, ms: orderMs });
+        directedMessages.push({ m, ms });
+        if (Number.isFinite(ms)) {
+          waveTimestamps.push(ms);
+          stepEntries.push({
+            kind: "message",
+            from: m.from,
+            to: m.to,
+            msgType: String(m.type || "notify"),
+            status: String(m.status || "delivered"),
+            at: m.queuedAt,
+            ms,
+          });
+        }
       }
     }
   }
 
-  const groupRank = { user: 0, running: 1, waiting: 2, failed: 3, done: 4, idle: 5 };
+  const recentCutoffMs = detectRecentWaveCutoff(waveTimestamps);
+  const snapshotGen = snapshot?.generation;
+  const edgeMap = new Map();
+  const hasAnyFiniteMsgMs = directedMessages.some((entry) => Number.isFinite(entry.ms));
+  for (const { m, ms } of directedMessages) {
+    const key = m.from + "\0" + m.to;
+    let edge = edgeMap.get(key);
+    if (!edge) {
+      edge = {
+        from: m.from,
+        to: m.to,
+        count: 0,
+        recentCount: 0,
+        byType: emptyMsgTypeCounts(),
+        recentByType: emptyMsgTypeCounts(),
+        pendingCount: 0,
+        pendingUrgent: false,
+        lastAt: null,
+        lastMs: 0,
+        includesRetired: retiredIds.has(m.from) || retiredIds.has(m.to),
+      };
+      edgeMap.set(key, edge);
+    }
+    const typeKey = KNOWN_MSG_TYPES.has(m.type) ? m.type : "notify";
+    edge.count++;
+    edge.byType[typeKey]++;
+    const isRecent = !hasAnyFiniteMsgMs || (Number.isFinite(ms) && ms >= recentCutoffMs);
+    if (isRecent) {
+      edge.recentCount++;
+      edge.recentByType[typeKey]++;
+    }
+    if (Number.isFinite(ms) && ms >= edge.lastMs) {
+      edge.lastMs = ms;
+      edge.lastAt = m.queuedAt;
+    }
+    const isOpen = m.status === "queued" || m.status === "delivered";
+    const staleGen =
+      Number.isFinite(m.generation) &&
+      Number.isFinite(snapshotGen) &&
+      m.generation < snapshotGen;
+    const isRetiredStale =
+      retiredIds.has(m.from) &&
+      (m.type === "ask" || (m.type === "notify" && m.metadata?.kind !== "analysis_handoff"));
+    if (isOpen && !staleGen && !isRetiredStale) {
+      edge.pendingCount++;
+      if (m.type === "ask") edge.pendingUrgent = true;
+    }
+  }
+
+  const groupRank = { user: 0, running: 1, waiting: 2, failed: 3, done: 4, idle: 5, retired: 6 };
   const nodeMap = new Map();
   const now = Date.now();
   let minAt = Infinity;
   let maxAt = -Infinity;
 
-  for (const a of actors) {
+  const buildNodeRecord = (a, isRetiredNode) => {
     const action = actionByActor.get(a.id);
     const evs = (eventsMap.get(a.id) || [])
       .sort((x, y) => x.ms - y.ms)
       .slice(-80);
-    const rawStatus = asks.has(a.id)
-      ? "user"
-      : action?.status || (a.id === "research-leader" ? "ready" : "idle");
-    const group = rawStatus === "user"
-      ? "user"
-      : ["input_required", "waiting"].includes(rawStatus)
-        ? "waiting"
-        : ["starting", "running", "cancelling"].includes(rawStatus)
-          ? "running"
-          : rawStatus === "failed"
-            ? "failed"
-            : ["completed", "cancelled", "ready"].includes(rawStatus)
-              ? "done"
-              : "idle";
+    const transitions = (stateTransitionsByActor.get(a.id) || []).sort(
+      (x, y) => x.ms - y.ms,
+    );
+    const rawStatus = isRetiredNode
+      ? "retired"
+      : asks.has(a.id)
+        ? "user"
+        : action?.status || (a.id === "research-leader" ? "ready" : "idle");
+    const group = isRetiredNode
+      ? "retired"
+      : rawStatus === "user"
+        ? "user"
+        : ["input_required", "waiting"].includes(rawStatus)
+          ? "waiting"
+          : ["starting", "running", "cancelling"].includes(rawStatus)
+            ? "running"
+            : rawStatus === "failed"
+              ? "failed"
+              : ["completed", "cancelled", "ready"].includes(rawStatus)
+                ? "done"
+                : "idle";
 
     const startMs = Math.min(
       ...[Date.parse(action?.createdAt), evs[0]?.ms].filter(Number.isFinite),
     );
     const endMs = Math.max(
-      ...[Date.parse(action?.updatedAt), evs.at(-1)?.ms].filter(Number.isFinite),
+      ...[Date.parse(action?.updatedAt), Date.parse(action?.createdAt), evs.at(-1)?.ms].filter(Number.isFinite),
     );
     const hasTimes = Number.isFinite(startMs) && startMs < Infinity;
-    const isLive = ["running", "waiting", "user"].includes(group);
+    const isLive = !isRetiredNode && ["running", "waiting", "user"].includes(group);
+    const isRunningNow = !isRetiredNode && group === "running";
     const spanEnd = isLive && hasTimes ? Math.max(endMs || startMs, now) : endMs;
-    if (hasTimes) {
+    if (!isRetiredNode && hasTimes) {
       minAt = Math.min(minAt, startMs);
       maxAt = Math.max(maxAt, spanEnd || startMs);
     }
     const durationMs = hasTimes && Number.isFinite(spanEnd) ? Math.max(0, spanEnd - startMs) : 0;
+    const activeDurationMs = computeActiveDurationMs(transitions, action, isRunningNow, now);
+    const lastActiveMs = Number.isFinite(endMs) ? endMs : null;
+    const actionLabel = String(action?.label || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 180);
     const rawParent = a.id === "research-leader"
       ? null
       : earliestParentMsg.get(a.id)?.from || "research-leader";
-    nodeMap.set(a.id, {
+    return {
       id: a.id,
       parentId: rawParent,
       label: a.id === "research-leader" ? "Leader" : (a.label || a.id).replace(/^(pi|codex|antigravity) · /i, ""),
@@ -634,15 +713,21 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
       backend: a.metadata?.backend || "",
       status: rawStatus,
       group,
-      active: isLive || a.id === "research-leader",
+      active: !isRetiredNode && (isLive || a.id === "research-leader"),
+      retired: isRetiredNode,
       msgIn: msgIn.get(a.id) || 0,
       msgOut: msgOut.get(a.id) || 0,
       startedMs: hasTimes ? startMs : null,
       updatedMs: Number.isFinite(spanEnd) ? spanEnd : null,
+      lastActiveMs,
       durationMs,
+      activeDurationMs,
+      actionLabel,
       events: evs.map(({ at, label }) => ({ at, label })),
-    });
-  }
+    };
+  };
+
+  for (const a of actors) nodeMap.set(a.id, buildNodeRecord(a, false));
 
   for (const node of nodeMap.values()) {
     if (!node.parentId) continue;
@@ -684,10 +769,55 @@ export function actorDelegationBoard(snapshot, workspaceKey, api, ledger = []) {
   for (const root of children.get(null) || []) walk(root, 0);
   for (const node of nodeMap.values()) if (!visited.has(node.id)) walk(node, 1);
 
+  const retiredNodes = retiredActors
+    .map((a) => ({
+      ...buildNodeRecord(a, true),
+      parentId: nodeMap.has(earliestParentMsg.get(a.id)?.from)
+        ? earliestParentMsg.get(a.id).from
+        : "research-leader",
+      depth: 1,
+    }))
+    .sort((a, b) => (b.lastActiveMs || 0) - (a.lastActiveMs || 0) || a.label.localeCompare(b.label));
+
+  const steps = stepEntries
+    .sort((a, b) => a.ms - b.ms || (a.kind === "state" ? -1 : 1))
+    .slice(-BOARD_STEP_LIMIT);
+
   return {
     minAt: Number.isFinite(minAt) ? minAt : 0,
     maxAt: Number.isFinite(maxAt) ? maxAt : 0,
+    recentCutoffMs,
     nodes: ordered,
+    retiredNodes,
+    edges: [...edgeMap.values()],
+    steps,
+  };
+}
+
+// Existing /timeline and /topology clients expect smaller projections of the
+// same worktree data. Keep their response shapes and exclude message bodies.
+export function actorTimeline(snapshot, workspaceKey, api, ledger = []) {
+  const { nodes, retiredNodes } = actorDelegationBoard(snapshot, workspaceKey, api, ledger);
+  const events = new Map([...nodes, ...retiredNodes].map(n => [n.id, n.events]));
+  return snapshot.actors
+    .filter(a => a.id !== "research-leader" && events.get(a.id)?.length)
+    .map(a => ({id: a.id, label: a.label || a.id, events: events.get(a.id)}));
+}
+
+export function actorNetwork(snapshot, workspaceKey, api) {
+  const { nodes, retiredNodes, edges } = actorDelegationBoard(snapshot, workspaceKey, api);
+  const actors = new Set([...nodes, ...retiredNodes].map(n => n.id));
+  const visible = snapshot.actors.filter(a => actors.has(a.id));
+  const ids = new Set(visible.map(a => a.id));
+  const actions = latestActionsByActor(snapshot.actions);
+  return {
+    nodes: visible.map(a => ({
+      id: a.id,
+      label: a.id === "research-leader" ? "Leader" : a.label || a.id,
+      status: actions.get(a.id)?.status,
+    })),
+    edges: edges.filter(e => ids.has(e.from) && ids.has(e.to))
+      .map(({from, to, count}) => ({from, to, count})),
   };
 }
 

@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 import { basename, isAbsolute, resolve } from "node:path";
+import { sha256 } from "./fs-atomic.mjs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -25,10 +25,6 @@ const NON_INDEXED_MESSAGE_PREFIX_RE =
 	/^\{"type":"message","id":"([^"\\]+)","parentId":(null|"([^"\\]+)")(?:,"timestamp":"[^"\\]*")?,"message":\{"role":"(?!user"|assistant")([^"\\]+)"[,}]/;
 
 const sessionMarkerCache = new Map();
-
-function sha256(value) {
-	return createHash("sha256").update(value).digest("hex");
-}
 
 function scalar(value, maxChars = null) {
 	if (typeof value !== "string") return "";

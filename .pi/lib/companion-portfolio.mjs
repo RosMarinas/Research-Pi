@@ -521,50 +521,6 @@ export async function readPortfolioPulse(
 	};
 }
 
-export function renderPortfolioRadar(pulse, { excludeProjectKey, maxChars = 850 } = {}) {
-	const limit = Number(maxChars) || 850;
-	if (limit <= 0) return "";
-	const projects = (Array.isArray(pulse?.projects) ? pulse.projects : [])
-		.filter((project) => project && project.projectKey !== excludeProjectKey);
-	if (!projects.length) return "";
-
-	const header = "Sibling projects:";
-	const lines = [header];
-	let totalLen = header.length;
-
-	for (const project of projects) {
-		const branches = Array.isArray(project.branches) ? project.branches : [];
-		const primary = branches.find((b) => b.currentQuestion || b.openBottlenecks?.length || b.latestTransition) ?? branches[0];
-		const parts = [];
-		if (primary?.currentQuestion) parts.push(`Q: ${compact(primary.currentQuestion, 110)}`);
-		else if (project.anchorExcerpt) parts.push(compact(project.anchorExcerpt, 110));
-		if (primary?.openBottlenecks?.length) parts.push(`Bottleneck: ${compact(primary.openBottlenecks[0], 90)}`);
-		if (primary?.latestTransition?.to) {
-			const arrow = primary.latestTransition.from
-				? `${compact(primary.latestTransition.from, 40)} -> ${compact(primary.latestTransition.to, 60)}`
-				: compact(primary.latestTransition.to, 80);
-			parts.push(`Transition: ${arrow}`);
-		}
-		const line = parts.length
-			? `- ${project.projectName}: ${parts.join(" | ")}`
-			: `- ${project.projectName} (${branches.length || 1} branch${branches.length === 1 ? "" : "es"})`;
-		const nextLen = totalLen + 1 + line.length;
-		if (nextLen <= limit) {
-			lines.push(line);
-			totalLen = nextLen;
-		} else {
-			const remaining = limit - totalLen - 1;
-			if (remaining >= 18) {
-				lines.push(compact(line, remaining));
-			}
-			break;
-		}
-	}
-
-	const result = lines.join("\n");
-	return result.length <= limit ? result : result.slice(0, limit);
-}
-
 export async function resolvePortfolioTarget(paths, { project, branch, workspaces } = {}) {
 	const { runtimeRoot } = resolvePortfolioPaths(paths);
 	const runtimeOpts = runtimeRoot ? { runtimeRoot } : {};

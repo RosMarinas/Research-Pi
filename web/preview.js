@@ -345,6 +345,7 @@ function renderJsonTree(body, source) {
 }
 
 function appendMarkdownPreview(body, fragment) {
+  body.classList.add("rich");
   const headings = [...fragment.querySelectorAll("h1, h2, h3, h4, h5, h6")];
   if (headings.length >= 2) {
     const doc = body.ownerDocument;
@@ -613,6 +614,7 @@ export function mountPreview({ root, surface, getProject, api, layoutKey, getHis
     diffView = undefined;
     disposeCodeBlocks(body);
     releaseImages(body);
+    body.classList.remove("rich");
     body.replaceChildren();
   }
 

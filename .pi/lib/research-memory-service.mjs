@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { existsSync, mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
+import { sha256 } from "./fs-atomic.mjs";
 import {
 	isMemorySourceFresh,
 	MEMORY_EXTRACTOR_VERSION,
@@ -22,10 +22,6 @@ const stateRoot = researchPiStateRoot(harnessRoot);
 const memoryDir = join(stateRoot, "memory");
 const databasePath = join(memoryDir, "memory-v5.sqlite");
 export const sessionDir = join(stateRoot, "sessions");
-
-function sha256(value) {
-	return createHash("sha256").update(value).digest("hex");
-}
 
 function ledgerWatermarkKey(runtime) {
 	return `ledger_watermark:${runtime.ledgerPath}:${runtime.projectKey}:${runtime.branchId ?? "legacy"}`;

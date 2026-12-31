@@ -1,6 +1,7 @@
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { writeAtomicSync } from "./fs-atomic.mjs";
 
 // The startup thought selector belongs to the selected model. ACP also sends
 // the full list of qualified model IDs, including tiers for other models.
@@ -41,9 +42,7 @@ function readOptional(path) {
 }
 
 function writeAtomic(path, source) {
-	const temp = `${path}.${randomUUID()}.tmp`;
-	writeFileSync(temp, source);
-	renameSync(temp, path);
+	writeAtomicSync(path, source, null);
 }
 
 function prepareCatalog(acp) {

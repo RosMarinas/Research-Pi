@@ -12,7 +12,12 @@ import { actorToolOutput, toolArgs, memoryHits, researchReceipt } from "./tool-a
 import { listSessions, resumeSession } from "./resume.mjs";
 import { createHostBridgePool } from "./host-bridge.mjs";
 import { createCompanionApi } from "./companion-server.mjs";
-import { buildDotsPlugin } from "./dots-plugin.mjs";
+import { handleAuthRoutes, handleProjectAccessRoute } from "./server-auth-routes.mjs";
+import {
+  handleCompanionPeerRoute,
+  handleCompanionRoutes,
+  handleFederatedCompanionProxy,
+} from "./server-companion-routes.mjs";
 import { residentRequest } from "../.pi/lib/web-terminal.mjs";
 import { createSubagentWatchClient, subagentWatchTranscript } from "../.pi/lib/subagent-watch.mjs";
 import { stopNativeRuntime } from "../.pi/lib/native-runtime-launcher.mjs";
@@ -50,13 +55,6 @@ import {
 import http from "node:http";
 import https from "node:https";
 import { constants as zlibConstants, gzip, gunzip } from "node:zlib";
-import {
-	peerJsonRequest,
-	readFederationStatus,
-	readPeerTokens,
-	verifyInboundPeerToken,
-} from "../.pi/lib/companion-federation.mjs";
-import { isSpokeRole, readTwinSettings } from "../.pi/lib/companion-settings.mjs";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -69,14 +67,10 @@ import { buildWebBundle, computeWebSourceHash } from "./build-bundle.mjs";
 import { preserveActorMarkdown } from "./actor-markdown.mjs";
 import {
   buildAllowedOrigins,
-  canRevealInFinder,
-  formatSessionCookie,
-  isAuthenticated,
   persistentUiToken,
   removeUiStateIfOwned,
   resolveInstallRoot,
   resolveRequestContext,
-  secretEquals,
   uiSessionCookieName,
   writeUiState,
 } from "./ui-auth.mjs";
@@ -737,6 +731,9 @@ const files = new Map([
     "research-events",
     "evidence",
     "feed-render",
+    "format",
+    "live-attachments",
+    "live-slash",
     "feed-nav",
     "charts",
     "tabular",
@@ -801,7 +798,14 @@ for (const path of [...files.keys(), ...vendors.keys()].sort()) {
   assets.set(path, { bytes, packed });
 }
 // Keep source styles modular, but deliver one render-blocking sheet to the shell.
-const styleSources = ["base.css", "material.css", "companion.css"];
+const styleSources = [
+  "base.css",
+  "material.css",
+  "composer-dialogs.css",
+  "runtime.css",
+  "preview-media.css",
+  "companion.css",
+];
 const css = bundleManifest?.cssFile
   ? await readFile(join(here, "dist", bundleManifest.cssFile))
   : Buffer.from(
@@ -905,130 +909,49 @@ const server = http.createServer(async (req, res) => {
       });
       return res.end(bytes);
     }
-    let peerAuthorized = false;
-    if (path.startsWith("/api/companion/peer/")) {
-      if (req.headers.origin || req.headers["sec-fetch-site"]) {
-        return output(403, { error: "Peer endpoint rejects browser origin headers" });
-      }
-      if (!verifyInboundPeerToken(companionDir, req.headers.authorization)) {
-        return output(401, { error: "Unauthorized peer token" });
-      }
-      peerAuthorized = true;
-      if (req.method === "POST" && path === "/api/companion/peer/project-access") {
-        const { handleProjectPeer } = await import("../.pi/lib/project-access.mjs");
-        return output(200, await handleProjectPeer(projectPaths, await readJsonBody(req)));
-      }
-      if (req.method === "GET" && path === "/api/companion/peer/info") {
-        return output(200, readFederationStatus(companionDir));
-      }
-      if (req.method === "POST" && path === "/api/companion/peer/signal") {
-        return output(200, await companion.handlePeerSignal(await readJsonBody(req)));
-      }
-      if (req.method === "GET" && path === "/api/companion/peer/vault-snapshot") {
-        return output(200, companion.handleVaultSnapshot(url.searchParams.get("sinceCommit")));
-      }
-      if (req.method === "POST" && path === "/api/companion/peer/rpc") {
-        return output(200, await companion.handlePeerRpc(await readJsonBody(req)));
-      }
-      if (req.method === "POST" && path === "/api/companion/peer/forward") {
-        return output(200, await companion.handlePeerForward(await readJsonBody(req)));
-      }
-      if (req.method === "POST" && path === "/api/companion/peer/ui") {
-        return output(200, await companion(await readJsonBody(req)));
-      }
-      if (path === "/api/companion/peer/host" && ["GET", "POST"].includes(req.method)) {
-        path = "/api/companion/host";
-      } else if (path.startsWith("/api/companion/peer/chat-proxy/")) {
-        const tail = path.slice("/api/companion/peer/chat-proxy/".length);
-        const canonical = await realpath(companionDir);
-        const hubId = createHash("sha256").update(canonical).digest("hex").slice(0, 24);
-        path = `/api/projects/${hubId}/${tail}`;
-      } else {
-        return output(404, { error: "Unknown peer endpoint" });
-      }
-    }
+    const peerResult = await handleCompanionPeerRoute({
+      req,
+      path,
+      url,
+      output,
+      companionDir,
+      projectPaths,
+      companion,
+      readJsonBody,
+    });
+    if (peerResult.handled) return;
+    const peerAuthorized = peerResult.peerAuthorized;
+    path = peerResult.path;
 
     let input = {};
-    if (!peerAuthorized) {
-      if (
-        req.headers["sec-fetch-site"] === "cross-site" &&
-        path.startsWith("/api/")
-      )
-        return output(403, { error: "Invalid request origin" });
-      if (req.method === "POST" && req.headers.origin !== ctx.origin)
-        return output(403, { error: "Invalid request origin" });
+    const authResult = await handleAuthRoutes({
+      req,
+      res,
+      path,
+      ctx,
+      output,
+      peerAuthorized,
+      readJsonBody,
+      sessionCookieName,
+      uiToken,
+      tailnet,
+    });
+    if (authResult.handled) return;
+    if (
+      await handleFederatedCompanionProxy({
+        req,
+        res,
+        path,
+        url,
+        peerAuthorized,
+        federatedCompanionHostId,
+        companionDir,
+        proxyPeerHttp,
+      })
+    ) {
+      return;
     }
-    const secureCookie = ctx.origin.startsWith("https:");
-    if (req.method === "POST" && path === "/api/local-session") {
-      if (!ctx.isLocal)
-        return output(403, { error: "Remote access requires token sign-in" });
-      res.setHeader(
-        "Set-Cookie",
-        formatSessionCookie({
-          cookieName: sessionCookieName,
-          token: uiToken,
-          secure: secureCookie,
-        }),
-      );
-      return output(200, { ok: true, remote: false });
-    }
-    if (req.method === "POST" && path === "/api/login") {
-      const body = await readJsonBody(req);
-      if (!secretEquals(String(body.token || "").trim(), uiToken))
-        return output(401, { error: "Invalid access token" });
-      res.setHeader(
-        "Set-Cookie",
-        formatSessionCookie({
-          cookieName: sessionCookieName,
-          token: uiToken,
-          secure: secureCookie,
-        }),
-      );
-      return output(200, { ok: true, remote: !ctx.isLocal });
-    }
-    if (req.method === "POST" && path === "/api/logout") {
-      res.setHeader(
-        "Set-Cookie",
-        formatSessionCookie({
-          cookieName: sessionCookieName,
-          token: uiToken,
-          secure: secureCookie,
-          clear: true,
-        }),
-      );
-      return output(200, { ok: true });
-    }
-    if (!peerAuthorized && !isAuthenticated(req.headers.cookie, sessionCookieName, uiToken))
-      return output(401, { error: "Sign in required" });
-    if (!peerAuthorized && federatedCompanionHostId) {
-      const fedChatMatch = /^\/api\/projects\/([a-f0-9]{24})\/(.+)$/.exec(path);
-      if (fedChatMatch && fedChatMatch[1] === federatedCompanionHostId) {
-        const fedSettings = readTwinSettings(companionDir);
-        const { hubToken } = readPeerTokens(companionDir);
-        if (isSpokeRole(fedSettings) && fedSettings.federation?.hub?.enabled && fedSettings.federation?.hub?.url && hubToken) {
-          return await proxyPeerHttp({
-            req,
-            res,
-            targetOrigin: fedSettings.federation.hub.url,
-            targetPath: `/api/companion/peer/chat-proxy/${fedChatMatch[2]}`,
-            search: url.search,
-            token: hubToken,
-          });
-        }
-      }
-    }
-    const allowFinder = !peerAuthorized && canRevealInFinder(ctx, req.headers, tailnet);
-    if (req.method === "GET" && path === "/api/session-info") {
-      return output(200, {
-        ok: true,
-        remote: !ctx.isLocal,
-        localCapabilities: {
-          folderPicker: ctx.isLocal && process.platform === "darwin",
-          revealInFinder: allowFinder,
-        },
-        tailscaleOrigin: tailnet?.origin ?? null,
-      });
-    }
+    const allowFinder = authResult.allowFinder;
     const artifact =
       /^\/api\/projects\/([a-f0-9]{24}(?:-analysis)?)\/(image|upload|download)$/.exec(path);
     if (artifact) {
@@ -1057,68 +980,41 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST") {
       input = await readJsonBody(req);
     }
-    if (!peerAuthorized && path === "/api/project-access" && ["GET","POST"].includes(req.method)) {
-      const { projectAccessReport, revokeProjectGrant } = await import("../.pi/lib/project-access-store.mjs");
-      if (req.method === "POST" && (input.action !== "revoke" || typeof input.id !== "string" || !revokeProjectGrant(projectPaths, input.id)))
-        return output(404, { error: "Unknown local project grant" });
-      return output(200, { nodeId: readTwinSettings(companionDir).federation.nodeId, ...projectAccessReport(projectPaths) });
+    if (
+      await handleProjectAccessRoute({
+        req,
+        path,
+        input,
+        output,
+        peerAuthorized,
+        companionDir,
+        projectPaths,
+      })
+    ) {
+      return;
     }
-    if (req.method === "POST" && path === "/api/companion")
-      return output(200, await companion(input));
-    if (path === "/api/companion/host" && ["POST", "GET"].includes(req.method)) {
-      if (!peerAuthorized) {
-        const fedSettings = readTwinSettings(companionDir);
-        const { hubToken } = readPeerTokens(companionDir);
-        if (isSpokeRole(fedSettings) && fedSettings.federation?.hub?.enabled && fedSettings.federation?.hub?.url && hubToken) {
-          const remoteHost = await peerJsonRequest(fedSettings.federation.hub.url, "/api/companion/peer/host", {
-            method: req.method,
-            token: hubToken,
-            body: req.method === "POST" ? input : undefined,
-          });
-          if (remoteHost?.id) federatedCompanionHostId = remoteHost.id;
-          return output(200, { ...remoteHost, federatedViaHub: true });
-        }
-      }
-      const twinApi = await import(
-        pathToFileURL(join(install, ".pi/lib/companion-twin.mjs")).href
-      );
-      twinApi.ensureTwinFiles(companionDir);
-      const canonical = await realpath(companionDir);
-      const id = createHash("sha256").update(canonical).digest("hex").slice(0, 24);
-      let host = await projectById(id);
-      const reconnect = req.method === "POST" && input?.reconnect === true;
-      if (!host && req.method === "POST" && !reconnect) {
-        await runHostCommand(["runtime", "start", "--workspace", canonical]);
-        invalidateWorkspaceState();
-        host = await projectById(id);
-      }
-      if (!host || host.cwd !== canonical)
-        return output(404, { error: "Companion Host is offline" });
-      const bridge = await bridges.ensure(host);
-      let connected = await bridge.waitConnected();
-      if (req.method === "POST" && (reconnect ? input?.instance === host.instance : !connected)) {
-        const reply = await residentRequest(host, "web.reconnect").catch(() => null);
-        connected = reply?.accepted && reply.instance === host.instance
-          ? await bridge.waitConnected()
-          : false;
-      }
-      if (reconnect && !connected) {
-        return output(503, { error: "Companion is still disconnected. Restart the Companion Host when it is idle." });
-      }
-      return output(200, {
-        id,
-        cwd: host.cwd,
-        name: "Companion",
-        companion: true,
-        connected,
-        instance: host.instance,
-      });
-    }
-    if (req.method === "GET" && path === "/api/companion/plugin.zip") {
-      const bytes = await buildDotsPlugin(install, root);
-      res.writeHead(200, { "Content-Type": "application/zip",
-        "Content-Disposition": 'attachment; filename="research-pi-companion.zip"' });
-      return res.end(bytes);
+    if (
+      await handleCompanionRoutes({
+        req,
+        res,
+        path,
+        input,
+        output,
+        peerAuthorized,
+        companion,
+        companionDir,
+        install,
+        root,
+        bridges,
+        projectById,
+        runHostCommand,
+        invalidateWorkspaceState,
+        setFederatedCompanionHostId: (id) => {
+          federatedCompanionHostId = id;
+        },
+      })
+    ) {
+      return;
     }
     if (req.method === "POST" && path === "/api/highlight")
       return output(200, await highlightCode(input));
@@ -1402,30 +1298,11 @@ const server = http.createServer(async (req, res) => {
         return output(200, experimentHistory(snapshot, scope, local, tree.cwd));
       }
       if (runtimeRoute[2] === "topology")
-        return output(
-          200,
-          actorNetwork(snapshot, scope.workspaceKey, runtimeApi),
-        );
-      if (runtimeRoute[2] === "board")
-        return output(
-          200,
-          actorDelegationBoard(
-            snapshot,
-            scope.workspaceKey,
-            runtimeApi,
-            await readRuntimeActionHistory(scope),
-          ),
-        );
-      if (runtimeRoute[2] === "timeline")
-        return output(
-          200,
-          actorTimeline(
-            snapshot,
-            scope.workspaceKey,
-            runtimeApi,
-            await readRuntimeActionHistory(scope),
-          ),
-        );
+        return output(200, actorNetwork(snapshot, scope.workspaceKey, runtimeApi));
+      if (runtimeRoute[2] === "board" || runtimeRoute[2] === "timeline") {
+        const view = runtimeRoute[2] === "board" ? actorDelegationBoard : actorTimeline;
+        return output(200, view(snapshot, scope.workspaceKey, runtimeApi, await readRuntimeActionHistory(scope)));
+      }
       const rows = runtimeRows(snapshot, scope.workspaceKey, runtimeApi);
       if (!query.has("watches") && !query.has("mailbox")) return output(200, rows);
       const mailbox = runtimeMailboxState(snapshot, runtimeApi);

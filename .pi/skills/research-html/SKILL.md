@@ -47,15 +47,15 @@ description: 将研究方案、系统流程或技术解释制作成可离线阅�
 
 正文、主标题、节标题与一般节点默认用清晰无衬线；用户明确选择时主标题可用衬线；代码、变量和事件标签用等宽；公式使用数学字体。字体、间距和颜色通过 CSS 变量统一管理。正文保持舒适行距和阅读宽度，装不下时改写、分层或重排，不牺牲条件和准确性。
 
-`runtime/fonts/` 已内置 Inter 可变字体、思源黑体 CN 的 Regular/Bold 字符分片和 JetBrains Mono Regular，默认主标题也用无衬线。思源衍生字体在文件内命名为 `Research Han Sans`；回退为苹方/微软雅黑与系统等宽。保留原始 OFL 许可。
+默认随包提供 Inter 可变字体和 JetBrains Mono Regular。中文正文、标题和代码注释使用阅读设备上的字体。macOS 优先用苹方，Ubuntu 使用 Noto Sans CJK SC。生成与阅读时都无需联网。
 
-日常生成只需 Node。源 HTML 链接 research.css 后，浏览器按 unicode-range 加载字库；pack 按整份文档（含折叠内容、图 DSL 与模板）的字符选择分片，嵌入字体及许可。无需安装 Python 或联网取字体。中文覆盖沿用所附 CN 字库，字库外字符和阅读后新输入的字符可能使用系统回退；不要宣称所有文字均逐字定制子集。字体重建脚本仅供维护使用。
+需要固定跨设备中文字形时，将预先生成的 Research Han Sans 分片放进 `~/.cache/research-pi/fonts/`，或用 `RESEARCH_PI_FONT_CACHE_DIR` 指定目录。打包时只嵌入文档所需且本机有的分片，缺少的字形继续使用系统字体。保留原始 OFL 许可。分片生成脚本仅供维护使用。
 
 ## LaTeX 与离线构建
 
 链接 `runtime/htmlplan.css`、`runtime/research.css` 和 `runtime/htmlplan.js`。完整可编辑示例见 [examples/research-pi.html](examples/research-pi.html)。公式在 `doc-math` 的 `text/plain` 中保留 LaTeX 源码，行内用 `\(...\)`，独立用 `\[...\]`，语法见组件参考。
 
-`runtime/math/` 携带 KaTeX 0.19.1、CSS、WOFF2 和许可。有公式时才读取，构建时生成 HTML/MathML 并内嵌数学字体，阅读无需 CDN 或浏览器端公式引擎。它支持 KaTeX 的数学语法，不是完整 TeX 文档编译；不自动扫描整页美元符号。变量与条件写在公式附近，长公式合理拆行或局部滚动。
+打包器复用仓库中 `web/vendor/` 的 KaTeX、CSS 和数学字体，许可保留在 `runtime/math/LICENSE`。有公式时才读取，构建时生成 HTML/MathML 并内嵌数学字体，阅读无需 CDN 或浏览器端公式引擎。它支持 KaTeX 的数学语法，不是完整 TeX 文档编译；不自动扫描整页美元符号。变量与条件写在公式附近，长公式合理拆行或局部滚动。
 
 ```bash
 node <skill-dir>/runtime/pack.mjs <source.html> --root <project> -o <output.html>

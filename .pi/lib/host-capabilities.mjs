@@ -346,7 +346,7 @@ export function normalizeSshTarget(input, explicitPort) {
 	};
 }
 
-export async function sha256File(path) {
+async function sha256File(path) {
 	return createHash("sha256").update(await readFile(path)).digest("hex");
 }
 

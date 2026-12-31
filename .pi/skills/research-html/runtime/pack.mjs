@@ -27,17 +27,25 @@ const outPath = resolve(opt('-o', opt('--out', inPath.replace(/(\.src)?\.html?$/
 
 let html = readFileSync(inPath, 'utf8');
 
-// No browser-side math dependency: emit HTML/MathML and embed WOFF2 assets only when used.
+// No browser-side math dependency: emit HTML/MathML and embed font assets from shared web/vendor only when used.
 if (/<doc-math\b/.test(html)) {
-  const katex = require('./math/katex.min.cjs');
+  const vendorDir = resolve(here, '../../../../web/vendor');
+  const katexMod = await import(new URL('../../../../web/vendor/katex.mjs', import.meta.url).href);
+  const katex = katexMod.default ?? katexMod;
   html = html.replace(/<doc-math\b([^>]*)>\s*<script type=["']text\/plain["']>([\s\S]*?)<\/script>\s*<\/doc-math>/g, (_block, a, inputTex) => {
     const tex = inputTex.trim().replace(/^\\\[([\s\S]*)\\\]$/, '$1').replace(/^\\\(([\s\S]*)\\\)$/, '$1').trim();
     return `<doc-math${a}>${katex.renderToString(tex, { displayMode: !/\binline\b/.test(a), throwOnError: true, trust: false, output: 'htmlAndMathml' })}</doc-math>`;
   });
-  let css = `/* KaTeX license\n${readFileSync(resolve(here, 'math/LICENSE'), 'utf8')}\n*/\n` + readFileSync(resolve(here, 'math/katex.min.css'), 'utf8');
+  const licensePath = existsSync(resolve(here, 'math/LICENSE'))
+    ? resolve(here, 'math/LICENSE')
+    : resolve(vendorDir, 'KATEX-LICENSE');
+  let css = `/* KaTeX license\n${readFileSync(licensePath, 'utf8')}\n*/\n` + readFileSync(resolve(vendorDir, 'katex.min.css'), 'utf8');
   css = css.replace(/src:([^;}]+)/g, (whole, value) => {
-    const m = value.match(/url\(([^)]*\.woff2)\)/);
-    return m ? `src:url(data:font/woff2;base64,${readFileSync(resolve(here, 'math', m[1])).toString('base64')}) format("woff2")` : whole;
+    const m = value.match(/url\(([^)]*\.(woff2?))\)/);
+    if (!m) return whole;
+    const ext = m[2];
+    const mime = ext === 'woff2' ? 'font/woff2' : 'font/woff';
+    return `src:url(data:${mime};base64,${readFileSync(resolve(vendorDir, m[1])).toString('base64')}) format("${ext}")`;
   });
   css += 'doc-math{display:block;overflow-x:auto}doc-math[inline]{display:inline}';
   html = html.replace(/<body\b/, `<style data-katex>${css}</style>\n<body`);

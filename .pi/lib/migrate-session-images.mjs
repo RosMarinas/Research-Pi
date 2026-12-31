@@ -1,27 +1,13 @@
 #!/usr/bin/env node
-import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { open, readdir, stat, unlink, rename, utimes } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
-import {
-	blobFilePath,
-	EXTERNALIZE_MIN_BYTES,
-	MIME_TO_EXT,
-	resolveMediaBlobsDir,
-	writeImageBlobSync,
-} from "./session-media-blobs.mjs";
+import { externalizeContentBlocksSync, EXTERNALIZE_MIN_BYTES, resolveMediaBlobsDir } from "./session-media-blobs.mjs";
 
 const DEFAULT_ACTIVE_GRACE_MS = 15 * 60 * 1000;
-
-function estimateBase64Bytes(data) {
-	if (typeof data !== "string" || !data.length) return 0;
-	let padding = 0;
-	if (data.endsWith("==")) padding = 2;
-	else if (data.endsWith("=")) padding = 1;
-	return Math.max(0, Math.floor((data.length * 3) / 4) - padding);
-}
 
 async function* iterateJsonlLines(filePath) {
 	const stream = createReadStream(filePath);
@@ -45,113 +31,6 @@ async function* iterateJsonlLines(filePath) {
 	}
 }
 
-function dryRunInspectEntry(entry, blobsDir, minBytes, drySeenRefs) {
-	if (!entry || typeof entry !== "object") return { nextEntry: entry, changed: false, extracted: 0, created: 0, deduplicated: 0, blobBytesWritten: 0 };
-	const content = entry.type === "message"
-		? entry.message?.content
-		: entry.type === "custom_message"
-			? entry.content
-			: null;
-	if (!Array.isArray(content)) {
-		return { nextEntry: entry, changed: false, extracted: 0, created: 0, deduplicated: 0, blobBytesWritten: 0 };
-	}
-	let changed = false;
-	let extracted = 0;
-	let created = 0;
-	let deduplicated = 0;
-	let blobBytesWritten = 0;
-	const nextContent = content.map((item) => {
-		if (
-			item?.type !== "image"
-			|| typeof item.data !== "string"
-			|| !MIME_TO_EXT[item.mimeType]
-			|| estimateBase64Bytes(item.data) < minBytes
-		) {
-			return item;
-		}
-		const bytes = Buffer.from(item.data, "base64");
-		if (!bytes.length) return item;
-		const blobRef = createHash("sha256").update(bytes).digest("hex");
-		const target = blobFilePath(blobsDir, blobRef, item.mimeType);
-		const alreadyExists = existsSync(target) || drySeenRefs.has(blobRef);
-		changed = true;
-		extracted += 1;
-		if (alreadyExists) {
-			deduplicated += 1;
-		} else {
-			drySeenRefs.add(blobRef);
-			created += 1;
-			blobBytesWritten += bytes.length;
-		}
-		return {
-			type: "image",
-			mimeType: item.mimeType,
-			blobRef,
-			bytes: bytes.length,
-			...(Number.isFinite(item.width) ? { width: item.width } : {}),
-			...(Number.isFinite(item.height) ? { height: item.height } : {}),
-		};
-	});
-	if (!changed) {
-		return { nextEntry: entry, changed: false, extracted: 0, created: 0, deduplicated: 0, blobBytesWritten: 0 };
-	}
-	const nextEntry = entry.type === "message"
-		? { ...entry, message: { ...entry.message, content: nextContent } }
-		: { ...entry, content: nextContent };
-	return { nextEntry, changed: true, extracted, created, deduplicated, blobBytesWritten };
-}
-
-function liveExternalizeEntry(entry, blobsDir, minBytes) {
-	if (!entry || typeof entry !== "object") return { nextEntry: entry, changed: false, extracted: 0, created: 0, deduplicated: 0, blobBytesWritten: 0 };
-	const content = entry.type === "message"
-		? entry.message?.content
-		: entry.type === "custom_message"
-			? entry.content
-			: null;
-	if (!Array.isArray(content)) {
-		return { nextEntry: entry, changed: false, extracted: 0, created: 0, deduplicated: 0, blobBytesWritten: 0 };
-	}
-	let changed = false;
-	let extracted = 0;
-	let created = 0;
-	let deduplicated = 0;
-	let blobBytesWritten = 0;
-	const nextContent = content.map((item) => {
-		if (
-			item?.type !== "image"
-			|| typeof item.data !== "string"
-			|| !MIME_TO_EXT[item.mimeType]
-			|| estimateBase64Bytes(item.data) < minBytes
-		) {
-			return item;
-		}
-		const res = writeImageBlobSync(blobsDir, item.data, item.mimeType);
-		changed = true;
-		extracted += 1;
-		if (res.created) {
-			created += 1;
-			blobBytesWritten += res.bytes;
-		} else {
-			deduplicated += 1;
-		}
-		return {
-			type: "image",
-			mimeType: item.mimeType,
-			blobRef: res.blobRef,
-			bytes: res.bytes,
-			...(Number.isFinite(item.width) ? { width: item.width } : {}),
-			...(Number.isFinite(item.height) ? { height: item.height } : {}),
-		};
-	});
-	if (!changed) {
-		return { nextEntry: entry, changed: false, extracted: 0, created: 0, deduplicated: 0, blobBytesWritten: 0 };
-	}
-	const nextEntry = entry.type === "message"
-		? { ...entry, message: { ...entry.message, content: nextContent } }
-		: { ...entry, content: nextContent };
-	return { nextEntry, changed: true, extracted, created, deduplicated, blobBytesWritten };
-}
-
 /**
  * Losslessly extract inline base64 images >= minBytes from a single session `.jsonl` file into `blobsDir`.
  * Skips files modified within `activeGraceMs` unless `includeActive: true`, and validates file invariants
@@ -159,7 +38,7 @@ function liveExternalizeEntry(entry, blobsDir, minBytes) {
  */
 export async function migrateSessionFile(filePath, blobsDir, options = {}) {
 	const resolvedPath = resolve(filePath);
-	const dryRun = options.dryRun === true;
+	const dryRun = options.dryRun !== false;
 	const includeActive = options.includeActive === true;
 	const activeGraceMs = Number.isFinite(options.activeGraceMs) ? options.activeGraceMs : DEFAULT_ACTIVE_GRACE_MS;
 	const minBytes = Number.isFinite(options.minBytes) ? options.minBytes : EXTERNALIZE_MIN_BYTES;
@@ -210,21 +89,22 @@ export async function migrateSessionFile(filePath, blobsDir, options = {}) {
 		for await (const { line, terminated } of iterateJsonlLines(resolvedPath)) {
 			let outLine = line;
 			if (line.includes('"image"')) {
-				try {
-					const parsed = JSON.parse(line);
-					const res = dryRun
-						? dryRunInspectEntry(parsed, blobsDir, minBytes, drySeenRefs)
-						: liveExternalizeEntry(parsed, blobsDir, minBytes);
+				let entry;
+				try { entry = JSON.parse(line); } catch { /* Preserve incomplete lines. */ }
+				const message = entry?.type === "message" ? entry.message : entry?.type === "custom_message" ? entry : null;
+				if (Array.isArray(message?.content)) {
+					const res = externalizeContentBlocksSync(message.content, blobsDir, {
+						minBytes, drySeenRefs: dryRun ? drySeenRefs : undefined,
+					});
 					if (res.changed) {
+						message.content = res.blocks;
 						fileChanged = true;
 						imagesExtracted += res.extracted;
 						uniqueBlobsCreated += res.created;
 						deduplicatedImages += res.deduplicated;
 						blobBytesWritten += res.blobBytesWritten;
-						outLine = JSON.stringify(res.nextEntry);
+						outLine = JSON.stringify(entry);
 					}
-				} catch {
-					// Preserve unparseable lines verbatim
 				}
 			}
 			const chunk = terminated ? `${outLine}\n` : outLine;
@@ -365,7 +245,7 @@ function parseCliArgs(argv) {
 		else if (arg === "--dir") args.dirs.push(argv[++i]);
 		else args.dirs.push(arg);
 	}
-	if (!args.apply && !args.dryRun) args.dryRun = true;
+	if (args.apply && args.dryRun) throw new Error("Choose either --dry-run or --apply");
 	return args;
 }
 

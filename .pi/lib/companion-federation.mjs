@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { syncTwinIndex } from "./companion-index.mjs";
 import { readTwinSettings } from "./companion-settings.mjs";
 import {
@@ -11,28 +11,13 @@ import {
 	readUntappedEpisodes,
 } from "./companion-twin.mjs";
 import { withOwnerFileLock } from "./owner-file-lock.mjs";
+import { readJsonSafeSync as readJsonSafe, writeAtomicSync as writeAtomic } from "./fs-atomic.mjs";
 
 const VAULT_FILE_RE = /^(MIND\.md|THREADS\.md|notes\/[a-z0-9][a-z0-9-]{0,63}\.md)$/;
 const NODE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
 function ensureDir(dir) {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
-}
-
-function writeAtomic(filePath, content, mode = 0o600) {
-	ensureDir(dirname(filePath));
-	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	writeFileSync(tmp, content, { mode });
-	renameSync(tmp, filePath);
-}
-
-function readJsonSafe(filePath, fallback) {
-	if (!existsSync(filePath)) return fallback;
-	try {
-		return JSON.parse(readFileSync(filePath, "utf8"));
-	} catch {
-		return fallback;
-	}
 }
 
 function readJsonlSafe(filePath) {

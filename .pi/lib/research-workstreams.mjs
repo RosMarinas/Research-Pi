@@ -1,5 +1,6 @@
 export const DEFAULT_WORKSTREAM_ID = "default";
 export const WORKSTREAM_ENTRY_KIND = "research-workstream";
+export const WORKSTREAM_CONTEXT_KIND = "research-workstream-context";
 export const WORKSTREAM_ID_PATTERN = /^[a-z0-9_-]{1,48}$/;
 
 function text(value, maxChars = 2_000) {

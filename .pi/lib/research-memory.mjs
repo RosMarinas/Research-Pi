@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { sha256 } from "./fs-atomic.mjs";
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -17,10 +17,6 @@ const NON_INDEXED_MESSAGE_PREFIX_RE =
 	/^\{"type":"message","id":"([^"\\]+)","parentId":(null|"([^"\\]+)")(?:,"timestamp":"[^"\\]*")?,"message":\{"role":"(?!user"|assistant")([^"\\]+)"[,}]/;
 const ACTIVITY_ASSISTANT_BUF = Buffer.from('"assistant"');
 const ACTIVITY_MESSAGE_BUF = Buffer.from('"message"');
-
-function sha256(value) {
-	return createHash("sha256").update(value).digest("hex");
-}
 
 export function memoryProjectKey(projectCwd) {
 	return `project-${sha256(resolve(projectCwd || ".")).slice(0, 24)}`;
