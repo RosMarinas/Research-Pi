@@ -109,6 +109,8 @@ for (const required of [
 	".pi/extensions/project-boundary.ts",
 	".pi/lib/project-boundary.mjs",
 	".pi/skills/research-briefing/SKILL.md",
+	".pi/skills/research-paper-writing/SKILL.md",
+	".pi/skills/research-paper-writing/references/revision-examples.md",
 	".pi/skills/research-project-management/SKILL.md",
 	".pi/skills/experiment-systems-optimization/SKILL.md",
 	".pi/skills/subagent-steering/SKILL.md",

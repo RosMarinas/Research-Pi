@@ -294,6 +294,7 @@ async function spawnCore(argv, { background = false, preparedConfig } = {}) {
 	if (web.enabled && !userArgs.includes("--tui-mode")) args.push("--tui-mode", "fullscreen");
 	const skillPaths = [
 		join(packageRoot, ".pi", "skills", "research-briefing"),
+		join(packageRoot, ".pi", "skills", "research-paper-writing"),
 		join(packageRoot, ".pi", "skills", "research-project-management"),
 		join(packageRoot, ".pi", "skills", "experiment-systems-optimization"),
 		join(packageRoot, ".pi", "skills", "research-html"),
