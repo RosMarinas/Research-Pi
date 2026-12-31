@@ -285,7 +285,17 @@ export function mountConversation(
       const toolLabel = [info.verb, info.object].filter(Boolean).join(" ");
       if (toolLabel) label = toolLabel;
     }
-    const elapsed = workingSince ? formatElapsed(Date.now() - workingSince) : "";
+    const acp = actor === "leader" && status === "running" && session?.model?.provider === "antigravity-acp";
+    const activity = acp && session.acpActivity;
+    const now = Date.now();
+    if (acp && !running) {
+      if (activity) {
+        const age = formatElapsed(now - activity.at);
+        label = "ACP · " + activity.label + " · " + age + " ago";
+      } else label = "ACP · Working";
+    }
+    const elapsed = activity ? "total " + formatElapsed(now - activity.started)
+      : workingSince ? formatElapsed(now - workingSince) : "";
     setText($("#working span"), elapsed ? label + " · " + elapsed : label + "…");
   }
   function scheduleWorkingTick() {
@@ -1762,6 +1772,12 @@ export function mountConversation(
       }
       const idleChanged = session?.idle !== s.idle;
       if (!view) acceptSnapshot(s, unchanged);
+      if (!view && s.acpActivity) {
+        // Display server-relative ages even if the browser's clock differs.
+        const { now, at, started } = s.acpActivity;
+        const offset = Date.now() - now;
+        s.acpActivity = { ...s.acpActivity, at: at + offset, started: started + offset };
+      }
       session = s;
       showEarlier();
       if (["completed", "failed", "cancelled"].includes(view?.job?.status))
@@ -1782,7 +1798,10 @@ export function mountConversation(
       ]);
       const switching = currentKey && currentKey !== key;
       const firstReady = !currentKey;
-      if (switching) liveTools.clear();
+      if (switching) {
+        liveTools.clear();
+        workingSince = 0;
+      }
       // An empty session has no file to resume, so restart gives it a new ID.
       if (switching && currentKey === emptySessionDraft && !s.entries?.length &&
           hasDraft(draft()) && !draft().pending && !memory.drafts[key]) {

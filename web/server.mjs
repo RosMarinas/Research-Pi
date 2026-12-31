@@ -1,4 +1,5 @@
 import { createTextPreview, displayMessage } from "../.pi/lib/acp-display-message.mjs";
+import { acpActivity } from "./acp-activity.mjs";
 import {sessionTransfer} from "./session-transfer.mjs";
 import { createShikiService } from "./highlight-server.mjs";
 import { frameTimes } from "./frame-index.mjs";
@@ -1883,6 +1884,7 @@ const server = http.createServer(async (req, res) => {
         return output(200, { ...data, result: actorSession(data.result) });
       data.result = {
         ...result,
+        acpActivity: await acpActivity(root, project.cwd, result),
         canPageBack: result.entries?.length >= WEB_FEED_WINDOW && !!result.entries[0]?.parentId,
         entries: result.entries?.map(entry => {
           const message = displayMessage(entry.message);
