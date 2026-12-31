@@ -8,7 +8,7 @@ import { CodexActivityCursor, hasSensitiveCodexText } from "./codex-activity.mjs
 import { indexSessionHistory } from "./lazy-session-history.mjs";
 import { directedMessageText, publicSubagentText } from "./subagent-activity.mjs";
 import { readCodexJob, publicJobView } from "./codex-jobs.mjs";
-import { queueSubagentMessage, subagentBelongsToWorkspace } from "./runtime-subagents.mjs";
+import { queuedUserTurnId, queueSubagentMessage, subagentBelongsToWorkspace } from "./runtime-subagents.mjs";
 import { readResearchBranchBinding, researchBranchContext } from "./research-branches.mjs";
 import { runtimeActorRetired, readRuntimeSnapshot, resolveResearchRuntime, resolveRuntimeActor, runtimeActorBackend, runtimeActorTarget, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
 
@@ -161,8 +161,9 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		const related = snapshot.messages.filter(message => message.to === actor.id || (message.from === actor.id && message.type !== "result"));
 		const pending = related.filter(m => m.to === actor.id && m.status === "queued");
 		const preview = m => directedMessageText(m.body, m.metadata?.secret).slice(0, 200);
-		const queue = { count:pending.length, steering:pending.filter(m => m.type === "steer").slice(0,16).map(preview),
-			followUp:pending.filter(m => m.type !== "steer").slice(0,16).map(preview) };
+		const followUp = pending.filter(m => m.type !== "steer");
+		const queue = { count:pending.length, steering:pending.filter(m => m.type === "steer").map(preview),
+			followUp:followUp.map(preview), followUpIds:followUp.map(m => queuedUserTurnId(m, runtime)) };
 		const messages = related.filter((message, i) => i >= related.length - 80 || openQuestions.get(actor.id)?.has(message.id))
 			.map(message => ({ ...message, body: directedMessageText(message.body, message.metadata?.secret) }));
 		return { actor, job, events, messages, actors, queue, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
@@ -219,6 +220,7 @@ export function subagentWatchTranscript(view) {
 		rows.push({ kind: "assistant", text: summary, timestamp: view.job.finishedAt ?? view.actor.updatedAt });
 	}
 	for (const message of view.messages) {
+		if (message.status === "superseded" && message.reason === "user_cancelled_queue") continue;
 		const sender = message.from === "user" ? "You" : message.from;
 		const recipient = message.to === view.actor.id ? "agent" : message.to;
 		const kind = message.type === "notify" ? "" : ` ${message.type}`;

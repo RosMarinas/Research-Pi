@@ -77,6 +77,7 @@ export const SUPPORTED_RUNTIME_EVENT_TYPES = Object.freeze(new Set([
 	"actor.attached",
 	"actor.detached",
 	"message.queued",
+	"message.revised",
 	"message.delivered",
 	"message.consumed",
 	"message.superseded",
@@ -1170,6 +1171,14 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 			case "message.queued":
 				messages.set(data.id, { ...data, status: "queued", queuedAt: event.at });
 				break;
+			case "message.revised": {
+				const current = messages.get(data.messageId);
+				if (current?.status === "queued") messages.set(current.id, {
+					...current, queueVersion: event.id,
+					...(data.steer ? { type: "steer", metadata: { ...current.metadata, afterTurn: false } } : { body: data.body }),
+				});
+				break;
+			}
 			case "message.delivered":
 			case "message.consumed":
 			case "message.superseded": {

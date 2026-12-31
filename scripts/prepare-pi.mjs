@@ -22,6 +22,42 @@ export function prepareOverflowSource(source) {
 	return source.replaceAll(original, corrected);
 }
 
+// Pi AI 1.10 keeps a failed Codex WebSocket on SSE for the whole session.
+// Let one normal request probe after cooldown. No background model calls,
+// extra sends or changes to Core's handling of partially streamed responses.
+export function prepareCodexRecoverySource(source) {
+	const edits = [
+		["const websocketSseFallbackSessions = new Set();",
+			"const websocketSseFallbackSessions = new Map();"],
+		['const websocketDisabledForSession = transport !== "sse" && isWebSocketSseFallbackActive(cacheSessionId);',
+			`const recovery = websocketSseFallbackSessions.get(cacheSessionId);
+            const websocketDisabledForSession = transport !== "sse" && recovery &&
+                (recovery.probing || Date.now() < recovery.retryAt);`],
+		['if (transport !== "sse" && !websocketDisabledForSession) {',
+			`if (transport !== "sse" && !websocketDisabledForSession) {
+                if (recovery) recovery.probing = true;`],
+		["                        assertSuccessfulOutput(output);",
+			`                        assertSuccessfulOutput(output);
+                        if (recovery && websocketSseFallbackSessions.get(cacheSessionId) === recovery) {
+                            websocketSseFallbackSessions.delete(cacheSessionId);
+                            getOrCreateWebSocketDebugStats(cacheSessionId).websocketFallbackActive = false;
+                        }`],
+		["if (aborted || (isCodexNonTransportError(error) && !connectionLimitBeforeStart)) {",
+			`if (aborted || (isCodexNonTransportError(error) && !connectionLimitBeforeStart)) {
+                            if (recovery) recovery.probing = false;`],
+		["websocketSseFallbackSessions.add(sessionId);",
+			`const previous = websocketSseFallbackSessions.get(sessionId);
+    const delayMs = previous ? Math.min(300_000, previous.delayMs * 2) : 60_000;
+    websocketSseFallbackSessions.set(sessionId, { retryAt: Date.now() + delayMs, delayMs, probing: false });`],
+	];
+	for (const [before, after] of edits) {
+		if (source.includes(after)) continue;
+		if (source.split(before).length !== 2) throw Error("Pi AI Codex transport changed; review WebSocket recovery.");
+		source = source.replace(before, () => after);
+	}
+	return source;
+}
+
 // Scope cancellation to the provider request. The outer run signal still owns
 // Stop and tool execution. Plain upstream Agent instances keep native steering.
 function prepareSteering(coreDir) {
@@ -127,7 +163,11 @@ export function preparePi() {
 	const manifests = new Set(parents.map(parent => realpathSync(findPackageJSON("@earendil-works/pi-ai", parent))));
 	for (const manifest of manifests) {
 		const { version } = JSON.parse(readFileSync(manifest, "utf8"));
-		if (version !== "1.10.0") throw new Error(`Review the Pi AI context-usage correction for version ${version}.`);
+		if (version !== "1.10.0") throw new Error(`Review the Pi AI context and Codex transport corrections for version ${version}.`);
+		const codexPath = join(dirname(manifest), "dist", "api", "openai-codex-responses.js");
+		const codex = readFileSync(codexPath, "utf8");
+		const recovered = prepareCodexRecoverySource(codex);
+		if (recovered !== codex) writeFileSync(codexPath, recovered);
 		const path = join(dirname(manifest), "dist", "utils", "overflow.js");
 		const source = readFileSync(path, "utf8");
 		const prepared = prepareOverflowSource(source);

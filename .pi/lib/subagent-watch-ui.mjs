@@ -63,7 +63,8 @@ export class SubagentWatchView {
 			const match = text.trim().match(/^\/(squeue|steer)\s+([\s\S]+)$/);
 			if (text.trim().startsWith("/") && !match) throw new Error("Enter a message, /squeue, /steer, or /back");
 			const answering = !match && (this.view.actor.needsUser || this.view.job.status === "input_required");
-			const steer = match?.[1] === "steer";
+			const steer = match ? match[1] === "steer" : !answering &&
+				["running", "starting"].includes(this.view.job.status) && ["pi", "codex"].includes(this.view.actor.backend || this.view.actor.provider);
 			const receipt = await this.client.send(this.view.actor, match ? match[2] : text, steer ? "steer" : answering ? "reply" : "notify",
 				steer ? "steer" : answering ? undefined : "followUp");
 			this.setNotice(`Queued ${receipt.id}`, 8000);

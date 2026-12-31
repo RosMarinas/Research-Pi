@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { searchTwinIndex } from "./companion-index.mjs";
-import { readPortfolioPulse, renderPortfolioRadar } from "./companion-portfolio.mjs";
+import { projectIdentity } from "./project-access.mjs";
+import { suggestProjects } from "./project-transfer.mjs";
 import { resolveTwinProjectPolicy } from "./companion-settings.mjs";
 import {
 	ensureTwinFiles,
@@ -46,7 +47,7 @@ function buildRecallQueryTerms({ state, userPrompt, projectName }) {
 
 export async function buildLeaderAmbientRecall(
 	paths,
-	{ cwd, projectKey, projectName, state, userPrompt } = {},
+	{ cwd, projectKey, projectName, state, userPrompt, runtime } = {},
 ) {
 	const harnessRoot = paths?.harnessRoot;
 	if (!harnessRoot || !cwd) return null;
@@ -98,13 +99,10 @@ export async function buildLeaderAmbientRecall(
 	}).filter((c) => ["confounder", "stale_warning", "leader_proposal", "insight"].includes(c.kind));
 
 	let radar = "";
-	if (policy.settings?.recall?.includePortfolioRadar && level === "standard") {
-		try {
-			const pulse = await readPortfolioPulse(paths, { currentProjectKey: projectKey, maxProjects: 6 });
-			radar = renderPortfolioRadar(pulse, { excludeProjectKey: projectKey, maxChars: 600 });
-		} catch {
-			radar = "";
-		}
+	if (policy.settings?.recall?.includePortfolioRadar && runtime) {
+		const source = projectIdentity(policy.settings, runtime);
+		radar = suggestProjects(paths, source, { notes: hits, query }).slice(0, 2)
+			.map(p => compactLine(p.label + " · " + p.reasons.join(", "), 170)).join("\n");
 	}
 
 	if (!guardrails && !hits.length && !targetedCards.length && !radar) {
@@ -118,6 +116,7 @@ export async function buildLeaderAmbientRecall(
 	if (guardrails) {
 		sections.push("## MIND Guardrails\n" + guardrails);
 	}
+	if (radar) sections.push("## Transfer leads · refresh research_portfolio_pulse and request access before reading\n" + radar);
 	if (targetedCards.length) {
 		sections.push(
 			"## Open Twin Alerts for This Project\n"
@@ -140,9 +139,6 @@ export async function buildLeaderAmbientRecall(
 				})
 				.join("\n"),
 		);
-	}
-	if (radar) {
-		sections.push("## Sibling Portfolio Radar\n" + radar);
 	}
 	sections.push("</research_twin_ambient_recall>");
 

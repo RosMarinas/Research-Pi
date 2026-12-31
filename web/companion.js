@@ -12,6 +12,7 @@ const TABS = [
 	["inbox", "Inbox & Cards"],
 	["vault", "Memory Vault"],
 	["routines", "Routines & Scope"],
+	["access", "Access"],
 	["settings", "Settings & Dots"],
 ];
 const LEGACY_TAB_MAP = {
@@ -1238,8 +1239,46 @@ export function mountCompanion(page, shell) {
 		);
 	}
 
+	async function renderAccess() {
+		const panel = h("section", { class: "cp-section cp-access" });
+		insBody.replaceChildren(panel);
+		const muted = text => h("p", { class: "cp-muted" }, text);
+		const name = p => p.nodeId + " · " + p.name + " / " + p.branch;
+		const pair = item => h("strong", { title: item.source.ref + " → " + item.target.ref },
+			name(item.source), " → ", name(item.target));
+		const heading = (label, n) => h("div", { class: "cp-section-head" }, h("h3", null, label), h("small", null, String(n)));
+		try {
+			const { nodeId, grants, events, transfers } = await api("/api/project-access");
+			panel.append(muted("Permissions granted on " + nodeId + ". Revoke here to block future requests. Access in the reverse direction requires a separate grant."),
+				heading("Active permissions", grants.length));
+			if (!grants.length) panel.append(muted("No active grants on this device."));
+			for (const g of grants) {
+				panel.append(h("article", { class: "cp-card" }, pair(g),
+					muted(g.kind + (g.resource ? " · " + g.resource : "")),
+					h("div", { class: "cp-section-head" },
+						muted(g.expires ? "Session · until " + shortTime(g.expires) : "Until revoked"),
+						btn("Revoke", async () => {
+							await api("/api/project-access", { action: "revoke", id: g.id });
+							showNotice("Permission revoked.");
+							if (activeTab === "access") await renderAccess();
+						}, "xs danger"))));
+			}
+			panel.append(heading("Transfer outcomes", transfers.length));
+			for (const t of transfers) panel.append(h("details", { class: "cp-card" },
+				h("summary", null, t.outcome + " · " + t.hypothesis), pair(t), muted(t.boundary),
+				muted("Source · " + t.reference), muted("Local · " + t.localRef)));
+			panel.append(heading("Recent access", events.length));
+			for (const e of events) panel.append(h("details", { class: "cp-card" },
+				h("summary", null, h("span", { class: "cp-badge " + (["served", "allowed"].includes(e.status) ? "ok" : "warn") }, e.status),
+					e.op + " · " + shortTime(e.at)), pair(e), muted(e.reason),
+				muted([e.resource, e.scope, e.requestId].filter(Boolean).join(" · ")),
+				...e.references.map(muted)));
+		} catch (err) { panel.replaceChildren(muted(err.message)); }
+	}
+
 	function renderInspector() {
 		renderTabs();
+		if (activeTab === "access") { fedBadge.hidden = true; void renderAccess(); return; }
 		if (!data) {
 			fedBadge.hidden = true;
 			insBody.replaceChildren(h("p", { class: "cp-muted" }, "Loading Digital Twin Vault…"));

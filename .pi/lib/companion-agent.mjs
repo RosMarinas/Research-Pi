@@ -910,7 +910,7 @@ export async function runTwinSynthesis(
 
 export async function askResearchTwin(
 	paths,
-	{ callerCwd, question, preliminaryHypothesis, localContext, depth = "deep", model, preferredModel, thinking, runAgent, complete } = {},
+	{ callerCwd, question, preliminaryHypothesis, localContext, depth = "deep", model, preferredModel, thinking, runAgent, complete, sharedOnly = false } = {},
 ) {
 	const cleanQuestion = String(question ?? "").trim();
 	const cleanHypothesis = String(preliminaryHypothesis ?? "").trim();
@@ -928,7 +928,7 @@ export async function askResearchTwin(
 		try {
 			return await callHubForward(root, {
 				op: "ask",
-				params: { callerCwd, question: cleanQuestion, preliminaryHypothesis: cleanHypothesis, localContext, depth, model, preferredModel, thinking },
+				params: { callerCwd, sharedOnly, question: cleanQuestion, preliminaryHypothesis: cleanHypothesis, localContext, depth, model, preferredModel, thinking },
 			});
 		} catch (err) {
 			hubFallbackNote = `\n\n[Note: Primary Hub is temporarily unreachable (${err instanceof Error ? err.message : String(err)}); answered from local Vault mirror.]`;
@@ -991,9 +991,9 @@ export async function askResearchTwin(
 
 	const execute = runAgent ?? ((opts) => runTwinAgentTurn(paths, opts));
 	const result = await execute({
-		systemPrompt: buildTwinSystemPrompt({ mode: "advisor" }),
+		systemPrompt: buildTwinSystemPrompt({ mode: "advisor" }) + (sharedOnly ? "\nUse shared Twin notes only. Recommend projects for the caller to verify through approved project_inspect. Do not claim to have read their private evidence." : ""),
 		userMessage,
-		customTools,
+		customTools: sharedOnly ? customTools.filter(t => ["twin_search", "twin_read_doc"].includes(t.name)) : customTools,
 		model: model || settings.compute.advisorModel || undefined,
 		preferredModel,
 		thinking: thinking || settings.compute.advisorThinking || "high",

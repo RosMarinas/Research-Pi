@@ -7,7 +7,7 @@ import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./sta
 import { mountIcons, actionIcon, agentIcon, icon, iconLabel } from "./icons.js";
 import { mountComposerSize } from "./composer-size.js";
 import { disposeCodeBlocks } from "./code-blocks.js";
-import { setText, waitFor } from "./ui.js";
+import { createDialogChrome, setText, waitFor } from "./ui.js";
 import { messages } from "./feed-rows.js";
 import { adoptPaneStyles } from "./pane-styles.js";
 import {
@@ -235,7 +235,8 @@ export function mountConversation(
   let commandUI,
     mentionUI,
     scopeSignature = "",
-    deliveryMode = "followUp",
+    deliveryMode = "steer",
+    canSteer = true,
     lastQueue = null,
     runtimeMailbox = {
       mailboxStates: {},
@@ -622,7 +623,9 @@ export function mountConversation(
     rendered = new Map();
     hasInitialRender = false;
     dialogSignature = "";
-    deliveryMode = "followUp";
+    surface.querySelector(".queue-editor")?.close();
+    canSteer = true;
+    deliveryMode = "steer";
     syncDeliveryMode();
     recallIndex = -1;
     recallDraft = "";
@@ -1215,6 +1218,64 @@ export function mountConversation(
       if (turn === epoch) renderTurnQueue();
     }
   }
+  async function updateQueuedTurn(id, action, row) {
+    const turn = epoch, owner = session.sessionId, actorId = actor === "leader" ? undefined : actor;
+    const current = () => turn === epoch && owner === session?.sessionId;
+    const change = (action, text) => command("session.controls", {
+      name: "queue.item", change: { actorId, id, action, text },
+    });
+    for (const button of row.querySelectorAll("button")) button.disabled = true;
+    try {
+      if (action === "edit") {
+        const original = await change("read");
+        if (!current()) return;
+        const { dlg, body, footer } = createDialogChrome({
+          className: "session-controls-dialog queue-editor", title: "Edit queued message", ariaLabel: "Edit queued message",
+        });
+        const field = el("textarea");
+        field.rows = 6;
+        field.value = original.text;
+        field.setAttribute("aria-label", "Queued message");
+        const error = el("div", "queue-error");
+        error.setAttribute("role", "alert");
+        const cancel = el("button", "ui-btn ui-btn-ghost", "Cancel");
+        const save = el("button", "ui-btn ui-btn-primary", "Save");
+        field.oninput = () => { save.disabled = !field.value.trim(); };
+        field.onkeydown = e => {
+          if (!e.isComposing && e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            save.click();
+          }
+        };
+        cancel.onclick = () => dlg.close();
+        save.onclick = async () => {
+          if (!current()) return dlg.close();
+          save.disabled = true;
+          try {
+            await change("edit", field.value);
+            dlg.close();
+            if (current()) await refresh(turn);
+          } catch (e) {
+            error.textContent = e.message;
+            save.disabled = false;
+          }
+        };
+        body.append(field, error);
+        footer.append(cancel, save);
+        surface.append(dlg);
+        dlg.onclose = () => dlg.remove();
+        dlg.showModal();
+        field.focus();
+      } else {
+        await change(action);
+        if (current()) await refresh(turn);
+      }
+    } catch (error) {
+      if (current()) { notice(error.message, "error"); void refresh(turn); }
+    } finally {
+      for (const button of row.querySelectorAll("button")) button.disabled = false;
+    }
+  }
   function renderTurnQueue() {
     const box = $("#turn-queue");
     const turnQueue = lastQueue;
@@ -1266,7 +1327,7 @@ export function mountConversation(
       mailboxItems,
       autoSuperseded,
       clearingQueue,
-      canManageMailbox,
+      canManageMailbox, canSteer, input.disabled,
       [...expandedMailboxIds].sort(),
     ]);
     if (box.dataset.signature === signature) return;
@@ -1351,14 +1412,26 @@ export function mountConversation(
     let shownTurn = 0;
     for (const [key, label] of [
       ["steering", "Steer"],
-      ["followUp", "Follow-up"],
+      ["followUp", "Queue"],
     ]) {
-      for (const text of turnQueue?.[key] || []) {
+      for (const [index, text] of (turnQueue?.[key] || []).entries()) {
         const li = el("li", "queue-item queue-item-turn");
         const kind = el("span", "queue-kind", label);
         const body = el("span", "queue-text", text);
         body.title = text;
         li.append(kind, body);
+        const id = key === "followUp" && turnQueue.followUpIds?.[index];
+        if (id && !input.disabled) {
+          for (const action of ["edit", "steer", "delete"]) {
+            if (action === "steer" && !canSteer) continue;
+            const button = el("button", "queue-change", action[0].toUpperCase() + action.slice(1));
+            button.type = "button";
+            button.dataset.action = action;
+            button.title = action === "steer" ? "Steer now instead of waiting" : button.textContent + " queued message";
+            button.onclick = () => void updateQueuedTurn(id, action, li);
+            li.append(button);
+          }
+        }
         list.append(li);
         shownTurn++;
       }
@@ -1449,6 +1522,8 @@ export function mountConversation(
   }
   function showTurn(status, queue) {
     const working = isWorking(status);
+    if (!canSteer) deliveryMode = "followUp";
+    $("#delivery-mode [data-mode=steer]").disabled = !canSteer;
     if (working) {
       if (!workingSince) workingSince = Date.now();
       startWorkingTimer();
@@ -1456,9 +1531,9 @@ export function mountConversation(
     } else {
       stopWorkingTimer();
       $("#working").hidden = true;
-      deliveryMode = "followUp";
-      syncDeliveryMode();
+      deliveryMode = canSteer ? "steer" : "followUp";
     }
+    syncDeliveryMode();
     $("#delivery-mode").hidden = !working || input.disabled;
     stopButton.hidden = !stopTarget;
     lastQueue = queue || null;
@@ -1509,8 +1584,11 @@ export function mountConversation(
       return;
     }
     const head = el("div", "pending-head");
-    head.append(el("strong", "", req.title), el("span", "status-badge", "Needs input"));
+    const projectReview = req.kind === "select" && req.title.startsWith("Cross-project access · ");
+    const [first, ...details] = req.title.split("\n");
+    head.append(el("strong", "", projectReview ? first : req.title), el("span", "status-badge", "Needs input"));
     parent.append(head);
+    if (projectReview) parent.append(el("div", "pending-body project-review", details.join("\n")));
     if (req.message) parent.append(el("div", "pending-body", req.message));
     let field;
     if (req.kind === "select") {
@@ -1694,6 +1772,7 @@ export function mountConversation(
       const historySession = view ? view.job?.nativeSessionId : s.sessionId;
       nativeHistoryQuery = historySession ? "session=" + encodeURIComponent(historySession) + (view ? "&source=pi-actor" : "") : "";
       actorInfo = view?.actor;
+      canSteer = !view || view.deliveryModes !== false;
       if (actorInfo) showRole(actorInfo.role || "general");
       actorUsage = view?.job?.usage;
       const key = JSON.stringify([
@@ -2150,7 +2229,7 @@ export function mountConversation(
     const body = composeMessage(d.citations, deliveryCommand?.text ?? raw) + fileReferences(files);
     const steer = deliveryCommand
       ? deliveryCommand.action === "steer"
-      : isWorking(previousStatus) && deliveryMode === "steer";
+      : (actor === "leader" || isWorking(previousStatus)) && deliveryMode === "steer";
     if (actor === "leader") {
       method = "prompt";
       params = { message: body, behavior: steer ? "steer" : "followUp" };

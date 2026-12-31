@@ -270,6 +270,11 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 				return sessionHost.workflow.start(request.sessionId,request.id,params.name,params);
 			case "workflow.action": return sessionHost?.workflow.action(request.sessionId,params);
 			case "session.controls": {
+				if (params.name === "queue.item" && params.change?.actorId) {
+					if (!watch) throw Error("Runtime is not ready");
+					const { changeQueuedSubagentTurn } = await import("../lib/runtime-subagents.mjs");
+					return changeQueuedSubagentTurn(watch.runtime, ctx, params.change);
+				}
 				if (!sessionHost || (params.change && (nativePrompt || dialogs?.list().length))) throw Error("Finish the pending dialog first");
 				return sessionHost.controls(params.name,params.change);
 			}
@@ -294,9 +299,9 @@ export default function researchWebExtension(pi: ExtensionAPI) {
 					content.push({ type: "image", mimeType: image.mimeType, data: image.data });
 				}
 				if (sessionHost) return sessionHost.prompt(message || "Describe these images.", {
-					images, expandPromptTemplates:false, streamingBehavior:params.behavior === "steer" ? "steer" : "followUp",
+					images, expandPromptTemplates:false, streamingBehavior:params.behavior === "followUp" ? "followUp" : "steer",
 				}, (err: Error) => publish({type:"notice", message:err.message, kind:"error"}));
-				pi.sendUserMessage(images.length ? content : message, { deliverAs: params.behavior === "steer" ? "steer" : "followUp" });
+				pi.sendUserMessage(images.length ? content : message, { deliverAs: params.behavior === "followUp" ? "followUp" : "steer" });
 				return { accepted: true };
 			}
 			case "tree.navigate":

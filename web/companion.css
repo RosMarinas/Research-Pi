@@ -751,3 +751,8 @@
     grid-area: 1 / 1;
   }
 }
+
+.cp-access { overflow-wrap: anywhere; font-size: 13px; line-height: 1.45; }
+.cp-access .cp-section-head:not(:first-child) { margin-top: 6px; }
+.cp-access .cp-card[open] > summary { margin-bottom: 8px; }
+.cp-access .cp-card[open] p { padding-top: 4px; }

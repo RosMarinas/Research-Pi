@@ -3,6 +3,7 @@ import { createCodemodeExtension, getMarkdownTheme, type ExtensionAPI, type Exte
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { basename, join } from "node:path";
 import { Type } from "typebox";
+import { projectDirectory } from "../lib/project-access.mjs";
 import { buildCompanionStartupContext, buildLeaderAmbientRecall } from "../lib/companion-recall.mjs";
 import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
 import {
@@ -176,9 +177,6 @@ const ANALYSIS_SAFE_TOOLS = new Set([
 	"ask_research_twin",
 	"twin_signal",
 	"twin_search",
-	"project_inspect",
-	"research_portfolio_pulse",
-	"consult_project_leader",
 	"research_branch_history",
 	"web_search",
 	"host_capability",
@@ -1873,6 +1871,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			const sessionId = ctx.sessionManager.getSessionId();
 			if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
 				startRuntimeMailboxWatch(activeRuntime, ctx);
+				// Discover public identities only after this Session owns the Leader role.
+				const twin = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: ctx.cwd });
+				if (twin?.canRecall && !twin.isCompanion && twin.settings.recall.includePortfolioRadar) {
+					void projectDirectory(twin.paths).then(() => { ambientRecallCache = null; }).catch(() => {});
+				}
 				await emitLeaderAttachmentChanged({
 					type: "attached",
 					runtime: activeRuntime,
@@ -2283,6 +2286,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					cwd: activeRuntime.workspaceRoot || ctx.cwd,
 					projectKey: activeRuntime.projectKey,
 					projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
+					runtime: activeRuntime,
 					state: latestProjectView?.state,
 				});
 				ambientRecallCache = { key: recallKey, text: recallText || "" };

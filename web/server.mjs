@@ -368,6 +368,7 @@ const install = await resolveInstallRoot(here);
 const root = process.env.RESEARCH_PI_STATE_DIR || join(install, ".pi");
 const companionDir = join(root, "memory", "companion");
 const companion = createCompanionApi({ install, stateRoot: root });
+const projectPaths = { harnessRoot: install, stateRoot: root, memoryDir: join(root, "memory"), agentDir: join(root, "agent") };
 const highlightCode = createShikiService(install);
 const bridges = createHostBridgePool({ stateRoot: root });
 
@@ -912,6 +913,10 @@ const server = http.createServer(async (req, res) => {
         return output(401, { error: "Unauthorized peer token" });
       }
       peerAuthorized = true;
+      if (req.method === "POST" && path === "/api/companion/peer/project-access") {
+        const { handleProjectPeer } = await import("../.pi/lib/project-access.mjs");
+        return output(200, await handleProjectPeer(projectPaths, await readJsonBody(req)));
+      }
       if (req.method === "GET" && path === "/api/companion/peer/info") {
         return output(200, readFederationStatus(companionDir));
       }
@@ -1050,6 +1055,12 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST") {
       input = await readJsonBody(req);
+    }
+    if (!peerAuthorized && path === "/api/project-access" && ["GET","POST"].includes(req.method)) {
+      const { projectAccessReport, revokeProjectGrant } = await import("../.pi/lib/project-access-store.mjs");
+      if (req.method === "POST" && (input.action !== "revoke" || typeof input.id !== "string" || !revokeProjectGrant(projectPaths, input.id)))
+        return output(404, { error: "Unknown local project grant" });
+      return output(200, { nodeId: readTwinSettings(companionDir).federation.nodeId, ...projectAccessReport(projectPaths) });
     }
     if (req.method === "POST" && path === "/api/companion")
       return output(200, await companion(input));

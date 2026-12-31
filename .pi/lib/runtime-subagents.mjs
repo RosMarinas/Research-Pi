@@ -7,7 +7,7 @@ import { getSubagentRuntimeAdapter } from "./research-runtime-adapters.mjs";
 import { DEFAULT_WORKSTREAM_ID, normalizeWorkstreamId } from "./research-workstreams.mjs";
 import { formatSubagentScopeConstraints } from "./subagent-message.mjs";
 import {
-	appendRuntimeEvent, isRespondableRuntimeAsk, runtimeActorRetired, RESEARCH_LEADER_ACTOR_ID, USER_ACTOR_ID, assertRuntimeActorAttachment, createRuntimeMessage, readRuntimeSnapshot, reconcileSubagentRuntimeAsks, registerSubagentRuntimeJob,
+	appendRuntimeEvent, RUNTIME_MESSAGE_MAX_CHARS, isRespondableRuntimeAsk, runtimeActorRetired, RESEARCH_LEADER_ACTOR_ID, USER_ACTOR_ID, assertRuntimeActorAttachment, createRuntimeMessage, readRuntimeSnapshot, reconcileSubagentRuntimeAsks, registerSubagentRuntimeJob,
 	resolveRuntimeActor, runtimeActorBackend, settleRuntimeMessage, settleRuntimeMessages, subagentActorId, upsertRuntimeAction,
 } from "./research-runtime.mjs";
 
@@ -285,6 +285,43 @@ export async function queueSubagentMessage(runtime, input) {
 		metadata: { ...(input.imagePaths?.length ? {imagePaths:input.imagePaths} : {}), ...(input.behavior === "followUp" ? {afterTurn:true} : {}), workspaceKey: runtime.workspaceKey, jobId: input.jobId ?? null, requestId: input.requestId ?? null,
 			...(workstreamId ? { workstreamId } : {}),
 			...(input.answers ? { answers: input.answers } : {}), preempt: input.preempt === true },
+	});
+}
+
+export function queuedUserTurnId(message, runtime) {
+	return message.status === "queued" && message.type === "notify" && message.from === USER_ACTOR_ID &&
+		message.metadata?.afterTurn && !message.metadata.secret && message.metadata.workspaceKey === runtime.workspaceKey
+		? message.queueVersion ?? message.id : null;
+}
+
+export async function changeQueuedSubagentTurn(runtime, ctx, { actorId, id, action, text }) {
+	const snapshot = await readRuntimeSnapshot(runtime);
+	const actor = resolveRuntimeActor(snapshot, actorId);
+	const target = id && snapshot.messages.find(m => m.to === actor.id && queuedUserTurnId(m, runtime) === id);
+	if (!target || !runtimeActorBackend(actor) || runtimeActorRetired(actor)) throw Error("Queued message no longer available");
+	// Lock the same receipt as delivery and re-read after acquiring it.
+	return withOwnerFileLock(join(runtime.scopeDir ?? runtime.projectDir, target.id + ".delivery.lock"), async () => {
+		await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: ctx.sessionManager.getSessionId() });
+		const latest = await readRuntimeSnapshot(runtime);
+		const message = latest.messages.find(m => m.id === target.id);
+		if (!message || queuedUserTurnId(message, runtime) !== id) throw Error("Queued message changed or was delivered");
+		if (action === "read") {
+			const { directedMessageText } = await import("./subagent-activity.mjs");
+			if (directedMessageText(message.body) !== message.body) throw Error("Cannot edit a redacted message");
+			return { text: message.body };
+		}
+		if (action === "delete") {
+			await settleRuntimeMessage(runtime, message.id, "superseded", { reason: "user_cancelled_queue" });
+		} else {
+			if (action === "steer") {
+				if (!["pi","codex"].includes(runtimeActorBackend(actor))) throw Error("This backend cannot steer an active turn");
+			} else if (action !== "edit" || typeof text !== "string" || !text.trim() || text.length > RUNTIME_MESSAGE_MAX_CHARS) {
+				throw Error("Enter a message (1–16,000 characters)");
+			}
+			await appendRuntimeEvent(runtime, "message.revised", { messageId: message.id,
+				...(action === "steer" ? { steer: true } : { body: text.trim() }) });
+		}
+		return { action };
 	});
 }
 
