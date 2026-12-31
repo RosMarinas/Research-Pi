@@ -1,3 +1,4 @@
+import { manageQueuedTurns } from "./turn-queue.mjs";
 import { bindWebTree, webTree } from "./web-tree.mjs";
 import { runtimePerformance } from "./runtime-performance.mjs";
 import { chmod, unlink } from 'node:fs/promises';
@@ -23,8 +24,8 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
   mode.createBaseAutocompleteProvider = () => {
     const provider = baseAutocomplete();
     provider.commands = [
-      { name: "squeue", description: "Send after the current task finishes" },
-      { name: "steer", description: "Guide the active task now" },
+      { name: "steer", description: "Guide the active task now (default)" },
+      { name: "squeue", description: "Queue a message or manage pending messages" },
       ...provider.commands.filter(cmd => !["steer", "squeue"].includes(cmd.name)),
     ];
     return provider;
@@ -39,8 +40,13 @@ export async function createNativeRuntimeHost({ runtime, terminalSocket, instanc
       if (command?.[1] === "steer" && /^(?:--preempt\s+)?@\S+\s/.test(command[2] ?? "")) return submit(raw);
       if (!command && (!text || /^[!/]/.test(text) || (!runtime.session.isStreaming && !runtime.session.isCompacting))) return submit(raw);
       const body = command ? command[2]?.trim() : text;
+      if (!body && command?.[1] === "squeue") {
+        try { await manageQueuedTurns(runtime.session, mode); }
+        catch (error) { mode.showError(error.message); }
+        return;
+      }
       if (!body) { mode.showStatus(`Usage: /${command[1]} <message>`); return; }
-      const behavior = command?.[1] === "steer" ? "steer" : "followUp";
+      const behavior = command?.[1] === "squeue" ? "followUp" : "steer";
       if (runtime.session.isCompacting) { mode.queueCompactionMessage(body, behavior); return; }
       mode.editor.addToHistory?.(text);
       mode.editor.setText("");

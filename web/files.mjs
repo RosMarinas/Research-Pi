@@ -80,6 +80,8 @@ const mediaTypes = new Map([
   [".m4v", "video/mp4"],
   [".webm", "video/webm"],
   [".mov", "video/quicktime"],
+  [".ogv", "video/ogg"],
+  [".mkv", "video/x-matroska"],
 ]);
 export function mediaType(path) {
   return mediaTypes.get(extname(path).toLowerCase()) || null;

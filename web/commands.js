@@ -39,8 +39,8 @@ export const isPaneCommand = (name, args = "") =>
   paneCommands.has(name) && (!args || name === "watch" || (name === "runtime" && args === "board"));
 
 const deliveryCommands = [
+  { name: "steer", description: "Guide the active task now (default)", source: "scope" },
   { name: "squeue", description: "Send after the current task finishes", source: "scope" },
-  { name: "steer", description: "Guide the active task now", source: "scope" },
 ];
 
 function contextMatches(value) {
@@ -263,6 +263,7 @@ export function createCommands({
         actorId: activeScope.actorId,
         scope: activeScope,
       });
+      if (!input.value) renderPicker();
       return;
     }
 

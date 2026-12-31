@@ -23,6 +23,20 @@ const LINK_RE =
 const CODE_PATH_RE =
   /`([^`\n]{1,384}\.[\w]{1,10})`|(?:^|\n)(tmp\/research-pi-uploads\/[^\n]+)/g;
 
+function unwrapFileUri(raw) {
+  if (typeof raw !== "string") return null;
+  const match = raw.trim().match(/^file:\/\/(?:localhost)?(\/[^#\s]*)(#.*)?$/i);
+  if (!match) return null;
+  let pathname;
+  try {
+    pathname = decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+  if (!pathname || pathname.includes("\0") || pathname.includes("\\")) return null;
+  return { pathname, hash: match[2] || "" };
+}
+
 async function resolveCandidates(base, entries, seenPaths) {
   const resolved = [];
   for (let i = 0; i < entries.length; i += 24) {
@@ -88,11 +102,21 @@ async function scanIncremental(path, cwd, sessionId, projectId, source, existing
     const extraImages = new Map();
     const candidate = (raw, entryId, terminated) => {
       if (typeof raw !== "string" || raw.length > 2048) return;
-      let target = raw.replace(/#L\d+(?:-L?\d+)?$|:\d+$/, "");
-      try {
-        target = decodeURIComponent(target);
-      } catch {
-        return;
+      let target;
+      if (/^file:/i.test(raw.trim())) {
+        const unwrapped = unwrapFileUri(raw);
+        if (!unwrapped) return;
+        target = unwrapped.pathname.replace(/:\d+$/, "");
+      } else {
+        target = raw.replace(
+          /#(?:L\d+(?:-L?\d+)?|t=\d+(?:\.\d+)?|tick=\d+|frame=\d+)$|:\d+$/i,
+          "",
+        );
+        try {
+          target = decodeURIComponent(target);
+        } catch {
+          return;
+        }
       }
       if (
         !target ||

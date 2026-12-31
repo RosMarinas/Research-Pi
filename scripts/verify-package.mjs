@@ -99,6 +99,7 @@ for (const required of [
 	".pi/extensions/runtime-performance.ts",
 	".pi/lib/subagent-conversation-extension.mjs",
 	"docs/subagent-conversations.md",
+	"docs/project-access.md",
 	".pi/lib/model-settings.mjs",
 	".pi/lib/model-context.mjs",
 	".pi/lib/model-picker.mjs",

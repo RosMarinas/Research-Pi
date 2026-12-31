@@ -352,6 +352,15 @@ export function renderAnsi(code) {
   code.replaceChildren(fragment);
 }
 
+function countCodeLines(source) {
+  const normalized = String(source ?? "").replace(/\r\n?/g, "\n");
+  if (!normalized) return 0;
+  const trimmed = normalized.endsWith("\n")
+    ? normalized.slice(0, -1)
+    : normalized;
+  return trimmed ? trimmed.split("\n").length : 0;
+}
+
 export function decorateCodeBlocks(fragment) {
   for (const pre of fragment.querySelectorAll("pre")) {
     if (pre.closest(".pi-code-block")) continue;
@@ -359,6 +368,8 @@ export function decorateCodeBlocks(fragment) {
     if (!code) continue;
     const match = code.className.match(/language-([\w.+-]+)/i);
     const language = normalizeLanguage(match?.[1]);
+    const lineCount = countCodeLines(code.textContent);
+    const langText = language || "Code";
     const wrapper = document.createElement("div");
     wrapper.className = "pi-code-block";
     wrapper.dataset.language = language || "text";
@@ -366,7 +377,8 @@ export function decorateCodeBlocks(fragment) {
     bar.className = "pi-code-toolbar";
     const label = document.createElement("span");
     label.className = "pi-code-language";
-    label.textContent = language || "Code";
+    label.textContent =
+      lineCount >= 5 ? `${langText} · ${lineCount} lines` : langText;
     const copy = document.createElement("button");
     copy.type = "button";
     copy.className = "pi-code-copy";

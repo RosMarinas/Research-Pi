@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
     />
     <title>Research Pi · Workspace</title>
     <link data-pane-style rel="stylesheet" href="/workspace.css" />
@@ -135,8 +135,8 @@
                   id="to"
                 ></span>
                 <div id="delivery-mode" class="delivery-mode" hidden role="group" aria-label="Delivery mode">
-                  <button type="button" data-mode="followUp" aria-pressed="true" title="Send after current turn (Enter)">Queue</button>
-                  <button type="button" data-mode="steer" aria-pressed="false" title="Guide active turn now (⌘/Ctrl+Enter)">Steer</button>
+                  <button type="button" data-mode="steer" aria-pressed="true" title="Guide active turn now (Enter)">Steer</button>
+                  <button type="button" data-mode="followUp" aria-pressed="false" title="Send after current turn (/squeue)">Queue</button>
                 </div>
                 <div class="controls">
                   <button id="model" aria-haspopup="dialog"></button>

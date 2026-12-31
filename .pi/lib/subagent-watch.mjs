@@ -8,7 +8,7 @@ import { CodexActivityCursor, hasSensitiveCodexText } from "./codex-activity.mjs
 import { indexSessionHistory } from "./lazy-session-history.mjs";
 import { directedMessageText, publicSubagentText } from "./subagent-activity.mjs";
 import { readCodexJob, publicJobView } from "./codex-jobs.mjs";
-import { queueSubagentMessage, subagentBelongsToWorkspace } from "./runtime-subagents.mjs";
+import { queuedUserTurnId, queueSubagentMessage, subagentBelongsToWorkspace } from "./runtime-subagents.mjs";
 import { readResearchBranchBinding, researchBranchContext } from "./research-branches.mjs";
 import { runtimeActorRetired, readRuntimeSnapshot, resolveResearchRuntime, resolveRuntimeActor, runtimeActorBackend, runtimeActorTarget, RESEARCH_LEADER_ACTOR_ID } from "./research-runtime.mjs";
 
@@ -17,6 +17,26 @@ const active = (status) => ["starting", "running", "input_required", "cancelling
 const isCompletion = event => event.completion || event.summary === "turn completed";
 const isSecret = value => value?.secret || value?.metadata?.secret;
 const normalized = text => text.replace(/\s+/g, " ").trim();
+const MAX_WATCH_CACHE_ENTRIES = 64;
+
+function lruGet(map, key) {
+	if (!map.has(key)) return undefined;
+	const value = map.get(key);
+	map.delete(key);
+	map.set(key, value);
+	return value;
+}
+
+function lruSet(map, key, value, max = MAX_WATCH_CACHE_ENTRIES) {
+	map.delete(key);
+	map.set(key, value);
+	while (map.size > max) {
+		const oldestKey = map.keys().next().value;
+		if (oldestKey === undefined) break;
+		map.delete(oldestKey);
+	}
+	return value;
+}
 
 // Old Pi journals have no entry IDs. Only recover an unambiguous message_end
 // from the same job and session. Never rewrite either file.
@@ -30,19 +50,23 @@ async function recoverPiReplies(stateRoot, runtime, actor, job, events) {
 	const file = await realpath(stored.resumeSessionFile);
 	if (dirname(file) !== await realpath(join(stateRoot, "subagents", "pi-sessions"))) return;
 	const history = indexSessionHistory(file);
-	const header = history?.entries[0];
-	if (header?.id !== stored.sessionId || await realpath(header.cwd) !== await realpath(stored.cwd)) return;
-	const replies = history.entries.filter(e => e.type === "message" && e.message?.role === "assistant");
-	for (const event of hidden) {
-		const at = Date.parse(event.timestamp);
-		const matches = replies.filter(e => Math.abs(Date.parse(e.timestamp) - at) <= 1000);
-		if (matches.length !== 1) continue;
-		const { message } = matches[0];
-		if (isSecret(matches[0]) || isSecret(message)) continue;
-		const text = typeof message.content === "string" ? message.content :
-			message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
-		if (event.summary && event.summary !== "[protected content]" && !normalized(text).startsWith(event.summary.replace(/\.\.\.$/, ""))) continue;
-		if (hasSensitiveCodexText(text)) event.text = publicSubagentText(text.trim());
+	try {
+		const header = history?.entries[0];
+		if (header?.id !== stored.sessionId || await realpath(header.cwd) !== await realpath(stored.cwd)) return;
+		const replies = history.entries.filter(e => e.type === "message" && e.message?.role === "assistant");
+		for (const event of hidden) {
+			const at = Date.parse(event.timestamp);
+			const matches = replies.filter(e => Math.abs(Date.parse(e.timestamp) - at) <= 1000);
+			if (matches.length !== 1) continue;
+			const { message } = matches[0];
+			if (isSecret(matches[0]) || isSecret(message)) continue;
+			const text = typeof message.content === "string" ? message.content :
+				message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+			if (event.summary && event.summary !== "[protected content]" && !normalized(text).startsWith(event.summary.replace(/\.\.\.$/, ""))) continue;
+			if (hasSensitiveCodexText(text)) event.text = publicSubagentText(text.trim());
+		}
+	} finally {
+		history?.clear();
 	}
 }
 
@@ -104,17 +128,20 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		if (backend === "codex" && jobId) {
 			const info = await stat(join(stateRoot, "codex", "jobs", jobId, "job.json")).catch(() => null);
 			const key = `${info?.size}:${info?.mtimeMs}`;
-			if (!jobs.has(jobId) || jobs.get(jobId).key !== key) {
+			const cachedJob = lruGet(jobs, jobId);
+			if (!cachedJob || cachedJob.key !== key) {
 				const current = publicJobView(await readCodexJob(jobId, { jobRoot: join(stateRoot, "codex", "jobs"), expectedCwd: runtime.cwd,
 					expectedProjectKey: runtime.projectKey, expectedResearchBranchId: runtime.branchId, allowLegacyLeaderJob: true, reconcile: false }));
-				jobs.set(jobId, { key, job: current });
+				lruSet(jobs, jobId, { key, job: current });
 			}
 			job = jobs.get(jobId).job;
 		}
 		let events = [];
 		if (jobId && /^[a-zA-Z0-9-]+$/.test(jobId)) {
-			if (!cursors.has(jobId)) cursors.set(jobId, new CodexActivityCursor(join(stateRoot, backend === "codex" ? "codex/jobs" : "subagents", jobId, "events.jsonl")));
-			const cursor = cursors.get(jobId);
+			let cursor = lruGet(cursors, jobId);
+			if (!cursor) {
+				cursor = lruSet(cursors, jobId, new CodexActivityCursor(join(stateRoot, backend === "codex" ? "codex/jobs" : "subagents", jobId, "events.jsonl")));
+			}
 			events = await cursor.poll();
 			if (backend === "pi" && cursor.replyLookupSession !== job.backendSessionId) {
 				cursor.replyLookupSession = job.backendSessionId;
@@ -134,8 +161,9 @@ export async function createSubagentWatchClient({ cwd, stateRoot }) {
 		const related = snapshot.messages.filter(message => message.to === actor.id || (message.from === actor.id && message.type !== "result"));
 		const pending = related.filter(m => m.to === actor.id && m.status === "queued");
 		const preview = m => directedMessageText(m.body, m.metadata?.secret).slice(0, 200);
-		const queue = { count:pending.length, steering:pending.filter(m => m.type === "steer").slice(0,16).map(preview),
-			followUp:pending.filter(m => m.type !== "steer").slice(0,16).map(preview) };
+		const followUp = pending.filter(m => m.type !== "steer");
+		const queue = { count:pending.length, steering:pending.filter(m => m.type === "steer").map(preview),
+			followUp:followUp.map(preview), followUpIds:followUp.map(m => queuedUserTurnId(m, runtime)) };
 		const messages = related.filter((message, i) => i >= related.length - 80 || openQuestions.get(actor.id)?.has(message.id))
 			.map(message => ({ ...message, body: directedMessageText(message.body, message.metadata?.secret) }));
 		return { actor, job, events, messages, actors, queue, leaderConnected: snapshot.attachments.some((item) => item.actorId === RESEARCH_LEADER_ACTOR_ID) };
@@ -192,6 +220,7 @@ export function subagentWatchTranscript(view) {
 		rows.push({ kind: "assistant", text: summary, timestamp: view.job.finishedAt ?? view.actor.updatedAt });
 	}
 	for (const message of view.messages) {
+		if (message.status === "superseded" && message.reason === "user_cancelled_queue") continue;
 		const sender = message.from === "user" ? "You" : message.from;
 		const recipient = message.to === view.actor.id ? "agent" : message.to;
 		const kind = message.type === "notify" ? "" : ` ${message.type}`;

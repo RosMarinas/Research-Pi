@@ -132,7 +132,7 @@ export async function buildDotsPlugin(install, root) {
 		};
 		const presentation = {
 			displayName: "Research Pi Digital Twin",
-			shortDescription: "Cross-project cognitive vault & research twin",
+			shortDescription: "Cross-project research memory",
 			longDescription: "Search and curate your Git-backed MIND.md, THREADS.md, and YAML+Markdown research notes, inspect live sibling projects, review Action Cards, and configure Dream routines.",
 			developerName: metadata.author.name,
 			category: "Productivity",
@@ -160,7 +160,7 @@ export async function buildDotsPlugin(install, root) {
 				mcpServers: "./.mcp.json",
 				skills: "./skills/",
 			},
-			".mcp.json": { mcpServers: { "research-pi": server } },
+			".mcp.json": { mcpServers: { "research-pi": local } },
 		};
 		const stage = join(dir, metadata.name);
 		const skill = "skills/research-pi/SKILL.md";

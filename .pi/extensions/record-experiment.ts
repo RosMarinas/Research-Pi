@@ -42,6 +42,7 @@ interface ExperimentRecord {
 	runId?: string;
 	runGitCommit?: string;
 	artifacts: string[];
+	metrics?: Record<string, number | string>;
 	trackRef: string;
 	trackLabel: string;
 	idempotencyKeyHash: string;
@@ -56,8 +57,36 @@ function sha256(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
 }
 
+export function sanitizeMetrics(input: unknown): Record<string, number | string> | undefined {
+	if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
+	const out: Record<string, number | string> = {};
+	let count = 0;
+	for (const [rawKey, rawVal] of Object.entries(input)) {
+		const key = String(rawKey).trim();
+		if (!key || key.length > 64 || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+		let val: number | string;
+		if (typeof rawVal === "number") {
+			if (!Number.isFinite(rawVal)) continue;
+			val = Object.is(rawVal, -0) ? 0 : rawVal;
+		} else if (typeof rawVal === "string") {
+			const trimmed = rawVal.trim();
+			if (!trimmed || trimmed.length > 64) continue;
+			val = trimmed;
+		} else {
+			continue;
+		}
+		if (!Object.hasOwn(out, key)) {
+			if (count >= 32) break;
+			count += 1;
+		}
+		out[key] = val;
+	}
+	return count > 0 ? out : undefined;
+}
+
 function recordContent(value: Partial<ExperimentRecord>) {
-	return {
+	const normalizedMetrics = sanitizeMetrics(value.metrics);
+	const content: Record<string, unknown> = {
 		question: value.question ?? "",
 		hypothesis: value.hypothesis ?? "",
 		intervention: value.intervention ?? "",
@@ -76,6 +105,12 @@ function recordContent(value: Partial<ExperimentRecord>) {
 		trackRef: value.trackRef ?? "project:initial",
 		trackLabel: value.trackLabel ?? "initial project track",
 	};
+	if (normalizedMetrics) {
+		content.metrics = Object.fromEntries(
+			Object.entries(normalizedMetrics).sort(([a], [b]) => a.localeCompare(b)),
+		);
+	}
+	return content;
 }
 
 function contentFingerprint(value: Partial<ExperimentRecord>): string {
@@ -157,6 +192,7 @@ export default function (pi: ExtensionAPI) {
 			runId: Type.Optional(Type.String({ description: "External training/evaluation run identifier, if any" })),
 			runGitCommit: Type.Optional(Type.String({ description: "Git commit of the code that actually produced the run; do not substitute the record-time HEAD" })),
 			artifacts: Type.Optional(Type.Array(Type.String(), { maxItems: 12, description: "At most 12 concise paths or URLs to already-existing canonical evidence; never enumerate raw files" })),
+			metrics: Type.Optional(Type.Record(Type.String(), Type.Union([Type.Number(), Type.String()]), { description: 'Optional structured scalar metrics actually observed in this experiment (e.g. {"accuracy": 0.842, "val_loss": 0.193}). Omit when no quantitative metrics were measured; never invent numbers.' })),
 			trackRef: Type.Optional(Type.String({ description: "Exact Runtime research-track provenance when this result belongs to a non-current route" })),
 			idempotencyKey: Type.Optional(Type.String({ description: "Stable caller key for safe retries; runId plus question is used when available" })),
 		}),
@@ -172,6 +208,7 @@ export default function (pi: ExtensionAPI) {
 			const runId = String(params.runId ?? "").trim() || undefined;
 			const runGitCommit = String(params.runGitCommit ?? "").trim() || undefined;
 			const artifacts = (params.artifacts ?? []).map((item) => String(item).trim()).filter(Boolean);
+			const metrics = sanitizeMetrics(params.metrics);
 			const evidenceMode: EvidenceMode = params.evidenceMode
 				?? (params.validityJudgment === "invalid"
 					? "validity_failure"
@@ -223,6 +260,7 @@ export default function (pi: ExtensionAPI) {
 				runId,
 				runGitCommit,
 				artifacts,
+				...(metrics ? { metrics } : {}),
 				trackRef: route.trackRef,
 				trackLabel: route.trackLabel,
 			};

@@ -153,6 +153,12 @@ export function drawDelegationTree(parent, data, { open, split } = {}) {
     const name = element("strong", node.label);
     identity.append(dot, name);
     if (node.role) identity.append(element("small", node.role, "board-role"));
+    if (node.backend) {
+      const backend = element("small", node.backend, "board-backend");
+      if (backend.dataset)
+        backend.dataset.backend = String(node.backend).toLowerCase();
+      identity.append(backend);
+    }
 
     const metrics = element("span", "", "board-metrics");
     const dur = formatDuration(node.durationMs);
@@ -212,7 +218,7 @@ export function drawDelegationTree(parent, data, { open, split } = {}) {
         row.append(log);
       }
     };
-    const searchText = [node.label, node.role, node.status, node.id]
+    const searchText = [node.label, node.role, node.backend, node.status, node.id]
       .join(" ")
       .toLowerCase();
     return { node, row, searchText };
@@ -255,6 +261,8 @@ export function drawDelegationTree(parent, data, { open, split } = {}) {
   render();
 }
 
+let netSeq = 0;
+
 export function drawNetwork(parent, data, open) {
   if (!data.nodes.length) {
     parent.textContent = "No actors";
@@ -293,10 +301,45 @@ export function drawNetwork(parent, data, open) {
     delete graph.dataset.hover;
     list.replaceChildren();
     const ns = "http://www.w3.org/2000/svg",
+      uid = ++netSeq,
       svg = document.createElementNS(ns, "svg");
     svg.setAttribute("viewBox", "0 0 500 300");
     svg.setAttribute("role", "img");
     svg.setAttribute("aria-label", "Actor message graph");
+
+    const mk = (tag, attrs, target = svg) => {
+      const node = document.createElementNS(ns, tag);
+      if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+      }
+      target.append(node);
+      return node;
+    };
+    const arrowId = `rpi-net-arrow-${uid}`;
+    const arrowActiveId = `rpi-net-arrow-active-${uid}`;
+    const defs = mk("defs");
+    for (const [id, cls] of [
+      [arrowId, "network-marker"],
+      [arrowActiveId, "network-marker network-marker-active"],
+    ]) {
+      const marker = mk(
+        "marker",
+        {
+          id,
+          class: cls,
+          viewBox: "0 0 10 10",
+          refX: "8",
+          refY: "5",
+          markerWidth: "6",
+          markerHeight: "6",
+          orient: "auto",
+          markerUnits: "userSpaceOnUse",
+        },
+        defs,
+      );
+      mk("path", { d: "M 1 1.5 L 9 5 L 1 8.5 z" }, marker);
+    }
+
     const pts = new Map(
       nodes.map((n, i) => {
         const angle = ((i - 1) * 2 * Math.PI) / Math.max(1, nodes.length - 1);
@@ -308,7 +351,67 @@ export function drawNetwork(parent, data, open) {
         ];
       }),
     );
-    const edgePaths = [];
+    const edgesLayer = mk("g", { class: "network-edges" });
+    const labelsLayer = mk("g", { class: "network-edge-labels" });
+    const edgeItems = [];
+    const nodeButtons = new Map();
+
+    function clearHover() {
+      delete graph.dataset.hover;
+      for (const item of edgeItems) {
+        delete item.path.dataset.connected;
+        delete item.label.dataset.connected;
+        item.path.setAttribute("marker-end", `url(#${arrowId})`);
+      }
+      for (const btn of nodeButtons.values()) delete btn.dataset.connected;
+    }
+
+    function setHover(activeId) {
+      if (!activeId) return clearHover();
+      graph.dataset.hover = activeId;
+      const connectedNodes = new Set([activeId]);
+      for (const item of edgeItems) {
+        const hit = item.from === activeId || item.to === activeId;
+        if (hit) {
+          item.path.dataset.connected = "true";
+          item.label.dataset.connected = "true";
+          item.path.setAttribute("marker-end", `url(#${arrowActiveId})`);
+          connectedNodes.add(item.from);
+          connectedNodes.add(item.to);
+        } else {
+          delete item.path.dataset.connected;
+          delete item.label.dataset.connected;
+          item.path.setAttribute("marker-end", `url(#${arrowId})`);
+        }
+      }
+      for (const [id, btn] of nodeButtons) {
+        if (connectedNodes.has(id)) btn.dataset.connected = "true";
+        else delete btn.dataset.connected;
+      }
+    }
+
+    function setEdgeHover(targetItem) {
+      if (!targetItem) return clearHover();
+      graph.dataset.hover = targetItem.from + "->" + targetItem.to;
+      for (const item of edgeItems) {
+        const hit = item === targetItem;
+        if (hit) {
+          item.path.dataset.connected = "true";
+          item.label.dataset.connected = "true";
+          item.path.setAttribute("marker-end", `url(#${arrowActiveId})`);
+        } else {
+          delete item.path.dataset.connected;
+          delete item.label.dataset.connected;
+          item.path.setAttribute("marker-end", `url(#${arrowId})`);
+        }
+      }
+      for (const [id, btn] of nodeButtons) {
+        if (id === targetItem.from || id === targetItem.to)
+          btn.dataset.connected = "true";
+        else delete btn.dataset.connected;
+      }
+    }
+
     for (const e of edges) {
       const a = pts.get(e.from),
         b = pts.get(e.to);
@@ -316,50 +419,83 @@ export function drawNetwork(parent, data, open) {
       const dx = b[0] - a[0],
         dy = b[1] - a[1],
         len = Math.hypot(dx, dy) || 1;
-      const cx = (a[0] + b[0]) / 2 - (dy / len) * 14,
-        cy = (a[1] + b[1]) / 2 + (dx / len) * 14;
-      const path = document.createElementNS(ns, "path");
-      path.setAttribute(
-        "d",
-        `M ${a[0].toFixed(1)} ${a[1].toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${b[0].toFixed(1)} ${b[1].toFixed(1)}`,
+      const cx = (a[0] + b[0]) / 2 - (dy / len) * 18,
+        cy = (a[1] + b[1]) / 2 + (dx / len) * 18;
+      const tdx = b[0] - cx,
+        tdy = b[1] - cy,
+        tlen = Math.hypot(tdx, tdy) || 1;
+      const pad = Math.min(24, len * 0.22);
+      const ex = b[0] - (tdx / tlen) * pad,
+        ey = b[1] - (tdy / tlen) * pad;
+      const mx = 0.25 * a[0] + 0.5 * cx + 0.25 * ex,
+        my = 0.25 * a[1] + 0.5 * cy + 0.25 * ey;
+
+      const path = mk(
+        "path",
+        {
+          d: `M ${a[0].toFixed(1)} ${a[1].toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+          fill: "none",
+          "vector-effect": "non-scaling-stroke",
+          "marker-end": `url(#${arrowId})`,
+        },
+        edgesLayer,
       );
-      path.setAttribute("fill", "none");
-      path.setAttribute("vector-effect", "non-scaling-stroke");
       path.dataset.from = e.from;
       path.dataset.to = e.to;
       path.style.strokeWidth = (
-        1.2 + Math.min(1.6, Math.log2(e.count + 1) * 0.35)
+        1.25 + Math.min(1.75, Math.log2(e.count + 1) * 0.36)
       ).toFixed(2);
+      const hintText = e.from + " → " + e.to + " · " + e.count + " messages";
       const hint = document.createElementNS(ns, "title");
-      hint.textContent = e.from + " → " + e.to + " · " + e.count + " messages";
+      hint.textContent = hintText;
       path.append(hint);
-      svg.append(path);
-      edgePaths.push(path);
+
+      const countStr = String(e.count);
+      const badgeW = Math.max(18, countStr.length * 6.5 + 10);
+      const labelGroup = mk(
+        "g",
+        { class: "network-edge-label" },
+        labelsLayer,
+      );
+      labelGroup.dataset.from = e.from;
+      labelGroup.dataset.to = e.to;
+      mk(
+        "rect",
+        {
+          x: (mx - badgeW / 2).toFixed(1),
+          y: (my - 8).toFixed(1),
+          width: badgeW.toFixed(1),
+          height: "16",
+          rx: "8",
+        },
+        labelGroup,
+      );
+      const labelText = mk(
+        "text",
+        {
+          x: mx.toFixed(1),
+          y: (my + 3.2).toFixed(1),
+          "text-anchor": "middle",
+          "font-size": "9.5",
+        },
+        labelGroup,
+      );
+      labelText.textContent = countStr;
+      const labelTip = document.createElementNS(ns, "title");
+      labelTip.textContent = hintText;
+      labelGroup.append(labelTip);
+
+      const item = { path, label: labelGroup, from: e.from, to: e.to };
+      edgeItems.push(item);
+      for (const interactive of [path, labelGroup]) {
+        if (typeof interactive.addEventListener === "function") {
+          interactive.addEventListener("pointerenter", () => setEdgeHover(item));
+          interactive.addEventListener("pointerleave", clearHover);
+        }
+      }
     }
     graph.append(svg);
-    const nodeButtons = new Map();
-    function setHover(activeId) {
-      if (!activeId) {
-        delete graph.dataset.hover;
-        for (const p of edgePaths) delete p.dataset.connected;
-        for (const btn of nodeButtons.values()) delete btn.dataset.connected;
-        return;
-      }
-      graph.dataset.hover = activeId;
-      const connectedNodes = new Set([activeId]);
-      for (const p of edgePaths) {
-        const hit = p.dataset.from === activeId || p.dataset.to === activeId;
-        if (hit) {
-          p.dataset.connected = "true";
-          connectedNodes.add(p.dataset.from);
-          connectedNodes.add(p.dataset.to);
-        } else delete p.dataset.connected;
-      }
-      for (const [id, btn] of nodeButtons) {
-        if (connectedNodes.has(id)) btn.dataset.connected = "true";
-        else delete btn.dataset.connected;
-      }
-    }
+
     for (const n of nodes) {
       const pos = pts.get(n.id),
         b = element("button", n.label);
@@ -368,10 +504,12 @@ export function drawNetwork(parent, data, open) {
       b.dataset.active = String(["running", "starting"].includes(n.status));
       b.title = n.label + (n.status ? " · " + n.status : "");
       b.onclick = () => open(n.id);
-      b.addEventListener("pointerenter", () => setHover(n.id));
-      b.addEventListener("pointerleave", () => setHover(null));
-      b.addEventListener("focus", () => setHover(n.id));
-      b.addEventListener("blur", () => setHover(null));
+      if (typeof b.addEventListener === "function") {
+        b.addEventListener("pointerenter", () => setHover(n.id));
+        b.addEventListener("pointerleave", () => setHover(null));
+        b.addEventListener("focus", () => setHover(n.id));
+        b.addEventListener("blur", () => setHover(null));
+      }
       nodeButtons.set(n.id, b);
       graph.append(b);
     }

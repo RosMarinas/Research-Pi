@@ -174,7 +174,9 @@ export async function runCompanion(paths, argv = []) {
 	}
 
 	if (cmd === "mcp") {
-		await runCompanionMcpServer({ workspaceRoot: paths.workspace ?? process.cwd() });
+		// Codex and Dots launch stdio servers in the plugin cache. Keep the
+		// installation's resolved Vault and federation settings across that boundary.
+		await runCompanionMcpServer({ paths });
 		return;
 	}
 

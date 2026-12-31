@@ -1,5 +1,8 @@
+import { unwrapFileUri } from "./rollout-links.js";
+
 const existence = new Map();
 const hoverDetails = new Map();
+const MAX_INLINE_VIDEO_EMBEDS = 3;
 const extensions = new Map([
   ["py", "PY"],
   ["js", "JS"],
@@ -25,6 +28,8 @@ const extensions = new Map([
   ["m4v", "VID"],
   ["webm", "VID"],
   ["mov", "VID"],
+  ["ogv", "VID"],
+  ["mkv", "VID"],
   ["pdf", "PDF"],
 ]);
 
@@ -199,13 +204,101 @@ function referenceTarget(source) {
 
 function typeCandidate(text) {
   const value = String(text ?? "").trim();
-  return /^(?:[\w.-]+\/)*[\w.-]+\.(?:py|pyi|js|jsx|mjs|cjs|ts|tsx|json|jsonl|ya?ml|toml|csv|tsv|md|markdown|diff|patch|html?|css|rs|go|java|c|h|cc|cpp|cxx|hpp|swift|rb|kt|jl|cu|pt|pth|ckpt|pdf|png|jpe?g|gif|webp|mp4|m4v|webm|mov)$/i.test(
+  return /^(?:[\w.-]+\/)*[\w.-]+\.(?:py|pyi|js|jsx|mjs|cjs|ts|tsx|json|jsonl|ya?ml|toml|csv|tsv|md|markdown|diff|patch|html?|css|rs|go|java|c|h|cc|cpp|cxx|hpp|swift|rb|kt|jl|cu|pt|pth|ckpt|pdf|png|jpe?g|gif|webp|mp4|m4v|webm|mov|ogv|mkv)$/i.test(
     value,
   );
 }
 
-function decoratePathAnchor(anchor, projectId, path) {
-  const reference = referenceTarget(anchor.getAttribute("href") || "");
+function messageContainer(node) {
+  const known = node.closest?.("article, .event-detail, .body, #preview section");
+  if (known) return known;
+  let cur = node.parentElement;
+  while (
+    cur?.parentElement &&
+    cur.parentElement.tagName !== "BODY" &&
+    cur.parentElement.tagName !== "HTML"
+  ) {
+    cur = cur.parentElement;
+  }
+  return cur || node.parentElement || null;
+}
+
+function maybeEmbedInlineVideo(anchor, projectId, resolvedPath, reference) {
+  if (!anchor?.isConnected || !projectId || !resolvedPath) return;
+  if (
+    anchor.closest?.(
+      "table, pre, .pi-inline-video-card, .pi-file-hover-preview, .cite",
+    )
+  )
+    return;
+  const container = messageContainer(anchor);
+  if (!container) return;
+  const existingPaths = new Set();
+  for (const video of container.querySelectorAll("video[data-project-file]")) {
+    if (video.dataset?.projectFile) existingPaths.add(video.dataset.projectFile);
+  }
+  if (
+    existingPaths.has(resolvedPath) ||
+    existingPaths.size >= MAX_INLINE_VIDEO_EMBEDS
+  )
+    return;
+
+  const doc = anchor.ownerDocument || document;
+  const card = doc.createElement("figure");
+  card.className = "pi-inline-video-card";
+  const video = doc.createElement("video");
+  video.controls = true;
+  video.playsInline = true;
+  video.preload = "metadata";
+  video.className = "inline-rollout";
+  video.dataset.projectFile = resolvedPath;
+  const timeFragment = reference?.videoTime ? `#t=${reference.videoTime}` : "";
+  video.src =
+    "/api/projects/" +
+    encodeURIComponent(projectId) +
+    "/media?path=" +
+    encodeURIComponent(resolvedPath) +
+    timeFragment;
+
+  const bar = doc.createElement("figcaption");
+  bar.className = "pi-inline-video-bar";
+  const filename = resolvedPath.split("/").at(-1) || resolvedPath;
+  const nameEl = doc.createElement("span");
+  nameEl.className = "pi-inline-video-name";
+  nameEl.textContent = filename;
+  const openLink = doc.createElement("a");
+  openLink.className = "pi-inline-video-open";
+  openLink.href = localFileURL(projectId, resolvedPath, "download=1");
+  openLink.dataset.projectFile = resolvedPath;
+  openLink.dataset.projectKind = "video";
+  openLink.dataset.artifactLabel = filename;
+  if (reference?.videoTime)
+    openLink.dataset.videoTime = String(reference.videoTime);
+  if (reference?.videoTick)
+    openLink.dataset.videoTick = String(reference.videoTick);
+  openLink.textContent = "Open in player";
+  bar.append(nameEl, openLink);
+  card.append(video, bar);
+
+  const block = anchor.closest?.("p, li, blockquote");
+  let target = block && block.parentNode ? block : anchor;
+  while (target.nextElementSibling?.classList?.contains("pi-inline-video-card")) {
+    target = target.nextElementSibling;
+  }
+  if (typeof target.after === "function") target.after(card);
+  else target.parentNode?.insertBefore(card, target.nextSibling ?? null);
+}
+
+function relativeFallback(path, cwd) {
+  const rootDir = String(cwd || "").replace(/\/$/, "");
+  if (rootDir && path.startsWith(rootDir + "/"))
+    return path.slice(rootDir.length + 1);
+  return path;
+}
+
+function decoratePathAnchor(anchor, projectId, path, cwd, parsedReference) {
+  const reference =
+    parsedReference || referenceTarget(anchor.getAttribute("href") || "");
   if (!reference || !reference.path || !projectId) return;
   anchor.classList.add("pi-file-pending");
   anchor.removeAttribute("href");
@@ -215,22 +308,26 @@ function decoratePathAnchor(anchor, projectId, path) {
       anchor.replaceWith(...anchor.childNodes);
       return;
     }
+    const resolvedPath = file.path || relativeFallback(path, cwd);
     anchor.removeAttribute("aria-disabled");
     anchor.classList.remove("pi-file-pending");
-    anchor.href = localFileURL(projectId, file.path || path, "download=1");
+    anchor.href = localFileURL(projectId, resolvedPath, "download=1");
     Object.assign(anchor.dataset, reference, {
-      projectFile: file.path || path,
+      projectFile: resolvedPath,
       projectKind: file.kind || "text",
       hoverReady: "",
     });
     addFileChip(anchor, {
-      path: file.path || path,
+      path: resolvedPath,
       kind: file.kind,
       inline: false,
     });
     showDiffCount(anchor, file.diff);
     if (reference.videoTime || reference.videoTick)
       anchor.dataset.projectKind = "video";
+    if (file.kind === "video") {
+      maybeEmbedInlineVideo(anchor, projectId, resolvedPath, reference);
+    }
   });
 }
 
@@ -240,19 +337,27 @@ export function decorateProjectFiles(
 ) {
   if (!projectId || !cwd || !resolvePath) return;
   for (const anchor of fragment.querySelectorAll("a[href]")) {
-    const href = anchor.getAttribute("href") || "";
-    if (
-      !href ||
-      href.startsWith("#") ||
-      href.startsWith("//") ||
-      /^[a-z][a-z\d+.-]*:/i.test(href)
-    )
+    const rawHref = anchor.getAttribute("href") || "";
+    if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("//"))
       continue;
+    let href = rawHref;
+    if (/^file:/i.test(rawHref.trim())) {
+      const unwrapped = unwrapFileUri(rawHref);
+      if (!unwrapped) continue;
+      const encodedPathname = unwrapped.pathname
+        .split("/")
+        .map((segment) => encodeURIComponent(segment))
+        .join("/");
+      href = encodedPathname + unwrapped.hash;
+    } else if (/^[a-z][a-z\d+.-]*:/i.test(rawHref)) {
+      continue;
+    }
     const reference = referenceTarget(href);
     const path = resolvePath(reference?.path || href, cwd);
-    if (path) decoratePathAnchor(anchor, projectId, path);
+    if (path) decoratePathAnchor(anchor, projectId, path, cwd, reference);
   }
   for (const code of fragment.querySelectorAll("code:not(pre code)")) {
+    if (code.closest?.("a")) continue;
     const text = code.textContent.trim();
     if (!typeCandidate(text)) continue;
     const path = resolvePath(text, cwd);
@@ -263,18 +368,22 @@ export function decorateProjectFiles(
       text.includes("/") ? "exists" : "basename",
     ).then((file) => {
       if (!file?.exists || !code.isConnected) return;
+      const resolvedPath = file.path || relativeFallback(path, cwd);
       const anchor = code.ownerDocument.createElement("a");
-      anchor.href = localFileURL(projectId, file.path || path, "download=1");
+      anchor.href = localFileURL(projectId, resolvedPath, "download=1");
       const label = code.cloneNode(false);
       label.textContent = text;
       anchor.append(label);
       addFileChip(anchor, {
-        path: file.path || path,
+        path: resolvedPath,
         kind: file.kind,
         inline: true,
       });
       showDiffCount(anchor, file.diff);
       code.replaceWith(anchor);
+      if (file.kind === "video") {
+        maybeEmbedInlineVideo(anchor, projectId, resolvedPath, null);
+      }
     });
   }
 }

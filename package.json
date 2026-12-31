@@ -41,6 +41,7 @@
     "web/",
     "docs/mobile-web.md",
     "docs/subagent-conversations.md",
+    "docs/project-access.md",
     "integrations/vscode-terminal/",
     "integrations/antigravity/",
     "integrations/dots/",
