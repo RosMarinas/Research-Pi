@@ -190,11 +190,6 @@ async function statSignature(path) {
 	}
 }
 
-export function clearCodexGitCache() {
-	workspaceIdentityCache.clear();
-	gitSnapshotCache.clear();
-}
-
 function runGit(cwd, args, timeoutMs = RUN_GIT_TIMEOUT_MS) {
 	return new Promise((resolveRun) => {
 		let settled = false;

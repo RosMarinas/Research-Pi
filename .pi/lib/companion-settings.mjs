@@ -1,15 +1,11 @@
-import { createHash, randomBytes } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
-	readFileSync,
 	realpathSync,
-	renameSync,
-	unlinkSync,
-	writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
+import { readJsonSafeSync as readJsonSafe, writeAtomicSync as writeAtomic } from "./fs-atomic.mjs";
 import { resolveResearchPiPaths } from "./runtime-paths.mjs";
 
 const VALID_MODES = new Set(["full", "read_only", "excluded"]);
@@ -105,22 +101,6 @@ export const DEFAULT_TWIN_SETTINGS = Object.freeze({
 
 function ensureDir(dir) {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
-}
-
-function writeAtomic(filePath, content, mode = 0o600) {
-	ensureDir(dirname(filePath));
-	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	writeFileSync(tmp, content, { mode });
-	renameSync(tmp, filePath);
-}
-
-function readJsonSafe(filePath, fallback) {
-	if (!existsSync(filePath)) return fallback;
-	try {
-		return JSON.parse(readFileSync(filePath, "utf8"));
-	} catch {
-		return fallback;
-	}
 }
 
 function normalizePath(value) {

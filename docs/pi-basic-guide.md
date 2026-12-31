@@ -350,6 +350,10 @@ Leader 和 subagent 可以根据任务自行决定何时检查、检查什么。
 
 普通会话会自动保存到 Research Pi 的集中状态目录，而不是散落在每个科研仓库中。源码开发模式使用 harness 的 `.pi/sessions/`；稳定包使用 `~/.local/state/research-pi/sessions/`。历史检索依据 session header 中的 cwd/Git 根目录区分项目。
 
+会话正文始终保留为可继续追加的 JSONL。新写入的 PNG、JPEG、WebP 和 GIF 图片按实际字节去重。同一台设备、同一个状态目录内，Leader、Analysis 和 Pi 子代理可以复用同一份图片。每次出现的位置、类型和尺寸仍记在各自的会话中。去重过程不会缩放或重新编码图片。
+
+图片保存在状态目录的 `media-blobs/`。恢复或迁移原始会话文件时，请一并保留这个目录。已有内嵌图片仍可读取，启动和升级不会批量重写历史。
+
 | 操作 | 用法 |
 |---|---|
 | 查看当前会话、token 和费用 | `/session` |

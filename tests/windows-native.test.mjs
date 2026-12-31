@@ -5,6 +5,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { nativeInvocation, nativeWindowsMode, probeWindowsPowerShell, psLiteral, POWERSHELL_PREAMBLE } from '../.pi/lib/windows-native.mjs';
+import { resolveSystemRuntimePolicy } from '../.pi/lib/security-policy.mjs';
+
+test('Windows runtime discovery resolves executable and npm package directories', async t => {
+ const root = mkdtempSync(join(tmpdir(), 'pi-runtime-roots-'));
+ t.after(() => rmSync(root, {recursive:true, force:true}));
+ const scope = join(root, 'node_modules', '@openai');
+ const pkg = join(scope, 'codex');
+ mkdirSync(join(pkg, 'bin'), {recursive:true});
+ writeFileSync(join(pkg, 'package.json'), '{}');
+ writeFileSync(join(pkg, 'bin', 'codex.js'), '');
+ const shim = join(root, 'codex.cmd');
+ writeFileSync(shim, 'node.exe "%dp0%/node_modules/@openai/codex/bin/codex.js" %*');
+ const policy = await resolveSystemRuntimePolicy({
+  platform: 'win32', environment: {}, homeDirectory: root,
+  execFile: async (_command, [name]) => ({stdout: name === 'codex' ? shim : ''}),
+ });
+ assert.ok(policy.readRoots.includes(pkg));
+ assert.ok(policy.readRoots.includes(scope));
+ assert.ok(!policy.readRoots.includes(root));
+});
 
 test('npm Windows shim invokes Node with literal argv, never cmd interpolation', () => {
  const root = mkdtempSync(join(tmpdir(), 'pi-native-shim-'));

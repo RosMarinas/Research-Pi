@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { unlinkSync, watch } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { runFastDreamerTurn, runTwinSynthesis } from "./companion-agent.mjs";
@@ -21,16 +21,7 @@ import {
 	readUntappedEpisodes,
 } from "./companion-twin.mjs";
 import { tryWithOwnerFileLock } from "./owner-file-lock.mjs";
-
-function writeAtomic(filePath, content) {
-	mkdirSync(join(filePath, ".."), { recursive: true, mode: 0o700 });
-	writeFileSync(filePath, content, { mode: 0o600 });
-}
-
-function readJsonSafe(filePath, fallback) {
-	if (!existsSync(filePath)) return fallback;
-	try { return JSON.parse(readFileSync(filePath, "utf8")); } catch { return fallback; }
-}
+import { readJsonSafeSync as readJsonSafe, writeAtomicSync as writeAtomic } from "./fs-atomic.mjs";
 
 function isPidAlive(pid) {
 	if (!Number.isInteger(pid) || pid <= 0) return false;

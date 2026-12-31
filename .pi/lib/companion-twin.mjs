@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
 	appendFileSync,
 	closeSync,
@@ -10,14 +10,12 @@ import {
 	readdirSync,
 	readFileSync,
 	readSync,
-	realpathSync,
-	renameSync,
 	rmSync,
 	statSync,
 	unlinkSync,
-	writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { readJsonSafeSync as readJson, sha256, writeAtomicSync as writeAtomic } from "./fs-atomic.mjs";
 import {
 	computeEffectiveConfidence,
 	countDistinctOrigins,
@@ -187,28 +185,8 @@ const LEGACY_DEBRIS_PATHS = [
 
 // --- Low-level Helpers ---
 
-function sha256(value) {
-	return createHash("sha256").update(String(value ?? "")).digest("hex");
-}
-
 function ensureDir(dir) {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
-}
-
-function writeAtomic(filePath, content, mode = 0o600) {
-	ensureDir(dirname(filePath));
-	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	writeFileSync(tmp, content, { mode });
-	renameSync(tmp, filePath);
-}
-
-function readJson(filePath, fallback) {
-	if (!existsSync(filePath)) return fallback;
-	try {
-		return JSON.parse(readFileSync(filePath, "utf8"));
-	} catch {
-		return fallback;
-	}
 }
 
 function writeJson(filePath, data) {
@@ -335,10 +313,6 @@ export const companionRoot = (paths) => join(paths.memoryDir, "companion");
 export function loadJSON(filePath, fallback) {
 	if (!existsSync(filePath) && fallback !== undefined) return fallback;
 	return JSON.parse(readFileSync(filePath, "utf8"));
-}
-
-export function saveJSON(filePath, data) {
-	writeAtomic(filePath, JSON.stringify(data, null, 2) + "\n", 0o600);
 }
 
 export function extractJsonObject(text) {
@@ -1201,8 +1175,6 @@ export function extractEpisodeDeltaText(sessionFile, fromOffset, maxBytes = 28 *
 	}
 }
 
-export const captureTwinEvent = captureTwinSignal;
-
 export async function evaluateTwinStaleness(root, { eventKind, projectKey, projectName, text = "", hypothesisIds = [], ref } = {}) {
 	if (!existsSync(root)) return [];
 	const matches = findStaleWatchMatches(root, { eventKind, projectKey, projectName, text, hypothesisIds, ref });
@@ -1629,8 +1601,6 @@ export async function recordTwinActionCard(root, input = {}) {
 	});
 }
 
-export const recordTwinBriefing = recordTwinActionCard;
-
 export function listTwinActionCards(root, { status, kind, projectKey, includeResolved = false, limit = 25 } = {}) {
 	ensureDir(root);
 	const rows = readJsonl(join(root, "briefings.jsonl"));
@@ -1645,8 +1615,6 @@ export function listTwinActionCards(root, { status, kind, projectKey, includeRes
 	const cap = Math.max(1, Math.min(100, Number(limit) || 25));
 	return filtered.slice().reverse().slice(0, cap);
 }
-
-export const listTwinBriefings = listTwinActionCards;
 
 export async function resolveTwinActionCard(
 	root,
@@ -1805,7 +1773,7 @@ export function writeSynthesisState(root, patch = {}) {
 	return next;
 }
 
-export function readSchedulerState(root) {
+function readSchedulerState(root) {
 	return readJson(join(root, "scheduler-state.json"), {
 		hostKind: null,
 		pid: null,

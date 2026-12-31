@@ -1,15 +1,11 @@
-import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { sha256 } from "./fs-atomic.mjs";
 import { redactConversationText } from "./sensitive-text.mjs";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const INDEX_SCHEMA_VERSION = "4";
-
-function sha256(val) {
-	return createHash("sha256").update(String(val ?? "")).digest("hex");
-}
 
 // --- Lightweight YAML Frontmatter Parser / Serializer ---
 

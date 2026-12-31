@@ -22,8 +22,8 @@ Pi Core 1.10.0 在 `openai` 和 `openai-codex` 下新增了 `gpt-6.3-astra`。�
 <summary>预览 Web Hub（Windows 需使用 WSL2 分支）</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-zh-dark.png">
-  <img alt="Research Pi Web Hub 分屏展示 Leader 的风电预测对比表和 Analysis 的误差曲线" src="docs/assets/web-hub-zh.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-zh-dark.webp">
+  <img alt="Research Pi Web Hub 分屏展示 Leader 的风电预测对比表和 Analysis 的误差曲线" src="docs/assets/web-hub-zh.webp">
 </picture>
 
 *在 Wind Atlas 演示项目中，Leader 派发预测任务，Analysis 同屏复核结果。图中使用模拟数据。*

@@ -466,7 +466,7 @@ Retired Actors cannot receive new messages, resume or be selected for mission re
 
 `/skill:research-html` creates an offline research document with Chinese prose by default, English technical labels, interactive diagrams, and LaTeX math. It is a bundled skill, with one authoring specification and an on-demand component reference; it does not chain other design skills. Existing Hosts using this checkout can discover it on `/reload` while idle.
 
-The packaged resources include Inter, a renamed Source Han Sans CN derivative, JetBrains Mono, and KaTeX with their licenses. Ordinary builds require only Node. The packer embeds only Chinese font shards used by the source document; maintaining or regenerating those shards is separate from authoring. The result is a standalone HTML file, opened in a browser; there is no additional viewer service or automatic feedback transport.
+The package ships Inter, JetBrains Mono, and shared KaTeX assets with their licenses. Ordinary builds require only Node. Chinese text uses PingFang SC on macOS or Noto Sans CJK SC on Ubuntu. For consistent typography across devices, supply optional Research Han Sans shards through `RESEARCH_PI_FONT_CACHE_DIR` or `~/.cache/research-pi/fonts`. The packer embeds only the available shards needed by the document. The result is a standalone HTML file, opened in a browser; there is no additional viewer service or automatic feedback transport.
 
 When delegating HTML creation, provide the skill path and the required resources within the worker's existing filesystem permissions. Leader skill discovery does not automatically inject the full instructions into every worker.
 

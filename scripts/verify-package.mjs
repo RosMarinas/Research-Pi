@@ -50,8 +50,16 @@ for (const required of [
 	"web/entry.js",
 	"web/workspace.js",
 	"web/live.js",
+	"web/live-attachments.js",
+	"web/live-slash.js",
+	"web/format.js",
 	"web/material.css",
+	"web/composer-dialogs.css",
+	"web/runtime.css",
+	"web/preview-media.css",
 	"web/base.css",
+	"web/server-auth-routes.mjs",
+	"web/server-companion-routes.mjs",
 	"docs/mobile-web.md",
 	".pi/extensions/research-web.ts",
 	".pi/lib/web-launcher.mjs",
@@ -61,6 +69,17 @@ for (const required of [
 	".pi/lib/web-tailscale.mjs",
 	"scripts/prepare-web.mjs",
 	"scripts/prepare-pi.mjs",
+	"scripts/check-syntax.mjs",
+	".pi/extensions/research-runtime-commands.ts",
+	".pi/extensions/research-runtime-sanitize.ts",
+	".pi/lib/session-media-blobs.mjs",
+	"web/acp-activity.mjs",
+	"web/vendor/katex.mjs",
+	"web/vendor/katex.min.css",
+	".pi/lib/fs-atomic.mjs",
+	".pi/lib/runtime-projection.mjs",
+	".pi/lib/research-runtime-mailbox.mjs",
+	".pi/lib/research-runtime-records.mjs",
 	".pi/lib/research-compaction-policy.mjs",
 	".pi/extensions/cache-audit.ts",
 	".pi/lib/cache-audit.mjs",
@@ -122,8 +141,6 @@ for (const required of [
 	".pi/skills/research-html/runtime/fonts/manifest.json",
 	".pi/skills/research-html/runtime/fonts/InterVariable.woff2",
 	".pi/skills/research-html/runtime/fonts/JetBrainsMono-Regular.woff2",
-	".pi/skills/research-html/runtime/fonts/han-400-000.woff2",
-	".pi/skills/research-html/runtime/fonts/han-700-000.woff2",
 	".pi/skills/research-html/runtime/fonts/source-han-sans-OFL.txt",
 	".pi/skills/research-html/runtime/fonts/inter-OFL.txt",
 	".pi/skills/research-html/runtime/fonts/JetBrainsMono-OFL.txt",
@@ -160,4 +177,8 @@ for (const required of [
 ]) {
 	assert.ok(files.includes(required), `npm package is missing ${required}`);
 }
+for (const file of ["web/dist/manifest.json", "web/dist/entry.js", "web/dist/workspace.css"]) {
+	assert.ok(files.includes(file), `Run npm run build:web before packing. Missing ${file}`);
+}
+assert.ok(manifest.size < 6 * 1024 * 1024, `npm tarball exceeded 6 MiB budget: ${manifest.size} bytes`);
 process.stdout.write(`Package manifest verified: ${files.length} files, ${manifest.size} bytes.\n`);

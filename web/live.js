@@ -1,4 +1,4 @@
-import { copyToClipboard } from "./clipboard.js";
+import { shortAge } from "./format.js";
 import { mountResearchCards } from "./research-cards.js";
 import { mountFeedNav } from "./feed-nav.js";
 import { mountWatchTimes } from "./watch-times.js";
@@ -19,12 +19,14 @@ import { releaseImages } from "./image-data.js";
 import { createStreamView } from "./stream-view.js";
 import { composeMessage, hasDraft } from "./drafts.js";
 import { api, bridgeStarting, createHostCommand } from "./api.js";
-import { createCommands, isPaneCommand, webCoreCommands } from "./commands.js";
+import { createCommands, webCoreCommands } from "./commands.js";
 import { createMentionPicker } from "./mention-picker.js";
 import { activityInfo } from "./tool-activity.js";
 import { researchEventRows } from "./research-events.js";
 import { citationText, mathCitation, renderMarkdown } from "./render.js";
-import { stage, imageURL, visionAttachments } from "./attachments.js";
+import { visionAttachments } from "./attachments.js";
+import { createAttachmentController, fileReferences } from "./live-attachments.js";
+import { createSlashController } from "./live-slash.js";
 
 export function mountConversation(
   host,
@@ -1151,18 +1153,6 @@ export function mountConversation(
     completed: "done",
     outcome_unknown: "unknown",
   };
-  function shortAge(iso) {
-    if (!iso) return "";
-    const ms = Date.now() - Date.parse(iso);
-    if (!Number.isFinite(ms) || ms < 0) return "";
-    const sec = Math.floor(ms / 1000);
-    if (sec < 60) return "just now";
-    const min = Math.floor(sec / 60);
-    if (min < 60) return min + "m";
-    const hr = Math.floor(min / 60);
-    if (hr < 24) return hr + "h";
-    return Math.floor(hr / 24) + "d";
-  }
   async function dismissMailbox(payload) {
     if (!project || clearingQueue) return;
     const targetProject = project;
@@ -2150,87 +2140,19 @@ export function mountConversation(
       (!!input.value.trim() || draft().citations?.some(c => c.comment.trim()) || !!draft().files?.length)
     );
   }
-  function drawFiles() {
-    const node = $("#attachments");
-    node.replaceChildren();
-    for (const f of draft().files || []) {
-      const chip = el("span", "attachment");
-      chip.title = f.path;
-      if (f.mime) {
-        const img = el("img");
-        img.src = imageURL(project.id, f.path);
-        img.alt = "";
-        chip.append(img);
-      }
-      chip.append(f.name);
-      const remove = actionIcon(el("button"), "close", "Remove attachment");
-      remove.title = remove.ariaLabel = "Remove " + f.name;
-      remove.onclick = () => {
-        draft().files = draft().files.filter((x) => x.id !== f.id);
-        save();
-        drawFiles();
-        $(".send").disabled = !canSend() || busy;
-      };
-      chip.append(remove);
-      node.append(chip);
-    }
-    if (uploads.get(currentKey)) node.append(el("small", "", "Uploading…"));
-  }
-  async function addFiles(files) {
-    if (!currentKey || input.disabled || !files.length) return;
-    const key = currentKey,
-      target = project.id,
-      d = draft();
-    uploads.set(key, (uploads.get(key) || 0) + 1);
-    drawFiles();
-    $(".send").disabled = true;
-    try {
-      for (const f of files) {
-        const item = await stage(target, f);
-        (d.files ??= []).push(item);
-        save();
-      }
-    } catch (e) {
-      notice(e.message, "error");
-    } finally {
-      uploads.set(key, uploads.get(key) - 1);
-      if (currentKey === key) {
-        drawFiles();
-        $(".send").disabled = busy || !canSend();
-      }
-    }
-  }
-  $("#attach").onclick = () => $("#files").click();
-  $("#files").onchange = (e) => {
-    addFiles([...e.target.files]);
-    e.target.value = "";
-  };
   const box = $(".box");
-  box.ondragover = (e) => {
-    if (e.dataTransfer.types.includes("Files")) {
-      e.preventDefault();
-      box.classList.add("drag");
-    }
-  };
-  box.ondragleave = () => box.classList.remove("drag");
-  box.ondrop = (e) => {
-    box.classList.remove("drag");
-    if (e.dataTransfer.files.length) {
-      e.preventDefault();
-      addFiles([...e.dataTransfer.files]);
-    }
-  };
-  input.onpaste = (e) => {
-    if (e.clipboardData.files.length) {
-      e.preventDefault();
-      addFiles([...e.clipboardData.files]);
-    }
-  };
-  function fileReferences(files) {
-    return files.length
-      ? "\n\nAttachments (project paths)\n" + files.map((f) => f.path).join("\n")
-      : "";
-  }
+  const { drawFiles } = createAttachmentController({
+    $,
+    el,
+    input,
+    box,
+    draft,
+    uploads,
+    getContext: () => ({ currentKey, project, busy }),
+    save,
+    notice,
+    canSend,
+  });
   async function send(deliveryCommand) {
     if (!currentKey || input.disabled || busy || !canSend()) return;
     const key = currentKey,
@@ -2387,264 +2309,43 @@ export function mountConversation(
       send();
     }
   };
-  async function executeSlash(op) {
-    if (!currentKey || busy || input.disabled) return;
-    if (
-      (draft().files?.length || uploads.get(currentKey)) &&
-      !op.fromToolbar &&
-      op.kind !== "conversation-message" && op.action !== "tree"
-    ) {
-      notice("Send or remove attachments before running a command");
-      return;
-    }
-    if (uploads.get(currentKey)) return;
-    if (op.kind === "conversation-message") {
-      if (op.actorId !== actor) throw Error("Actor switched");
-      return send(op);
-    }
-    const turn = epoch,
-      key = currentKey,
-      old = input.value,
-      snapshot = JSON.stringify(draft()),
-      owner = session.sessionId;
-    async function finishSwitch(message, destination) {
-      const source = memory.drafts[key];
-      if (!op.fromToolbar && source?.text === old) {
-        source.text = "";
-        if (!hasDraft(source)) delete memory.drafts[key];
-        save();
-      }
-      if (turn === epoch) {
-        await refresh(turn);
-        if (destination && session?.sessionId !== destination) {
-          const ready = await waitFor(async () => {
-            if (turn !== epoch) return true;
-            await refresh(turn);
-            return session?.sessionId === destination;
-          }, { signal, events:liveEvents, interval:400, timeout:15000 });
-          if (turn !== epoch) return;
-          if (!ready) throw Error("The Host switched sessions. Refresh to reconnect this pane.");
-        }
-        notice(message);
-      }
-    }
-    async function newThroughTerminal() {
-      await command("terminal.command", {command:"/new"});
-      const switched = await waitFor(async () => {
-        if (turn !== epoch) return true;
-        try {
-          const current = await command("state", {view:"actor"});
-          return current?.ready && current.sessionId && current.sessionId !== owner;
-        } catch (error) {
-          if (!bridgeStarting(error)) throw error;
-          return false;
-        }
-      }, {signal, events:liveEvents, interval:400, timeout:30000});
-      if (turn !== epoch) return;
-      if (!switched) throw Error("The Host did not confirm a new session. Check the Pi terminal.");
-      await finishSwitch("New session started");
-    }
-    busy = true;
-    notice("");
-    $(".send").disabled = true;
-    try {
-      {
-        const commandName = op.name || op.action;
-        const arg =
-          op.kind === "semantic-action"
-            ? op.args.trim()
-            : op.command.slice(commandName.length + 1).trim();
-        if (actor !== "leader" && !isPaneCommand(commandName, arg))
-          throw Error("This Actor supports pane controls without arguments; use its model panel to configure the role.");
-        if (!session.webCatalogId && webCoreCommands.some(cmd=>cmd.name===commandName) &&
-            ["settings","login","logout","share","bug","reload","trust","scoped-models","hotkeys","changelog","export","import"].includes(commandName)) {
-          throw Error("Restart this worktree’s Host to use /"+commandName);
-        }
-        if (!session.webCatalogId && commandName === "compact") {
-          await command("terminal.command",{command:op.command});
-          await finishSwitch("Command sent");return;
-        }
-        if (op.source === "skill" || op.source === "prompt") {
-          await command("catalog.command", {command:op.command});
-        } else if (op.source === "extension" && commandName === "runtime" && (!arg || arg === "board")) {
-          notifyShell("runtime");
-        } else if (op.source === "extension" && commandName === "watch") {
-          const selector = arg.replace(/(?:^|\s)--here(?=\s|$)/g, " ").trim();
-          if (selector) {
-            const view = await command("actor.read", {actorId:selector});
-            if (turn !== epoch) return;
-            notifyShell("watch", view.actor.id);
-          } else notifyShell("watch");
-        } else if ((["model", "thinking"].includes(commandName) || (op.source === "extension" && commandName === "models")) && !arg) {
-          await showModels();
-        } else if (commandName === "model") {
-          const list = await command("models");
-          if (turn !== epoch) return;
-          const id = arg;
-          if (!id || turn !== epoch) return;
-          if (owner !== session.sessionId) throw Error("Session changed");
-          const m =
-            list.find((x) => x.provider + "/" + x.id === id) ||
-            list.find((x) => x.id === id);
-          if (!m) throw Error("Model unavailable");
-          await command("model.set", { id: m.id, provider: m.provider });
-        } else if (commandName === "thinking") {
-          const level = arg;
-          if (!level || turn !== epoch) return;
-          if (owner !== session.sessionId) throw Error("Session changed");
-          await command("thinking.set", { level });
-        } else if (commandName === "name") {
-          const result = arg ? await command("session.name", {name:arg}) : null;
-          if (turn === epoch) notice(result?.name || session.name || "Usage: /name <name>");
-        } else if (commandName === "usage" || (commandName === "session" && actor !== "leader")) {
-          if (arg) throw Error("/" + commandName + " takes no arguments");
-          await openUsage();
-        } else if (commandName === "copy") {
-          if (!lastReply) throw Error("No reply to copy");
-          if (!(await copyToClipboard(lastReply))) throw Error("Copy failed");
-          notice("Copied");
-        } else if (commandName === "tree") {
-          if (arg) throw Error("/tree takes no arguments");
-          if (input.value.trim() === "/tree") {
-            input.value = "";
-            input.dispatchEvent(new Event("input"));
-          }
-          await historyUI.open();
-          return;
-        } else if (["login","logout","reload","share","bug","compact"].includes(commandName)) {
-          if (arg && !["login","bug","compact"].includes(commandName)) throw Error("/"+commandName+" takes no arguments");
-          const valid=()=>turn===epoch && owner===session?.sessionId;
-          let params={hint:arg};
-          const {controlDialog}=await import("./session-controls.js");
-          if (["login","logout","share"].includes(commandName)) {
-            let data=await command("session.controls",{name:commandName});
-            if(!valid())return;
-            if(commandName==="login" && arg)data=data.filter(p=>p.id.toLowerCase()===arg.toLowerCase());
-            params=await controlDialog(surface,commandName,data);
-            if(!params || !valid())return;
-          }
-          if(commandName==="logout")notice((await command("session.controls",{name:commandName,change:params})).message);
-          else {
-            const {runSessionWorkflow}=await import("./session-workflow.js");
-            const result=await runSessionWorkflow(surface,command,commandName,params,valid);
-            if(!valid())return;
-            if(commandName==="reload" || commandName==="login")catalogSession=null;
-            notice(result);
-          }
-        } else if (["session","settings","trust","scoped-models","hotkeys","changelog"].includes(commandName)) {
-          if (arg) throw Error("/"+commandName+" takes no arguments");
-          if(commandName==="session" && !session.webCatalogId) {
-            notice([session.name,session.sessionId,session.model?.id].filter(Boolean).join(" · "));
-            return;
-          }
-          const {controlDialog}=await import("./session-controls.js");
-          const params = {name:commandName};
-          const data = await command("session.controls",params);
-          if (turn !== epoch || owner !== session.sessionId) return;
-          const change = await controlDialog(surface,commandName,data);
-          if (change) {
-            if (turn !== epoch || owner !== session.sessionId) throw Error("Session changed");
-            notice((await command("session.controls",{...params,change})).message);
-            if (commandName==="settings") catalogSession=null;
-          }
-        } else if (["export","import"].includes(commandName) && op.source !== "extension") {
-          const {chooseSessionFile,transferSession}=await import("./session-files.js");
-          const selected = await chooseSessionFile(surface,commandName,arg);
-          if (!selected) return;
-          if (turn !== epoch || owner !== session.sessionId) throw Error("Active session changed");
-          const result = await transferSession(project,owner,commandName,selected);
-          if (turn !== epoch) return;
-          if (commandName === "import") {
-            if (result.cancelled) { notice("Import cancelled"); return; }
-            await finishSwitch("Session imported", result.sessionId); return;
-          }
-          notice("Session exported");
-        } else if (["fork","clone","new"].includes(commandName)) {
-          if (arg) throw Error("/" + commandName + " takes no arguments");
-          if (commandName === "new" && !session.treeNavigation) return await newThroughTerminal();
-          const clone = commandName === "clone";
-          let entryId = op.entryId;
-          if (commandName === "fork" && !entryId) {
-            const { selectSession } = await import("./resume.js");
-            const choices = command("session.fork.choices").then(rows => rows.map(row => ({id:row.entryId, name:row.text})));
-            entryId = await selectSession(root, choices, null, {fork:true});
-            if (!entryId) return;
-          }
-          if (turn !== epoch || owner !== session.sessionId) throw Error("Active session changed");
-          const id = crypto.randomUUID();
-          try { await command(commandName === "new" ? "session.new" : "session.fork", {entryId, clone}, id); }
-          catch (error) {
-            // Older Hosts reuse this rejection for several pre-dispatch checks.
-            // Their terminal endpoint independently checks dialogs and drafts.
-            if (commandName === "new" && error.message === "Finish the current dialog or terminal draft first")
-              return await newThroughTerminal();
-            if (error.message !== "Native bridge disconnected") throw error;
-          }
-          let result;
-          const confirmed = await waitFor(async () => {
-            if (turn !== epoch) return true;
-            try { result = await command("session.fork.status", {id}); }
-            catch (error) { if (!bridgeStarting(error)) throw error; }
-            return result && !result.pending;
-          }, {signal, events:liveEvents, interval:400, timeout:30000});
-          if (turn !== epoch) return;
-          if (!confirmed) throw Error("Session change unconfirmed. Refresh before retrying.");
-          if (result.error) throw Error(result.error);
-          if (result.cancelled) { notice("Cancelled"); return; }
-          const targetKey = JSON.stringify([project.id, actor, result.destination]);
-          if (result.editorText && !hasDraft(memory.drafts[targetKey] || {})) {
-            memory.drafts[targetKey] = {text:result.editorText};
-            if (currentKey === targetKey) input.value = result.editorText;
-            save();
-          }
-          await finishSwitch(commandName === "new" ? "New session started" : clone ? "Session cloned" : "Session forked", result.destination);
-          return;
-        } else if (commandName === "resume") {
-          const { selectSession } = await import("./resume.js");
-          const base = "/api/projects/" + project.id;
-          const sessions = api(base + "/sessions");
-          if (turn !== epoch || session.sessionId !== owner) return;
-          const selected = await selectSession(root, sessions, owner, {
-            search: query => api(base + "/sessions", { query }),
-          });
-          if (!selected) return;
-          if (turn !== epoch || session.sessionId !== owner)
-            throw Error("Active session changed");
-          notice("Resuming session…");
-          await api(base + "/resume", {
-            instance: project.instance,
-            sessionId: owner,
-            target: selected,
-          });
-          await finishSwitch("Session resumed", selected);
-          return;
-        } else if (op.source === "extension") {
-          runtimeNoticePending = commandName === "runtime";
-          try {
-            await command("catalog.command", {command:op.command});
-          } catch (error) {
-            runtimeNoticePending = false;
-            throw error;
-          }
-        } else await command("terminal.command", { command: op.command });
-      }
-      if (!op.fromToolbar && turn === epoch && input.value === old && JSON.stringify(draft()) === snapshot) {
-        delete memory.drafts[key];
-        save();
-        input.value = "";
-        showQuote();
-        input.dispatchEvent(new Event("input"));
-      }
-      if (turn === epoch) await refresh(turn);
-    } catch (e) {
-      if (turn === epoch) notice(e.message, "error");
-    } finally {
-      if (turn === epoch) {
-        busy = false;
-        $(".send").disabled = input.disabled || !canSend();
-      }
-    }
-  }
+  const { executeSlash, showModels, openUsage } = createSlashController({
+    $,
+    root,
+    surface,
+    signal,
+    input,
+    liveEvents,
+    memory,
+    uploads,
+    draft,
+    save,
+    notice,
+    canSend,
+    showQuote,
+    command,
+    refresh,
+    send,
+    notifyShell,
+    getHistoryUI: () => historyUI,
+    state: {
+      get currentKey() { return currentKey; },
+      get busy() { return busy; },
+      set busy(v) { busy = v; },
+      get actor() { return actor; },
+      get actorInfo() { return actorInfo; },
+      get actorUsage() { return actorUsage; },
+      get nativeHistoryQuery() { return nativeHistoryQuery; },
+      get epoch() { return epoch; },
+      get session() { return session; },
+      get project() { return project; },
+      get lastReply() { return lastReply; },
+      get catalogSession() { return catalogSession; },
+      set catalogSession(v) { catalogSession = v; },
+      get runtimeNoticePending() { return runtimeNoticePending; },
+      set runtimeNoticePending(v) { runtimeNoticePending = v; },
+    },
+  });
   commandUI = createCommands({
     surface,
     signal,
@@ -2662,37 +2363,7 @@ export function mountConversation(
     api,
     commandPicker: $("#picker"),
   });
-  async function showModels(focusWindow = false) {
-    if (!session) return;
-    const turn = epoch,
-      owner = session.sessionId;
-    const { openModelPanel } = await import("./models-panel.js");
-    await openModelPanel({
-      root,
-      project,
-      session,
-      role: actor === "leader" ? "leader" : actorInfo?.role || "general",
-      hostEvents: liveEvents,
-      focusWindow,
-      api,
-      command,
-      valid: () => turn === epoch && owner === session?.sessionId,
-      refresh: () => refresh(turn),
-    }).catch((e) => notice(e.message, "error"));
-  }
   model.onclick = () => showModels();
-  const openUsage = async () => {
-    if (!session) return;
-    const { showUsage } = await import("./usage.js");
-    return showUsage(
-      root,
-      session,
-      actor,
-      () => showModels(true),
-      actorUsage,
-      nativeHistoryQuery ? () => api("/api/projects/" + project.id + "/usage?" + nativeHistoryQuery) : null,
-    );
-  };
   $("#context").onclick = openUsage;
   const flushDraft = () => {
     if (draftTimer) save();

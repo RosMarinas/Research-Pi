@@ -1,4 +1,4 @@
-import { leaderDelegationSystemPrompt, researchRolePrompt } from "../lib/research-prompts.mjs";
+import { leaderDelegationSystemPrompt } from "../lib/research-prompts.mjs";
 import { createCodemodeExtension, getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { basename, join } from "node:path";
@@ -16,8 +16,6 @@ import {
 import {
 	getGitSnapshot,
 	HARNESS_ROOT,
-	readCodexJob,
-	supersedePendingCodexRequests,
 } from "../lib/codex-jobs.mjs";
 import {
 	readSiblingBranchSummaries,
@@ -36,9 +34,7 @@ import {
 	readRecentExperiments,
 	renderProjectView,
 } from "../lib/project-view.mjs";
-import { readResearchCompactionConfig, researchCompactionThresholds } from "../lib/research-compaction-policy.mjs";
 import {
-	getSubagentRuntimeAdapter,
 	notifyLeaderAttachmentChanged,
 	registerRuntimeUiAdapter,
 } from "../lib/research-runtime-adapters.mjs";
@@ -55,23 +51,20 @@ import { webTree } from "../lib/web-tree.mjs";
 import { createRuntimeMailboxWatcher } from "../lib/runtime-mailbox-watch.mjs";
 import { deriveLeaderAttachmentReason, planLeaderMailboxBatch } from "../lib/runtime-mailbox-delivery.mjs";
 import { projectResearchContextMessages } from "../lib/research-context.mjs";
-import { retireRuntimeSubagent, deliverSubagentMessage, drainSubagentMailbox } from "../lib/runtime-subagents.mjs";
+import { deliverSubagentMessage, drainSubagentMailbox } from "../lib/runtime-subagents.mjs";
 import {
 	DEFAULT_WORKSTREAM_ID,
-	WORKSTREAM_ENTRY_KIND,
-	messageWorkstreamId,
+	WORKSTREAM_CONTEXT_KIND,
 	normalizeWorkstreamId,
 	resolveSessionWorkstream,
 } from "../lib/research-workstreams.mjs";
 import { openSubagentWatch } from "../lib/subagent-watch-ui.mjs";
 import {
-	runtimeActorRetired,
 	RESEARCH_LEADER_ACTOR_ID,
 	RUNTIME_EVENT_ENTRY_KIND,
 	RUNTIME_MESSAGE_KIND,
 	RUNTIME_SESSION_POLICY_ENTRY_KIND,
 	RuntimeAttachmentChangedError,
-	USER_ACTOR_ID,
 	analysisSessionActorId,
 	appendRuntimeEvent,
 	appendRuntimeEventAtRevision,
@@ -79,36 +72,60 @@ import {
 	commitWorkstreamMemory,
 	createRuntimeMessage,
 	consumeRuntimeMessagesForAttachment,
-	clearRuntimeMailbox,
 	detachRuntimeActor,
 	ensureRuntimeActor,
 	excerptRuntimeBlock,
 	initializeResearchRuntime,
-	listResearchBranches,
 	resolveResearchRuntime,
 	isRespondableRuntimeAsk,
 	isRuntimeActorAttached,
 	pendingRuntimeMessages,
 	readRuntimeSnapshot,
-	reconcileStaleRuntimeMailbox,
 	recordRuntimeHandoff,
-	requestRuntimeSessionRotation,
-	requestRuntimeSessionInheritance,
 	resolveRuntimeActor,
 	runtimeActorBackend,
 	runtimeActorAttachment,
-	runtimeActorTarget,
 	runtimeSessionInheritancePolicy,
 	runtimeSessionProjectContext,
 	settleRuntimeActorActivation,
-	settleRuntimeMessage,
 	settleRuntimeMessages,
 	settleRuntimeSessionRotation,
 	settleRuntimeSessionInheritance,
 	startRuntimeActorActivation,
 	unconsumedRuntimeMessages,
-	upsertRuntimeWorkstream,
 } from "../lib/research-runtime.mjs";
+
+import {
+	analysisSessionToolBlockReason,
+	codexRuntimeMessageMarkdown,
+	codexRuntimeMessagePreview,
+	compact,
+	formatRuntimeStatus,
+	handoffKind,
+	latestAssistantText,
+	projectViewToolMutates,
+	reconcileStaleSubagentMailbox,
+	runtimeActorSummary,
+	runtimeHealth,
+	sanitizeRuntimeContextMessages,
+	sessionRoleContext,
+} from "./research-runtime-sanitize.ts";
+export {
+	actorLines,
+	analysisSessionToolBlockReason,
+	codexRuntimeMessageMarkdown,
+	codexRuntimeMessagePreview,
+	formatRuntimeHealth,
+	formatRuntimeStatus,
+	projectViewToolMutates,
+	reconcileStaleCodexMailbox,
+	reconcileStaleSubagentMailbox,
+	runtimeActorSummary,
+	runtimeHealth,
+	runtimeRotationReadiness,
+	sanitizeRuntimeContextMessages,
+} from "./research-runtime-sanitize.ts";
+import { registerResearchRuntimeCommands } from "./research-runtime-commands.ts";
 
 type RuntimeContext = Awaited<ReturnType<typeof initializeResearchRuntime>>;
 type RuntimeMessage = ReturnType<typeof pendingRuntimeMessages>[number];
@@ -134,13 +151,8 @@ class RuntimeLeaderBusyError extends Error {
 	}
 }
 
-const MESSAGE_TYPES = new Set(["ask", "reply", "notify", "result"]);
 const ACTIVE_ACTION_STATUSES = new Set(["starting", "running", "cancelling"]);
-const RECOVERABLE_ACTION_STATUSES = new Set([...ACTIVE_ACTION_STATUSES, "input_required"]);
-const CODEX_TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
-const TERMINAL_ASK_ACTION_STATES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
 const RUNTIME_DOCK_KEY = "research_runtime_dock";
-const WORKSTREAM_CONTEXT_KIND = "research-workstream-context";
 const RUNTIME_MAILBOX_WATCH_INTERVAL_MS = 250;
 const DEFAULT_POST_SETTLE_WAKE_DEBOUNCE_MS = 1200;
 
@@ -165,651 +177,6 @@ const UI_DENSITY = process.env.RESEARCH_PI_UI_DENSITY === "compact" ? "compact" 
 const UI_RUNTIME_STRIP = ["auto", "always", "off"].includes(process.env.RESEARCH_PI_UI_RUNTIME_STRIP ?? "")
 	? process.env.RESEARCH_PI_UI_RUNTIME_STRIP as "auto" | "always" | "off"
 	: "auto";
-const ANALYSIS_SAFE_TOOLS = new Set([
-	"codemode",
-	"bash",
-	"read",
-	"grep",
-	"find",
-	"ls",
-	"research_memory_search",
-	"research_memory_read",
-	"ask_research_twin",
-	"twin_signal",
-	"twin_search",
-	"research_branch_history",
-	"web_search",
-	"host_capability",
-	"analysis_send_to_leader",
-]);
-const ANALYSIS_SUBAGENT_READ_ACTIONS = new Set(["status", "result", "missions", "messages"]);
-const PROJECT_VIEW_MUTATING_TOOLS = new Set([
-	"bash",
-	"edit",
-	"write",
-	"record_experiment",
-	"record_research_transition",
-	"amend_project_state",
-	"research_checkpoint",
-	"import_research_evidence",
-]);
-const PROJECT_VIEW_READ_ONLY_SUBAGENT_ACTIONS = new Set(["status", "result", "missions", "messages"]);
-
-export function projectViewToolMutates(
-	toolName: string,
-	input: Record<string, unknown> = {},
-): boolean {
-	if (toolName === "subagent") {
-		return !PROJECT_VIEW_READ_ONLY_SUBAGENT_ACTIONS.has(String(input.action ?? ""));
-	}
-	return PROJECT_VIEW_MUTATING_TOOLS.has(toolName);
-}
-
-export function analysisSessionToolBlockReason(
-	policy: SessionInheritancePolicy,
-	toolName: string,
-	input: Record<string, unknown> = {},
-): string | null {
-	if (policy !== "analysis") return null;
-	if (ANALYSIS_SAFE_TOOLS.has(toolName)) return null;
-	if (toolName === "subagent" && ANALYSIS_SUBAGENT_READ_ACTIONS.has(String(input.action ?? ""))) return null;
-	if (toolName === "watch_run" && String(input.action ?? "") === "list") return null;
-	return `Analysis Session cannot use ${toolName}: it may inspect local/remote evidence, including OS-sandboxed read-only project shell commands, but cannot modify code, run experiments, steer workers, or update Project State. Use analysis_send_to_leader, or /runtime promote <reason> to become the Leader Session.`;
-}
-
-function buildLiveJobResolver(
-	runtime: RuntimeContext,
-	dependencies: {
-		readJob?: typeof readCodexJob;
-		supersedeRequests?: typeof supersedePendingCodexRequests;
-		getAdapter?: typeof getSubagentRuntimeAdapter;
-	} = {},
-) {
-	const readJob = dependencies.readJob ?? readCodexJob;
-	const supersedeRequests = dependencies.supersedeRequests ?? supersedePendingCodexRequests;
-	const getAdapter = dependencies.getAdapter ?? getSubagentRuntimeAdapter;
-	return async ({ backend, jobId }: { backend: string | null; jobId: string; message: RuntimeMessage }) => {
-		if (!jobId) return { checked: false as const };
-		if (backend === "codex") {
-			let job;
-			try {
-				job = await readJob(jobId, {
-					expectedProjectKey: runtime.projectKey,
-					expectedResearchBranchId: runtime.branchId,
-					expectedLeaderActorId: RESEARCH_LEADER_ACTOR_ID,
-				});
-			} catch {
-				// Missing, damaged, legacy, or cross-project jobs need explicit user review.
-				return { checked: false as const };
-			}
-			if (CODEX_TERMINAL_STATUSES.has(job.status)) {
-				await supersedeRequests(job.id, { terminalStatus: job.status }).catch(() => undefined);
-			}
-			return {
-				checked: true as const,
-				job,
-				reason: CODEX_TERMINAL_STATUSES.has(job.status) ? "job_terminal" : undefined,
-			};
-		}
-		if (backend === "pi" || backend === "antigravity") {
-			const adapter = getAdapter(backend);
-			if (!adapter || typeof adapter.status !== "function") return { checked: false as const };
-			try {
-				const job = await adapter.status({ jobId });
-				if (!job) return { checked: true as const, live: false as const, reason: "session_closed" };
-				if (job.retired || job.residency === "retired") {
-					return { checked: true as const, live: false as const, reason: "actor_retired" };
-				}
-				return {
-					checked: true as const,
-					job,
-					reason: job.status !== "input_required"
-						? (CODEX_TERMINAL_STATUSES.has(job.status) ? "job_terminal" : "request_gone")
-						: undefined,
-				};
-			} catch (error) {
-				const text = error instanceof Error ? error.message : String(error);
-				if (/Unknown subagent job/i.test(text)) {
-					return { checked: true as const, live: false as const, reason: "session_closed" };
-				}
-				return { checked: false as const };
-			}
-		}
-		return { checked: false as const };
-	};
-}
-
-export async function reconcileStaleSubagentMailbox(
-	runtime: RuntimeContext,
-	snapshot: RuntimeSnapshot,
-	dependencies: {
-		readJob?: typeof readCodexJob;
-		supersedeRequests?: typeof supersedePendingCodexRequests;
-		getAdapter?: typeof getSubagentRuntimeAdapter;
-		forSessionId?: string;
-		forAttachmentEpoch?: string;
-	} = {},
-): Promise<RuntimeSnapshot> {
-	const result = await reconcileStaleRuntimeMailbox(runtime, snapshot, {
-		to: RESEARCH_LEADER_ACTOR_ID,
-		forSessionId: dependencies.forSessionId,
-		forAttachmentEpoch: dependencies.forAttachmentEpoch,
-		resolveLiveJob: buildLiveJobResolver(runtime, dependencies),
-	});
-	return result.snapshot;
-}
-
-export const reconcileStaleCodexMailbox = reconcileStaleSubagentMailbox;
-
-const STALE_ACTION_LINE_GLOBAL_RE = /^[ \t]*(?:Required action:|Then call subagent with action=respond|After configuration, send only a confirmation with subagent action=respond)[^\n]*$/gim;
-const STALE_ACTION_LINE_SINGLE_RE = /^[ \t]*(?:Required action:|Then call subagent with action=respond|After configuration, send only a confirmation with subagent action=respond)[^\n]*$/im;
-const DIGEST_SECTION_RE = /^(\d+\. \[([^\n\]]+)\] [^\n]+\n)((?:   [^\n]*(?:\n|$)|\n)*)/gm;
-const DIGEST_IMPERATIVE_FOOTER = "No acknowledgement is required for results or notifications. Follow the exact required action on each open request or reconciliation card above.";
-
-function staleAskReasonLabel(
-	runtimeMessage: RuntimeMessage | undefined,
-	actorById: Map<string, RuntimeSnapshot["actors"][number]>,
-	actionById: Map<string, RuntimeSnapshot["actions"][number]>,
-	latestActionByJobId: Map<string, RuntimeSnapshot["actions"][number]>,
-	fallbackFrom?: string,
-	fallbackJobId?: string,
-): string | null {
-	const tags: string[] = [];
-	if (runtimeMessage?.status === "superseded") {
-		tags.push("SUPERSEDED");
-	}
-	const from = String(runtimeMessage?.from ?? fallbackFrom ?? "").trim();
-	if (from && actorById.get(from)?.retiredAt) {
-		tags.push("ACTOR RETIRED");
-	}
-	const actionId = String(runtimeMessage?.metadata?.actionId ?? "").trim();
-	const relatesTo = String(runtimeMessage?.relatesTo ?? "").trim();
-	const jobId = String(runtimeMessage?.metadata?.jobId ?? fallbackJobId ?? "").trim();
-	const matchedAction = (actionId ? actionById.get(actionId) : undefined)
-		?? (relatesTo ? actionById.get(relatesTo) : undefined)
-		?? (jobId ? (latestActionByJobId.get(jobId) ?? actionById.get(`action:${jobId}`)) : undefined);
-	if (matchedAction && TERMINAL_ASK_ACTION_STATES.has(matchedAction.status)) {
-		tags.push("JOB TERMINAL");
-	}
-	if (!tags.length) return null;
-	return [...new Set(tags)].join(" / ");
-}
-
-function neutralizeSingleAskContent(text: string, reasonLabel: string): string {
-	const stripped = text
-		.replace(STALE_ACTION_LINE_GLOBAL_RE, "")
-		.replace(/\n{3,}/g, "\n\n")
-		.trim();
-	return `[EXPIRED / ${reasonLabel} — DO NOT RESPOND]\n${stripped}\n[Notice: This request is no longer active (${reasonLabel}). Do NOT call subagent action=respond.]`;
-}
-
-function neutralizeDigestContent(
-	text: string,
-	messageIds: string[],
-	staleReasonById: Map<string, string>,
-	hasRemainingLiveAskOrReconcile: boolean,
-): string {
-	let sectionIdx = 0;
-	let matchedAnySection = false;
-	let updated = text.replace(DIGEST_SECTION_RE, (full, headerLine: string, tags: string, body: string) => {
-		matchedAnySection = true;
-		const idx = sectionIdx;
-		sectionIdx += 1;
-		const idMatch = tags.match(/(?:^| \| )msg=([^|\s]+)/);
-		const msgId = idMatch?.[1] ?? messageIds[idx] ?? "";
-		const reasonLabel = staleReasonById.get(msgId);
-		if (!reasonLabel) return full;
-		const trimmedHeader = headerLine.replace(/\n$/, "");
-		const cleanedBodyLines = body
-			.split("\n")
-			.filter((line) => !STALE_ACTION_LINE_SINGLE_RE.test(line.replace(/^   /, "")));
-		while (cleanedBodyLines.length && cleanedBodyLines[cleanedBodyLines.length - 1] === "") {
-			cleanedBodyLines.pop();
-		}
-		cleanedBodyLines.push(`   [EXPIRED / ${reasonLabel} — DO NOT RESPOND: Do not call subagent action=respond.]`);
-		return `${trimmedHeader} [EXPIRED / ${reasonLabel} — DO NOT RESPOND]\n${cleanedBodyLines.join("\n")}\n`;
-	});
-	if (!matchedAnySection) {
-		const reasons = [...new Set(staleReasonById.values())].join(" / ");
-		return neutralizeSingleAskContent(text, reasons || "SUPERSEDED");
-	}
-	if (!hasRemainingLiveAskOrReconcile) {
-		updated = updated.replace(
-			DIGEST_IMPERATIVE_FOOTER,
-			"All requests in this historical digest are expired/superseded — do not respond to them.",
-		);
-	} else {
-		updated = updated.replace(
-			DIGEST_IMPERATIVE_FOOTER,
-			"No acknowledgement is required for results or notifications. Follow the exact required action only on active (non-expired) requests or reconciliation cards above.",
-		);
-	}
-	return updated;
-}
-
-function mapCustomMessageText(message: any, transform: (text: string) => string): any {
-	if (typeof message.content === "string") {
-		const next = transform(message.content);
-		return next === message.content ? message : { ...message, content: next };
-	}
-	if (Array.isArray(message.content)) {
-		let changed = false;
-		const nextContent = message.content.map((part: any) => {
-			if (part?.type !== "text" || typeof part.text !== "string") return part;
-			const nextText = transform(part.text);
-			if (nextText === part.text) return part;
-			changed = true;
-			return { ...part, text: nextText };
-		});
-		return changed ? { ...message, content: nextContent } : message;
-	}
-	return message;
-}
-
-export function sanitizeRuntimeContextMessages(
-	messages: any[],
-	snapshot: RuntimeSnapshot,
-	suppliedMessagesById?: Map<string, RuntimeMessage>,
-): any[] {
-	let runtimeMessagesById = suppliedMessagesById;
-	if (!runtimeMessagesById) {
-		const neededIds = new Set<string>();
-		for (const message of messages) {
-			if (message?.role !== "custom" || message.customType !== RUNTIME_MESSAGE_KIND) continue;
-			if (message.details?.messageId) neededIds.add(String(message.details.messageId));
-			if (Array.isArray(message.details?.messageIds)) {
-				for (const id of message.details.messageIds) if (id) neededIds.add(String(id));
-			}
-		}
-		if (!neededIds.size) return messages;
-		runtimeMessagesById = new Map<string, RuntimeMessage>();
-		for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
-			const candidate = snapshot.messages[index];
-			if (neededIds.has(candidate.id)) {
-				runtimeMessagesById.set(candidate.id, candidate);
-				if (runtimeMessagesById.size === neededIds.size) break;
-			}
-		}
-	}
-
-	let actorById: Map<string, RuntimeSnapshot["actors"][number]> | null = null;
-	let actionById: Map<string, RuntimeSnapshot["actions"][number]> | null = null;
-	let latestActionByJobId: Map<string, RuntimeSnapshot["actions"][number]> | null = null;
-	const ensureIndexes = () => {
-		if (!actorById) {
-			actorById = new Map((snapshot.actors ?? []).map((actor) => [actor.id, actor]));
-			actionById = new Map();
-			latestActionByJobId = new Map();
-			for (const action of snapshot.actions ?? []) {
-				if (!action?.id) continue;
-				actionById.set(action.id, action);
-				const externalId = String(action.externalId ?? "").trim();
-				if (externalId) latestActionByJobId.set(externalId, action);
-			}
-		}
-	};
-
-	let changed = false;
-	const nextMessages = messages.map((message) => {
-		if (message?.role !== "custom" || message.customType !== RUNTIME_MESSAGE_KIND) return message;
-		const details = message.details ?? {};
-		if (Array.isArray(details.messageIds) && details.messageIds.length > 0) {
-			const messageIds = details.messageIds.map(String).filter(Boolean);
-			const staleReasonById = new Map<string, string>();
-			let hasRemainingLiveAskOrReconcile = false;
-			for (const msgId of messageIds) {
-				const rm = runtimeMessagesById!.get(msgId);
-				if (!rm) continue;
-				if (rm.type === "ask") {
-					ensureIndexes();
-					const reason = staleAskReasonLabel(rm, actorById!, actionById!, latestActionByJobId!);
-					if (reason) staleReasonById.set(msgId, reason);
-					else if (rm.status !== "consumed") hasRemainingLiveAskOrReconcile = true;
-				} else if (rm.metadata?.status === "outcome_unknown") {
-					ensureIndexes();
-					const jobId = String(rm.metadata?.jobId ?? "").trim();
-					const matchedAction = jobId ? (latestActionByJobId!.get(jobId) ?? actionById!.get(`action:${jobId}`)) : undefined;
-					if (!matchedAction || matchedAction.status === "outcome_unknown") {
-						hasRemainingLiveAskOrReconcile = true;
-					}
-				}
-			}
-			if (!staleReasonById.size) return message;
-			const updated = mapCustomMessageText(message, (text) =>
-				neutralizeDigestContent(text, messageIds, staleReasonById, hasRemainingLiveAskOrReconcile),
-			);
-			if (updated !== message) changed = true;
-			return updated;
-		}
-		if (details.messageId) {
-			const msgId = String(details.messageId);
-			const rm = runtimeMessagesById!.get(msgId);
-			const isAsk = rm ? rm.type === "ask" : details.type === "ask";
-			if (!isAsk) return message;
-			ensureIndexes();
-			const reason = staleAskReasonLabel(
-				rm,
-				actorById!,
-				actionById!,
-				latestActionByJobId!,
-				details.from ? String(details.from) : undefined,
-				details.jobId ? String(details.jobId) : undefined,
-			);
-			if (!reason) return message;
-			const updated = mapCustomMessageText(message, (text) => neutralizeSingleAskContent(text, reason));
-			if (updated !== message) changed = true;
-			return updated;
-		}
-		return message;
-	});
-	return changed ? nextMessages : messages;
-}
-
-function sessionRoleContext(role: "analysis" | "leader", content: string): string {
-	const rolePrompt = researchRolePrompt(role);
-	return [`# Session role: ${role === "analysis" ? "Analysis" : "Leader"} Session`, rolePrompt, content]
-		.filter(Boolean)
-		.join("\n\n");
-}
-
-function compact(text: string, limit = 160): string {
-	const value = String(text ?? "").replace(/\s+/g, " ").trim();
-	return value.length <= limit ? value : `${value.slice(0, limit - 3)}...`;
-}
-
-function formatWorkstreamContextMessage(
-	workstreamId: string,
-	memory: {
-		goal?: string;
-		nextStep?: string;
-		openQuestions?: string[];
-		nextExperiment?: {
-			question?: string;
-			intervention?: string;
-			distinguishingOutcomes?: string[];
-			validityChecks?: string[];
-		} | null;
-		summary?: string;
-	},
-): string {
-	const lines = [`[Research Workstream: ${workstreamId}]`];
-	if (memory.goal) lines.push(`Goal: ${memory.goal}`);
-	if (memory.nextStep) lines.push(`Next step: ${memory.nextStep}`);
-	if (memory.summary) lines.push(`Summary: ${memory.summary}`);
-	if (memory.openQuestions?.length) {
-		lines.push("Open questions:");
-		for (const question of memory.openQuestions) lines.push(`- ${question}`);
-	}
-	if (memory.nextExperiment) {
-		const exp = memory.nextExperiment;
-		const parts = [
-			exp.question ? `question=${exp.question}` : "",
-			exp.intervention ? `intervention=${exp.intervention}` : "",
-			exp.distinguishingOutcomes?.length ? `outcomes=${exp.distinguishingOutcomes.join(" | ")}` : "",
-			exp.validityChecks?.length ? `checks=${exp.validityChecks.join(" | ")}` : "",
-		].filter(Boolean);
-		if (parts.length) lines.push(`Next experiment: ${parts.join("; ")}`);
-	}
-	if (
-		!memory.goal
-		&& !memory.nextStep
-		&& !memory.summary
-		&& !memory.openQuestions?.length
-		&& !memory.nextExperiment
-	) {
-		lines.push(
-			workstreamId === DEFAULT_WORKSTREAM_ID
-				? "Note: Active workstream is the default branch track (no goal recorded yet)."
-				: "Note: Active workstream initialized with no stored memory or goal yet.",
-		);
-	}
-	return lines.join("\n");
-}
-
-function latestAssistantText(messages: any[]): string {
-	for (const message of [...(messages ?? [])].reverse()) {
-		if (message?.role !== "assistant") continue;
-		const content = typeof message.content === "string"
-			? message.content
-			: Array.isArray(message.content)
-				? message.content.filter((part: any) => part?.type === "text").map((part: any) => part.text).join("\n")
-				: "";
-		if (content.trim()) return content.trim();
-	}
-	return "";
-}
-
-function handoffKind(toolNames: Set<string>): string {
-	if (toolNames.has("record_research_transition")) return "research-route-change";
-	if (toolNames.has("record_experiment")) return "research-evidence";
-	if (toolNames.has("subagent")) return "delegated-project-work";
-	return "leader-project-task";
-}
-
-function runtimeDisplayBody(content: string): string {
-	const lines = String(content ?? "").replace(/\r\n/g, "\n").split("\n");
-	if (/^\[Research Runtime\b/.test(lines[0] ?? "")) lines.shift();
-	return lines.join("\n").trim();
-}
-
-export function codexRuntimeMessagePreview(content: string, limit = 360): string {
-	const body = runtimeDisplayBody(content);
-	const summary = body.match(/(?:^|\n)(?:Result|Summary|Question):\s*([^\n]+)/)?.[1]
-		?? body.match(/(?:^|\n)Outcome:\s*([^\n]+)/)?.[1]
-		?? body;
-	return compact(summary, limit);
-}
-
-export function codexRuntimeMessageMarkdown(content: string): string {
-	const body = runtimeDisplayBody(content);
-	if (/^RUNTIME (?:RESULT|REQUEST|RECONCILIATION|STATUS|MESSAGE)/.test(body)) {
-		return body
-			.replace(/^(RUNTIME (?:RESULT|REQUEST|RECONCILIATION|STATUS|MESSAGE))$/m, "## $1")
-			.replace(/^(Decision evidence|Material uncertainty|Remaining work|Options|Write scope|Known external runs|Content):\s*$/gm, "### $1")
-			.replace(/^((?:Required|Next) action: .+)$/gm, "> $1")
-			.replace(/^(To read (?:one|the complete)[^\n]+)$/gm, "> $1")
-			.trim();
-	}
-	const summaryIndex = body.search(/(?:^|\n)Summary:/);
-	const relevant = summaryIndex >= 0 ? body.slice(summaryIndex + (body[summaryIndex] === "\n" ? 1 : 0)) : body;
-	return relevant
-		.replace(/^Summary:\s*/m, "## Summary\n\n")
-		.replace(/^(Evidence|Actions taken|Changed files|Checks|External effects|Uncertainties):\s*$/gm, "## $1")
-		.replace(/^Recommended next step:\s*/m, "## Recommended next step\n\n")
-		.replace(/^Error:\s*/m, "## Error\n\n")
-		.replace(/^(Use subagent[^\n]*)$/gm, "> $1")
-		.trim();
-}
-
-function splitTargetAndBody(input: string): { target: string; body: string } {
-	const match = input.trim().match(/^(@[^\s]+)\s+([\s\S]+)$/);
-	if (!match) throw new Error("Expected @actor followed by a message");
-	return { target: match[1], body: match[2].trim() };
-}
-
-function latestActionsByActor(snapshot: RuntimeSnapshot) {
-	const latest = new Map<string, RuntimeSnapshot["actions"][number]>();
-	for (const action of snapshot.actions) latest.set(action.actorId, action);
-	return latest;
-}
-
-export function runtimeActorSummary(snapshot: RuntimeSnapshot) {
-	const latest = latestActionsByActor(snapshot);
-	let active = 0;
-	let waiting = 0;
-	for (const actor of snapshot.actors) {
-		if (runtimeActorRetired(actor)) continue;
-		const status = latest.get(actor.id)?.status;
-		if (status === "input_required") waiting += 1;
-		else if (ACTIVE_ACTION_STATUSES.has(status)) active += 1;
-	}
-	return { active, waiting, registered: snapshot.actors.filter((actor) => !runtimeActorRetired(actor)).length };
-}
-
-export function runtimeRotationReadiness(snapshot: RuntimeSnapshot) {
-	const blockers: string[] = [];
-	const revision = snapshot.revision ?? 0;
-	const stateRevision = snapshot.projectState?.revision ?? 0;
-	const unknown = snapshot.actions.filter((action) => action.status === "outcome_unknown");
-	const untrackedActive = snapshot.actions.filter((action) =>
-		RECOVERABLE_ACTION_STATUSES.has(action.status) && !action.externalId,
-	);
-	if (!snapshot.projectState) blockers.push("no structured Project State is available");
-	else if (revision > stateRevision) blockers.push(`${revision - stateRevision} Project revision(s) have not reached structured state`);
-	if (unknown.length) blockers.push(`${unknown.length} executor outcome(s) are unknown`);
-	if (untrackedActive.length) blockers.push(`${untrackedActive.length} active Action(s) have no recoverable external identity`);
-	return {
-		ready: blockers.length === 0,
-		blockers,
-		projectRevision: revision,
-		stateRevision,
-		activeActionIds: snapshot.actions
-			.filter((action) => RECOVERABLE_ACTION_STATUSES.has(action.status))
-			.map((action) => action.id),
-		openMessageIds: unconsumedRuntimeMessages(snapshot, { to: RESEARCH_LEADER_ACTOR_ID }).map((message) => message.id),
-	};
-}
-
-export function formatRuntimeStatus(
-	projectKey: string,
-	snapshot: RuntimeSnapshot,
-	inheritancePolicy: SessionInheritancePolicy = "project",
-	workstreamOptions: { activeWorkstreamId?: string; deferredOtherWorkstreamCount?: number } = {},
-): string {
-	const { active, waiting } = runtimeActorSummary(snapshot);
-	const open = unconsumedRuntimeMessages(snapshot).length;
-	const wsId = workstreamOptions.activeWorkstreamId && workstreamOptions.activeWorkstreamId !== DEFAULT_WORKSTREAM_ID
-		? workstreamOptions.activeWorkstreamId
-		: "";
-	const deferredOther = Number(workstreamOptions.deferredOtherWorkstreamCount ?? 0);
-	const states = [
-		wsId ? `ws:${wsId}` : "",
-		active ? `${active} active` : "",
-		waiting ? `${waiting} waiting` : "",
-	].filter(Boolean);
-	if (!states.length) states.push("idle");
-	if (open) states.push(`${open} open`);
-	if (deferredOther > 0) states.push(`${deferredOther} other-ws`);
-	if (inheritancePolicy === "clean") states.push("clean context");
-	if (inheritancePolicy === "analysis") states.push("analysis only");
-	return `Runtime · ${states.join(" · ")}`;
-}
-
-export function runtimeHealth(
-	snapshot: RuntimeSnapshot,
-	usage: ReturnType<ExtensionContext["getContextUsage"]>,
-	branchEntries: any[],
-	inheritancePolicy: SessionInheritancePolicy = "project",
-	model?: { id?: string; provider?: string; contextWindow?: number },
-	compactConfig = readResearchCompactionConfig(),
-) {
-	const thresholds = researchCompactionThresholds(model, compactConfig);
-	const actionSummary = runtimeActorSummary(snapshot);
-	const unknown = snapshot.actions.filter((action) => action.status === "outcome_unknown").length;
-	const compactions = branchEntries.filter((entry) => entry.type === "compaction").length;
-	const memoryLag = Math.max(0, (snapshot.revision ?? 0) - (snapshot.projectState?.revision ?? 0));
-	const tokens = usage?.tokens ?? null;
-	const baseRotation = runtimeRotationReadiness(snapshot);
-	const rotation = inheritancePolicy === "clean"
-		? { ...baseRotation, ready: false, blockers: ["current Session intentionally has clean context; use /runtime inherit before a Project-aware handoff", ...baseRotation.blockers] }
-		: inheritancePolicy === "analysis"
-			? { ...baseRotation, ready: false, blockers: ["current Session is analysis-only; use /runtime promote before a Leader handoff", ...baseRotation.blockers] }
-		: baseRotation;
-	let recommendation = "continue";
-	let reason = "No Runtime recovery issue or context-pressure threshold currently requires intervention.";
-	if (unknown) {
-		recommendation = "reconcile";
-		reason = `${unknown} executor outcome(s) are unknown; inspect external state before further writes.`;
-	} else if (memoryLag > 0) {
-		recommendation = actionSummary.active || actionSummary.waiting ? "continue-then-compact" : "compact";
-		reason = `${memoryLag} Project transition/evidence revision(s) are newer than structured state${actionSummary.active || actionSummary.waiting ? "; let active work settle, then refresh state" : "; compact can refresh state now"}.`;
-	} else if (tokens !== null && tokens >= thresholds.hardTokens) {
-		recommendation = "compact";
-		reason = `Context is at or above the ${thresholds.hardTokens.toLocaleString()} hard research threshold.`;
-	} else if (tokens !== null && tokens >= thresholds.softTokens) {
-		recommendation = rotation.ready && compactions >= 2 && !actionSummary.active && !actionSummary.waiting ? "consider-rotation" : "compact";
-		reason = recommendation === "consider-rotation"
-			? "A structured project state exists, actions are settled, and context pressure is high; a fresh Session may now be cheaper than another long continuation."
-			: "Context is above the soft research threshold; compact before evidence is displaced by overflow.";
-	}
-	return {
-		tokens,
-		contextWindow: usage?.contextWindow ?? null,
-		percent: usage?.percent ?? null,
-		compactions,
-		unknown,
-		memoryLag,
-		memoryStatus: inheritancePolicy === "clean" ? "paused" : snapshot.projectState ? (memoryLag ? "stale" : "current") : "missing",
-		inheritancePolicy,
-		...actionSummary,
-		...rotation,
-		recommendation,
-		reason,
-	};
-}
-
-export function formatRuntimeHealth(health: ReturnType<typeof runtimeHealth>): string {
-	return [
-		`Context: ${health.tokens?.toLocaleString() ?? "unknown"}/${health.contextWindow?.toLocaleString() ?? "unknown"}${health.percent === null ? "" : ` (${health.percent.toFixed(1)}%)`}`,
-		`Session: ${health.compactions} compaction(s)`,
-		`Runtime: ${health.active} active · ${health.waiting} waiting · ${health.unknown} outcome_unknown`,
-		`Project memory: ${health.memoryStatus === "paused" ? "paused for this clean Session" : health.memoryStatus === "missing" ? "missing (no structured Project State)" : health.memoryLag ? `${health.memoryLag} revision(s) pending synthesis` : "current"}`,
-		`Rotation: ${health.ready ? "ready for /runtime rotate" : `blocked (${health.blockers.join("; ")})`}`,
-		`Recommendation: ${health.recommendation}`,
-		health.reason,
-		"Lifecycle remains manual: Research Pi never rotates or reconciles automatically.",
-	].join("\n");
-}
-
-export function actorLines(snapshot: RuntimeSnapshot, activeOnly = true): string {
-	if (!snapshot.actors.length) return "No Runtime Actors are registered for this project.";
-	const latest = latestActionsByActor(snapshot);
-	const summary = runtimeActorSummary(snapshot);
-	const visibleActors = activeOnly
-		? snapshot.actors.filter((actor) => {
-			const status = latest.get(actor.id)?.status;
-			return !runtimeActorRetired(actor) && (status === "input_required" || ACTIVE_ACTION_STATUSES.has(status));
-		})
-		: snapshot.actors;
-	const stateSummary = [
-		summary.active ? `${summary.active} active` : "",
-		summary.waiting ? `${summary.waiting} waiting` : "",
-	].filter(Boolean).join(" · ") || "idle";
-	return [
-		`Project ${snapshot.projectKey} · ${stateSummary} · ${summary.registered} registered`,
-		...(visibleActors.length ? visibleActors.map((actor) => {
-			const attachment = snapshot.attachments.find((candidate) => candidate.actorId === actor.id);
-			const latestAction = latest.get(actor.id);
-			const target = `@${runtimeActorTarget(actor)}`;
-			let state;
-			if (runtimeActorRetired(actor)) state = "retired";
-			else if (actor.kind === "user") state = "present";
-			else if (latestAction?.status === "input_required") state = "waiting for input";
-			else if (ACTIVE_ACTION_STATUSES.has(latestAction?.status)) state = `active (${latestAction.status})`;
-			else if (runtimeActorBackend(actor)) {
-				state = actor.metadata?.backendSessionId || actor.metadata?.threadId
-					? `suspended (${latestAction?.status ?? "resumable"})`
-					: latestAction?.status ?? "registered";
-			} else state = attachment ? `attached ${String(attachment.sessionId).slice(-8)}` : "detached";
-			const backend = runtimeActorBackend(actor);
-			const runner = backend
-				? `${backend} · ${actor.role ?? actor.metadata?.role ?? actor.metadata?.mode ?? "general"} · ${actor.model ?? actor.metadata?.model ?? "inherit"} · thinking ${actor.thinking ?? actor.metadata?.thinking ?? "inherit"}`
-				: actor.kind;
-			return `- ${target} · ${actor.id === RESEARCH_LEADER_ACTOR_ID ? "Leader Session" : actor.label} · ${runner} · ${state}`;
-		}) : ["No active Runtime Actor. Use /actors all to inspect registered and suspended Actors."]),
-	].join("\n");
-}
-
-function inboxLines(snapshot: Awaited<ReturnType<typeof readRuntimeSnapshot>>, includeSettled = false): string {
-	const messages = snapshot.messages
-		.filter((message) => includeSettled || message.status === "queued" || message.status === "delivered")
-		.slice(-30)
-		.reverse();
-	if (!messages.length) return includeSettled ? "The project Runtime mailbox is empty." : "No open Runtime messages.";
-	return messages
-		.map((message) => `${message.status.padEnd(10)} ${message.type.padEnd(7)} ${message.id} · ${message.from} -> ${message.to}\n${compact(message.body, 240)}`)
-		.join("\n\n");
-}
 
 function latestProjectViewReceipt(entries: any[]): ProjectViewReceipt | undefined {
 	let afterCompaction = 0;
@@ -2531,526 +1898,41 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("analysis", {
-		description: "Send a discussion synthesis to the Leader (/analysis send <message>)",
-		handler: async (args, ctx) => {
-			try {
-				const match = args.trim().match(/^send\s+([\s\S]+)$/);
-				if (!match) throw new Error("Usage: /analysis send <message>");
-				const message = await queueAnalysisForLeader(match[1], ctx);
-				ctx.ui.notify(`${message.id} queued for the Leader Session; Project State was not changed.`, "info");
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-			}
-		},
-	});
 
-	pi.registerCommand("runtime", {
-		description: "Open Project Runtime, enter Analysis Session mode, or explicitly hand off the Leader Session",
-		handler: async (args, ctx) => {
-			try {
-				const [mode = "board", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-				if (!["branches", "board", "health", "recommend", "view", "rotate", "takeover", "analysis", "context", "promote", "new", "inherit"].includes(mode)) {
-					throw new Error("Usage: /runtime [branches|board|health|recommend|view|analysis [reason]|context <on|off>|promote <reason>|rotate [reason]|takeover <reason>|new <clean|analysis> [reason]|inherit [reason]]");
-				}
-				if (mode === "branches") {
-					const activeRuntime = await getRuntime(ctx);
-					const branches = await listResearchBranches(activeRuntime);
-					ctx.ui.notify(branches.length ? branches.map(branch => `${branch.branchId === activeRuntime.branchId ? "* " : "  "}${branch.name} · ${branch.branchId} · ${branch.workspaceRoot}`).join("\n") : "This project uses the legacy shared Runtime; no independent research branches are registered.", "info");
-					return;
-				}
-				if (mode === "board") {
-					await showRuntimeBoard(ctx);
-					await refreshStatus(ctx);
-					return;
-				}
-				if (mode === "context") {
-					if (!isAnalysisSession()) throw new Error("/runtime context is for Analysis Sessions; Leader Sessions always use Project context.");
-					const requested = rest[0];
-					if (requested !== "on" && requested !== "off") throw new Error("Usage: /runtime context <on|off>");
-					const activeRuntime = await getRuntime(ctx);
-					projectContextMode = requested === "on" ? "project" : "none";
-					pi.appendEntry(RUNTIME_SESSION_POLICY_ENTRY_KIND, {
-						policy: "analysis",
-						projectContext: projectContextMode,
-						reason: `Analysis ProjectView ${requested}`,
-						projectKey: activeRuntime.projectKey,
-					});
-					persistedProjectView = undefined;
-					if (projectContextMode === "project") {
-						await refreshProjectView(ctx);
-					} else {
-						projectViewHash = "";
-						latestProjectView = undefined;
-					}
-					ctx.ui.notify(`Analysis ProjectView is now ${requested === "on" ? "enabled" : "disabled"}; the Analysis role and capability policy did not change.`, "info");
-					await refreshStatus(ctx);
-					return;
-				}
-				if (mode === "takeover") {
-					if (isAnalysisSession()) throw new Error("Analysis Session promotion must be explicit: use /runtime promote <reason>.");
-					const reason = rest.join(" ").trim();
-					if (!reason) throw new Error("Usage: /runtime takeover <reason>");
-					const activeRuntime = await getRuntime(ctx, { claim: true, force: true, reason });
-					attachmentLossNotified = false;
-					if (sessionInheritancePolicy === "project") {
-						startRuntimeMailboxWatch(activeRuntime, ctx);
-						await emitLeaderAttachmentChanged({
-							type: "attached",
-							runtime: activeRuntime,
-							sessionId: ctx.sessionManager.getSessionId(),
-							attachmentEpoch: localAttachmentEpoch,
-							ctx,
-						});
-						const { snapshot } = await refreshProjectView(ctx);
-						const delivery = await deliverLeaderMailbox(activeRuntime, ctx, {
-							snapshot,
-							triggerTurn: true,
-							deferWhenBusy: true,
-							wakeOnly: false,
-						});
-						if (delivery.deliveredCount > 0 || delivery.supersededCount > 0) {
-							await refreshProjectView(ctx);
-						}
-					}
-					ctx.ui.notify(
-						`This ${sessionInheritancePolicy === "clean" ? "clean " : ""}Session is now the Leader Session. A previous active Session will stop at its next model boundary.`,
-						"warning",
-					);
-					await refreshStatus(ctx);
-					return;
-				}
-				if (mode === "analysis") {
-					const reason = rest.join(" ").trim() || "read-only discussion and analysis";
-					const activeRuntime = await getRuntime(ctx);
-					const sessionId = ctx.sessionManager.getSessionId();
-					if (await isRuntimeActorAttached(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId)) {
-						await detachRuntimeActor(activeRuntime, RESEARCH_LEADER_ACTOR_ID, sessionId, localAttachmentEpoch);
-						localAttachmentEpoch = undefined;
-					}
-					await emitLeaderAttachmentChanged({ type: "detached", runtime: activeRuntime, sessionId });
-					pi.appendEntry(RUNTIME_SESSION_POLICY_ENTRY_KIND, {
-						policy: "analysis",
-						projectContext: "project",
-						reason,
-						projectKey: activeRuntime.projectKey,
-					});
-					setSessionMode("analysis");
-					stopRuntimeMailboxWatch();
-					persistedProjectView = undefined;
-					await ensureAnalysisSessionActor(activeRuntime, ctx);
-					await refreshProjectView(ctx);
-					ctx.ui.notify("This is now an Analysis Session: local and approved remote evidence are readable, but execution and Project State writes are blocked. The Leader mailbox remains with the Leader Session.", "info");
-					await refreshStatus(ctx);
-					return;
-				}
-				if (mode === "promote") {
-					if (!isAnalysisSession()) throw new Error("This is already a Leader or clean Session. To reclaim the Project Leader attachment, use /runtime takeover <reason>; /runtime promote is only for Analysis Sessions.");
-					const reason = rest.join(" ").trim();
-					if (!reason) throw new Error("Usage: /runtime promote <reason>");
-					const activeRuntime = await getRuntime(ctx, { claim: true, force: true, reason });
-					pi.appendEntry(RUNTIME_SESSION_POLICY_ENTRY_KIND, {
-						policy: "project",
-						projectContext: "project",
-						reason,
-						projectKey: activeRuntime.projectKey,
-					});
-					setSessionMode("project");
-					startRuntimeMailboxWatch(activeRuntime, ctx);
-					await emitLeaderAttachmentChanged({
-						type: "attached",
-						runtime: activeRuntime,
-						sessionId: ctx.sessionManager.getSessionId(),
-						attachmentEpoch: localAttachmentEpoch,
-						ctx,
-					});
-					persistedProjectView = undefined;
-					attachmentLossNotified = false;
-					const { snapshot } = await refreshProjectView(ctx);
-					await deliverLeaderMailbox(activeRuntime, ctx, {
-						snapshot,
-						triggerTurn: false,
-						deferWhenBusy: true,
-						wakeOnly: false,
-						framingMode: "background",
-					});
-					ctx.ui.notify("This Session is now the Leader Session. Execution tools and the durable Leader mailbox are active; a previous Leader will stop at its next model boundary.", "warning");
-					await refreshStatus(ctx);
-					return;
-				}
-				if (mode === "new") {
-					if (!["clean", "analysis"].includes(rest[0] ?? "")) throw new Error("Usage: /runtime new <clean|analysis> [reason]");
-					await ctx.waitForIdle();
-					const policy = rest[0] as "clean" | "analysis";
-					const activeRuntime = await getRuntime(ctx, { claim: sessionInheritancePolicy === "project" });
-					const reason = rest.slice(1).join(" ").trim() || (policy === "analysis" ? "fresh read-only Analysis Session" : "explicit clean-context Session");
-					const request = await requestRuntimeSessionInheritance(activeRuntime, {
-						policy,
-						fromSessionId: ctx.sessionManager.getSessionId(),
-						fromSessionFile: ctx.sessionManager.getSessionFile(),
-						reason,
-					});
-					let result;
-					try {
-						result = await ctx.newSession({
-							setup: async (sessionManager) => {
-								sessionManager.appendCustomEntry(RUNTIME_SESSION_POLICY_ENTRY_KIND, {
-									policy,
-									projectContext: policy === "clean" ? "none" : "project",
-									requestId: request.id,
-									reason,
-									projectKey: activeRuntime.projectKey,
-								});
-							},
-						});
-					} catch (error) {
-						await settleRuntimeSessionInheritance(activeRuntime, request.id, "cancelled", {
-							reason: `Session replacement failed: ${error instanceof Error ? error.message : String(error)}`,
-						});
-						throw error;
-					}
-					if (result.cancelled) {
-						await settleRuntimeSessionInheritance(activeRuntime, request.id, "cancelled", {
-							reason: "Pi session replacement was cancelled",
-						});
-						ctx.ui.notify(`${policy === "analysis" ? "Analysis" : "Clean"} Session creation was cancelled; the current Session remains unchanged.`, "info");
-					}
-					return;
-				}
-				if (mode === "inherit") {
-					await ctx.waitForIdle();
-					if (isAnalysisSession()) throw new Error("Use /runtime promote <reason> to turn an Analysis Session into the Leader Session.");
-					const activeRuntime = await getRuntime(ctx, { claim: true });
-					if (sessionInheritancePolicy === "project") {
-						ctx.ui.notify("This Session already inherits ProjectView and Runtime mailbox.", "info");
-						return;
-					}
-					const reason = rest.join(" ").trim() || "explicitly restore Project inheritance";
-					pi.appendEntry(RUNTIME_SESSION_POLICY_ENTRY_KIND, {
-						policy: "project",
-						projectContext: "project",
-						reason,
-						projectKey: activeRuntime.projectKey,
-					});
-					setSessionMode("project");
-					startRuntimeMailboxWatch(activeRuntime, ctx);
-					await emitLeaderAttachmentChanged({
-						type: "attached",
-						runtime: activeRuntime,
-						sessionId: ctx.sessionManager.getSessionId(),
-						attachmentEpoch: localAttachmentEpoch,
-						ctx,
-					});
-					const { snapshot } = await refreshProjectView(ctx);
-					await deliverLeaderMailbox(activeRuntime, ctx, {
-						snapshot,
-						triggerTurn: false,
-						deferWhenBusy: true,
-						wakeOnly: false,
-						framingMode: "background",
-					});
-					ctx.ui.notify("Project inheritance restored. ProjectView and open mailbox messages will enter subsequent turns.", "info");
-					await refreshStatus(ctx);
-					return;
-				}
-				if (mode === "rotate") {
-					if (isAnalysisSession()) throw new Error("Analysis Session cannot rotate the Leader. Use /runtime promote <reason>, or continue analysis without taking execution ownership.");
-					if (sessionInheritancePolicy === "clean") {
-						throw new Error("/runtime rotate is a Project-aware handoff. Use /runtime inherit first, or continue the clean Session without Project inheritance.");
-					}
-					await ctx.waitForIdle();
-				}
-				const activeRuntime = await getRuntime(ctx, { claim: mode === "rotate" });
-				const { snapshot, view } = await refreshProjectView(ctx);
-				if (mode === "rotate") {
-					const readiness = runtimeRotationReadiness(snapshot);
-					if (!readiness.ready) {
-						throw new Error(`Runtime rotation is blocked: ${readiness.blockers.join("; ")}. Refresh Project State with /compact or reconcile the listed Action first.`);
-					}
-					const fromSessionId = ctx.sessionManager.getSessionId();
-					const fromSessionFile = ctx.sessionManager.getSessionFile();
-					const rotation = await requestRuntimeSessionRotation(activeRuntime, {
-						fromSessionId,
-						fromSessionFile,
-						projectRevision: readiness.projectRevision,
-						stateRevision: readiness.stateRevision,
-						projectViewFingerprint: projectViewHash,
-						projectViewFreshness: view.freshness,
-						reason: rest.join(" ") || "manual Runtime rotation",
-						activeActionIds: readiness.activeActionIds,
-						openMessageIds: readiness.openMessageIds,
-					});
-					const result = await ctx.newSession({
-						...(fromSessionFile ? { parentSession: fromSessionFile } : {}),
-					});
-					if (result.cancelled) {
-						await settleRuntimeSessionRotation(activeRuntime, rotation.id, "cancelled", { reason: "Pi session replacement was cancelled" });
-						ctx.ui.notify(`Runtime rotation ${rotation.id} was cancelled; the current Session remains attached.`, "info");
-					}
-					return;
-				}
-				if (mode === "view") ctx.ui.notify(renderProjectView(view, { includeDirectedMessages: !isAnalysisSession() }), "info");
-				else {
-					const health = runtimeHealth(snapshot, ctx.getContextUsage(), ctx.sessionManager.getBranch(), sessionInheritancePolicy, ctx.model);
-					ctx.ui.notify(mode === "recommend" ? `${health.recommendation}: ${health.reason}\nNo lifecycle action was taken.` : formatRuntimeHealth(health), health.unknown ? "warning" : "info");
-				}
-				await refreshStatus(ctx);
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-			}
+	registerResearchRuntimeCommands(pi, {
+		state: {
+			get activeWorkstreamId() { return activeWorkstreamId; },
+			set activeWorkstreamId(v) { activeWorkstreamId = v; },
+			get attachmentLossNotified() { return attachmentLossNotified; },
+			set attachmentLossNotified(v) { attachmentLossNotified = v; },
+			get latestProjectView() { return latestProjectView; },
+			set latestProjectView(v) { latestProjectView = v; },
+			get localAttachmentEpoch() { return localAttachmentEpoch; },
+			set localAttachmentEpoch(v) { localAttachmentEpoch = v; },
+			get persistedProjectView() { return persistedProjectView; },
+			set persistedProjectView(v) { persistedProjectView = v; },
+			get projectContextMode() { return projectContextMode; },
+			set projectContextMode(v) { projectContextMode = v; },
+			get projectViewHash() { return projectViewHash; },
+			set projectViewHash(v) { projectViewHash = v; },
+			get sessionInheritancePolicy() { return sessionInheritancePolicy; },
+			set sessionInheritancePolicy(v) { sessionInheritancePolicy = v; },
 		},
-	});
-
-	pi.registerCommand("workstream", {
-		description: "List or switch workstreams within the research branch (/workstream [list|use <id> [goal]|new <id> [goal]])",
-		handler: async (args, ctx) => {
-			try {
-				const parts = args.trim().split(/\s+/).filter(Boolean);
-				const subcommand = parts[0] ?? "list";
-				const activeRuntime = await getRuntime(ctx);
-				const snapshot = await readRuntimeSnapshot(activeRuntime);
-				const sessionId = ctx.sessionManager.getSessionId();
-				if (subcommand === "list") {
-					const openMessages = unconsumedRuntimeMessages(snapshot, { to: RESEARCH_LEADER_ACTOR_ID });
-					const deferredByWs = new Map<string, number>();
-					for (const message of openMessages) {
-						const ws = messageWorkstreamId(message);
-						if (ws && ws !== activeWorkstreamId) deferredByWs.set(ws, (deferredByWs.get(ws) ?? 0) + 1);
-					}
-					const workstreamsById = new Map((snapshot.workstreams ?? []).map((ws) => [ws.id, ws]));
-					if (!workstreamsById.has(DEFAULT_WORKSTREAM_ID)) {
-						workstreamsById.set(DEFAULT_WORKSTREAM_ID, {
-							id: DEFAULT_WORKSTREAM_ID,
-							label: DEFAULT_WORKSTREAM_ID,
-							goal: snapshot.projectState?.state?.researchQuestion ?? "",
-							nextStep: "",
-							summary: "",
-							updatedAt: snapshot.projectState?.updatedAt ?? null,
-							sessionId: null,
-						});
-					}
-					if (!workstreamsById.has(activeWorkstreamId)) {
-						workstreamsById.set(activeWorkstreamId, {
-							id: activeWorkstreamId,
-							label: activeWorkstreamId,
-							goal: "",
-							nextStep: "",
-							summary: "",
-							updatedAt: null,
-							sessionId,
-						});
-					}
-					const lines = [...workstreamsById.values()].map((ws) => {
-						const marker = ws.id === activeWorkstreamId ? "* " : "  ";
-						const queued = deferredByWs.get(ws.id) ?? 0;
-						const details = [
-							ws.goal ? `goal=${compact(ws.goal, 80)}` : "",
-							ws.nextStep ? `next=${compact(ws.nextStep, 60)}` : "",
-							queued ? `${queued} queued` : "",
-						].filter(Boolean).join(" · ");
-						return `${marker}${ws.id}${details ? ` — ${details}` : ""}`;
-					});
-					ctx.ui?.notify?.(lines.join("\n"), "info");
-					return;
-				}
-				if (subcommand !== "use" && subcommand !== "new") {
-					throw new Error("Usage: /workstream [list|use <id> [goal]|new <id> [goal]]");
-				}
-				const rawId = parts[1];
-				const nextId = rawId ? normalizeWorkstreamId(rawId, null) : null;
-				if (!nextId) {
-					throw new Error("Usage: /workstream <use|new> <id> [goal] (id must be a 1-48 char slug [a-z0-9_-])");
-				}
-				const goalText = parts.slice(2).join(" ").trim();
-				const existingWorkstream = (snapshot.workstreams ?? []).find((ws) => ws.id === nextId) ?? null;
-				activeWorkstreamId = nextId;
-				pi.appendEntry(WORKSTREAM_ENTRY_KIND, {
-					workstreamId: nextId,
-					...(goalText ? { goal: goalText } : {}),
-					sessionId,
-					at: new Date().toISOString(),
-				});
-				const attachment = runtimeActorAttachment(snapshot, RESEARCH_LEADER_ACTOR_ID, sessionId);
-				if (attachment && sessionInheritancePolicy === "project") {
-					await upsertRuntimeWorkstream(activeRuntime, {
-						id: nextId,
-						label: nextId,
-						...(goalText ? { goal: goalText } : {}),
-						sessionId,
-						attachmentEpoch: attachment.epoch,
-					});
-				}
-				const defaultState = nextId === DEFAULT_WORKSTREAM_ID ? snapshot.projectState?.state : null;
-				const workstreamGoal = goalText || existingWorkstream?.goal || defaultState?.researchQuestion || "";
-				const workstreamNextExperiment = existingWorkstream?.nextExperiment ?? defaultState?.nextExperiment ?? null;
-				const workstreamNextStep = existingWorkstream?.nextStep || workstreamNextExperiment?.question || "";
-				const workstreamSummary = existingWorkstream?.summary || defaultState?.currentClaim || "";
-				const workstreamOpenQuestions = Array.isArray(existingWorkstream?.openQuestions) && existingWorkstream.openQuestions.length
-					? existingWorkstream.openQuestions.filter(Boolean)
-					: (Array.isArray(defaultState?.openQuestions) ? defaultState.openQuestions.filter(Boolean) : []);
-				pi.sendMessage(
-					{
-						customType: WORKSTREAM_CONTEXT_KIND,
-						content: formatWorkstreamContextMessage(nextId, {
-							goal: workstreamGoal,
-							nextStep: workstreamNextStep,
-							summary: workstreamSummary,
-							openQuestions: workstreamOpenQuestions,
-							nextExperiment: workstreamNextExperiment,
-						}),
-						display: true,
-						details: { workstreamId: nextId, transient: false },
-					},
-					{ triggerTurn: false },
-				);
-				if (attachment && sessionInheritancePolicy === "project") {
-					await deliverLeaderMailbox(activeRuntime, ctx, {
-						triggerTurn: true,
-						deferWhenBusy: true,
-						wakeOnly: false,
-					});
-				}
-				await refreshStatus(ctx);
-				ctx.ui?.notify?.(
-					`Active workstream: ${nextId}${goalText ? ` (${goalText})` : ""}.`,
-					"info",
-				);
-			} catch (error) {
-				ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "error");
-			}
-		},
-	});
-
-	pi.registerCommand("actors", {
-		description: "List Actors; /actors all includes history; /actors retire <actor-id> ends participation",
-		handler: async (args, ctx) => {
-			try {
-				const mode = args.trim() || "active";
-				const activeRuntime = await getRuntime(ctx);
-				if (mode.startsWith("retire ")) {
-					if (isAnalysisSession()) throw new Error("Only the Leader may retire Actors");
-					const snapshot = await readRuntimeSnapshot(activeRuntime);
-					const target = mode.slice(7).trim();
-					const actor = snapshot.actors.find((item) => item.metadata?.latestJobId === target) ?? resolveRuntimeActor(snapshot, target);
-					await retireRuntimeSubagent({ runtime: activeRuntime, jobId: actor.metadata?.latestJobId, leaderSessionId: ctx.sessionManager.getSessionId(), ctx });
-					await refreshDock(ctx);
-					ctx.ui.notify(`Retired ${actor.id}; history remains in /actors all.`, "info");
-					return;
-				}
-				if (mode !== "active" && mode !== "all") throw new Error("Usage: /actors [active|all|retire <actor-id-or-job-id>]");
-				ctx.ui.notify(actorLines(await readRuntimeSnapshot(activeRuntime), mode !== "all"), "info");
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-			}
-		},
-	});
-
-	pi.registerCommand("inbox", {
-		description: "Inspect open project Runtime messages (/inbox all includes settled messages)",
-		handler: async (args, ctx) => {
-			try {
-				const activeRuntime = await getRuntime(ctx);
-				ctx.ui.notify(inboxLines(await readRuntimeSnapshot(activeRuntime), args.trim() === "all"), "info");
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-			}
-		},
-	});
-
-	pi.registerCommand("mailbox", {
-		description: "Inspect mailbox, or /mailbox clear [--all] to dismiss Leader messages (retaining live respondable requests unless --all)",
-		handler: async (args, ctx) => {
-			try {
-				const parts = args.trim().split(/\s+/).filter(Boolean);
-				const sub = parts[0] ?? "";
-				const flag = parts[1] ?? "";
-				const valid = (sub === "" && !flag)
-					|| (sub === "all" && !flag)
-					|| (sub === "clear" && (!flag || flag === "--all") && parts.length <= 2);
-				if (!valid) throw new Error("Usage: /mailbox [all|clear [--all]]");
-				const activeRuntime = await getRuntime(ctx);
-				if (sub !== "clear") { ctx.ui.notify(inboxLines(await readRuntimeSnapshot(activeRuntime), sub === "all"), "info"); return; }
-				if (isAnalysisSession()) throw new Error("Clear the mailbox from the attached Leader Session.");
-				const includeAllAsks = flag === "--all";
-				const result = await clearRuntimeMailbox(activeRuntime, {
-					sessionId: ctx.sessionManager.getSessionId(),
-					attachmentEpoch: localAttachmentEpoch,
-					includeAllAsks,
-					resolveLiveJob: buildLiveJobResolver(activeRuntime),
-				});
-				syncSupersededMessageIds(activeRuntime, await readRuntimeSnapshot(activeRuntime));
-				await refreshStatus(ctx);
-				ctx.ui.notify(`Reconciled ${result.reconciled} stale and cleared ${result.cleared} Leader messages; retained ${result.retainedRequests} live requests awaiting answers. History and running jobs are unchanged; already injected messages cannot be recalled.`, "info");
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-			}
-		},
-	});
-
-	pi.registerCommand("message", {
-		description: "Send an ask/reply/notify/result to a project Actor",
-		handler: async (args, ctx) => {
-			try {
-				if (isAnalysisSession()) throw new Error("Analysis Session cannot send operational Actor messages. Use /analysis send <message> to hand a proposal to the Leader Session.");
-				const match = args.trim().match(/^(ask|reply|notify|result)\s+([\s\S]+)$/);
-				if (!match || !MESSAGE_TYPES.has(match[1])) throw new Error("Usage: /message <ask|reply|notify|result> @actor <message>");
-				const { target, body } = splitTargetAndBody(match[2]);
-				const activeRuntime = await getRuntime(ctx, { claim: true });
-				const snapshot = await readRuntimeSnapshot(activeRuntime);
-				const actor = resolveRuntimeActor(snapshot, target);
-				const message = await createRuntimeMessage(activeRuntime, {
-					type: match[1],
-					from: USER_ACTOR_ID,
-					to: actor.id,
-					body,
-					metadata: { workspaceKey: activeRuntime.workspaceKey },
-				});
-				const result = await dispatchMessage(activeRuntime, message, actor, ctx);
-				if (result.status === "delivered" && !result.settledByDelivery) await settleRuntimeMessage(activeRuntime, message.id, "delivered", {
-					actorId: actor.id,
-					...(actor.id === RESEARCH_LEADER_ACTOR_ID ? { sessionId: ctx.sessionManager.getSessionId() } : {}),
-					...(actor.id === RESEARCH_LEADER_ACTOR_ID ? { attachmentEpoch: result.attachmentEpoch } : {}),
-				});
-				displayOperationalCard(message, result.status);
-				ctx.ui.notify(`${message.id}: ${result.detail}`, result.status === "delivered" ? "info" : "warning");
-				await refreshStatus(ctx);
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-			}
-		},
-	});
-
-	pi.registerCommand("steer", {
-		description: "Correct a project Actor without aborting by default; add --preempt for urgent interruption",
-		handler: async (args, ctx) => {
-			try {
-				if (isAnalysisSession()) throw new Error("Analysis Session cannot steer project Actors. Send analysis to the Leader or use /runtime promote <reason> first.");
-				let input = args.trim();
-				const preempt = input.startsWith("--preempt ");
-				if (preempt) input = input.slice("--preempt ".length).trim();
-				const { target, body } = splitTargetAndBody(input);
-				const activeRuntime = await getRuntime(ctx, { claim: true });
-				const snapshot = await readRuntimeSnapshot(activeRuntime);
-				const actor = resolveRuntimeActor(snapshot, target);
-				const message = await createRuntimeMessage(activeRuntime, {
-					type: "steer",
-					from: USER_ACTOR_ID,
-					to: actor.id,
-					body,
-					metadata: { workspaceKey: activeRuntime.workspaceKey, preempt },
-				});
-				const result = await dispatchMessage(activeRuntime, message, actor, ctx, { preempt });
-				if (result.status === "delivered" && !result.settledByDelivery) await settleRuntimeMessage(activeRuntime, message.id, "delivered", {
-					actorId: actor.id,
-					...(actor.id === RESEARCH_LEADER_ACTOR_ID ? { sessionId: ctx.sessionManager.getSessionId() } : {}),
-					...(actor.id === RESEARCH_LEADER_ACTOR_ID ? { attachmentEpoch: result.attachmentEpoch } : {}),
-				});
-				if (actor.id !== RESEARCH_LEADER_ACTOR_ID) displayOperationalCard(message, result.status);
-				ctx.ui.notify(`${message.id}: ${result.detail}`, result.status === "delivered" ? "info" : "warning");
-				await refreshStatus(ctx);
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
-			}
-		},
+		deliverLeaderMailbox,
+		dispatchMessage,
+		displayOperationalCard,
+		emitLeaderAttachmentChanged,
+		ensureAnalysisSessionActor,
+		getRuntime,
+		isAnalysisSession,
+		queueAnalysisForLeader,
+		refreshDock,
+		refreshProjectView,
+		refreshStatus,
+		setSessionMode,
+		showRuntimeBoard,
+		startRuntimeMailboxWatch,
+		stopRuntimeMailboxWatch,
+		syncSupersededMessageIds,
 	});
 }

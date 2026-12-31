@@ -31,6 +31,6 @@ The bundled `.pi/skills/research-html/` retains separate third-party terms:
 
 - html-plan runtime, upstream snapshot `06ec7b6a0a82bdc4bec44bd82d4368c42f20d7c1`: marketplace root Apache-2.0 license in `UPSTREAM-LICENSE`; upstream plugin metadata separately declares MIT in `upstream-plugin.json`. Both are retained without relabeling upstream files as Research Pi's MIT code. Modifications to the packer and additional resources are described in `PROVENANCE.md`.
 - KaTeX 0.19.1: MIT, `runtime/math/LICENSE`.
-- Source Han Sans CN (modified and renamed Research Han Sans), Inter, and JetBrains Mono: SIL OFL 1.1, original notices in `runtime/fonts/*-OFL.txt`. The standalone HTML packer preserves their notices when embedding fonts.
+- Inter, JetBrains Mono, and optional Source Han Sans CN shards (modified and renamed Research Han Sans): SIL OFL 1.1, original notices in `runtime/fonts/*-OFL.txt`. The standalone HTML packer preserves their notices when embedding fonts.
 
 Other researched skills informed the unified authoring guidance; their implementations and chart templates are not bundled.

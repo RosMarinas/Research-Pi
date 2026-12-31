@@ -22,8 +22,8 @@ The model panel uses Pi Core’s live thinking levels and previews [Adaptive and
 <summary>Preview Web Hub on Windows (requires the WSL2 branch)</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-dark.png">
-  <img alt="Research Pi Web Hub with the Leader’s wind power forecast table and the Analysis error chart side by side" src="docs/assets/web-hub.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-dark.webp">
+  <img alt="Research Pi Web Hub with the Leader’s wind power forecast table and the Analysis error chart side by side" src="docs/assets/web-hub.webp">
 </picture>
 
 *In the Wind Atlas demo, Leader delegates the forecast comparison while Analysis reviews the results using simulated data.*
