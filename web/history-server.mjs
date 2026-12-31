@@ -490,43 +490,119 @@ export async function loadSessionHistory({
 // Keep offsets, not the full transcript or the caller's active branch. A single
 // JSONL can contain many paths, and a tool turn can span a page boundary.
 const feedIndexes = new Map();
+const feedIndexInFlight = new Map();
 const PAGE_ENTRIES = 80;
 const PAGE_BYTES = 1024 * 1024;
 
 async function feedIndex(file, path, sessionId, cwd) {
   const stat = await file.stat();
   if (!stat.isFile()) throw Error("Invalid session file");
-  let index = feedIndexes.get(path);
-  if (!index || index.ino !== stat.ino || index.size > stat.size ||
-      (index.size === stat.size && index.mtimeMs !== stat.mtimeMs)) {
-    index = { ino: stat.ino, offset: 0, entries: new Map() };
-  }
-  if (index.header) await validateHeader(index.header, sessionId, cwd);
-  if (index.offset < stat.size) {
-    for await (const { text, offset, length, nextOffset, terminated } of sessionLines(file, index.offset)) {
-      let entry;
-      try { entry = JSON.parse(text); }
-      catch {
-        if (!offset) throw Error("Invalid session header");
-        if (terminated) index.offset = nextOffset;
-        continue;
+  const identityKey = `${path}\0${stat.dev}:${stat.ino}`;
+
+  const runScan = () => {
+    const task = (async () => {
+      const currentStat = await file.stat();
+      if (!currentStat.isFile()) throw Error("Invalid session file");
+      let index = feedIndexes.get(identityKey);
+      if (
+        !index ||
+        index.dev !== currentStat.dev ||
+        index.ino !== currentStat.ino ||
+        currentStat.size < index.offset ||
+        index.size > currentStat.size ||
+        (index.size === currentStat.size && index.mtimeMs !== currentStat.mtimeMs)
+      ) {
+        index = {
+          dev: currentStat.dev,
+          ino: currentStat.ino,
+          size: 0,
+          mtimeMs: 0,
+          offset: 0,
+          header: null,
+          entries: new Map(),
+        };
       }
-      if (!offset) {
-        if (entry?.type !== "session" || !entry.cwd) throw Error("Invalid session header");
-        await validateHeader(entry, sessionId, cwd);
-        index.header = entry;
-      } else if (entry?.id) {
-        index.entries.set(entry.id, { offset, length, parent: entry.parentId, visible: isWebFeedEntry(entry) });
+      if (index.size < currentStat.size) {
+        let endOffset = index.offset;
+        for await (const { text, offset, length, nextOffset, terminated } of sessionLines(file, index.offset)) {
+          const lineEnd = terminated ? nextOffset : offset + length;
+          if (lineEnd > endOffset) endOffset = lineEnd;
+          let entry;
+          try { entry = JSON.parse(text); }
+          catch {
+            if (!offset) throw Error("Invalid session header");
+            if (terminated) index.offset = nextOffset;
+            continue;
+          }
+          if (!offset) {
+            if (entry?.type !== "session" || !entry.cwd) throw Error("Invalid session header");
+            index.header = entry;
+          } else if (entry?.id) {
+            index.entries.set(entry.id, { offset, length, parent: entry.parentId, visible: isWebFeedEntry(entry) });
+          }
+          if (terminated) index.offset = nextOffset;
+        }
+        const finalStat = endOffset > currentStat.size ? await file.stat() : currentStat;
+        index.size = Math.max(currentStat.size, endOffset);
+        index.mtimeMs = finalStat.mtimeMs;
       }
-      if (terminated) index.offset = nextOffset;
+      feedIndexes.delete(identityKey);
+      feedIndexes.set(identityKey, index);
+      if (feedIndexes.size > HISTORY_CACHE_MAX_ENTRIES) {
+        feedIndexes.delete(feedIndexes.keys().next().value);
+      }
+      return { ...index, entries: new Map(index.entries) };
+    })().finally(() => {
+      if (feedIndexInFlight.get(identityKey) === task) {
+        feedIndexInFlight.delete(identityKey);
+      }
+    });
+    feedIndexInFlight.set(identityKey, task);
+    return task;
+  };
+
+  let targetStat = stat;
+  let snapshot;
+  while (true) {
+    let task = feedIndexInFlight.get(identityKey);
+    const joinedExisting = Boolean(task);
+    if (!task) {
+      const cached = feedIndexes.get(identityKey);
+      if (
+        cached &&
+        cached.dev === targetStat.dev &&
+        cached.ino === targetStat.ino &&
+        targetStat.size >= cached.offset &&
+        cached.size === targetStat.size &&
+        cached.mtimeMs === targetStat.mtimeMs
+      ) {
+        feedIndexes.delete(identityKey);
+        feedIndexes.set(identityKey, cached);
+        snapshot = { ...cached, entries: new Map(cached.entries) };
+        break;
+      }
+      task = runScan();
     }
-    index.size = stat.size;
-    index.mtimeMs = stat.mtimeMs;
+    snapshot = await task;
+    if (!joinedExisting) break;
+    if (
+      snapshot.size >= targetStat.size &&
+      (snapshot.size > targetStat.size || snapshot.mtimeMs === targetStat.mtimeMs)
+    ) {
+      break;
+    }
+    targetStat = await file.stat();
+    if (!targetStat.isFile()) throw Error("Invalid session file");
+    if (
+      snapshot.size >= targetStat.size &&
+      (snapshot.size > targetStat.size || snapshot.mtimeMs === targetStat.mtimeMs)
+    ) {
+      break;
+    }
   }
-  feedIndexes.delete(path);
-  feedIndexes.set(path, index);
-  if (feedIndexes.size > HISTORY_CACHE_MAX_ENTRIES) feedIndexes.delete(feedIndexes.keys().next().value);
-  return index.entries;
+
+  if (snapshot.header) await validateHeader(snapshot.header, sessionId, cwd);
+  return snapshot;
 }
 
 function feedMessage(entry) {
@@ -546,7 +622,7 @@ export async function loadFeedPage({ sessionDir, sessionId, cwd, before }) {
   if (!/^[a-zA-Z0-9-]{8,80}$/.test(sessionId) || !before || !cwd) throw Error("Invalid history cursor");
   const { path, file } = await openSessionFile(await realpath(sessionDir), sessionId);
   try {
-    const index = await feedIndex(file, path, sessionId, cwd);
+    const { entries: index } = await feedIndex(file, path, sessionId, cwd);
     const cursor = index.get(before);
     if (!cursor?.visible) throw Error("This message is not yet available in saved history");
     const entries = [];

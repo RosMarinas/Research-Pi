@@ -60,21 +60,28 @@ function paint() {
   root.dataset.mode = dark ? "dark" : "light";
   root.style.colorScheme = root.dataset.mode;
   root.dataset.palette = prefs.palette;
+  const surface = tint("#ffffff", "#131416", dark ? 0.033 : 0.008);
+  const line = tint("#e8e8e9", "#303135", 0.052);
   const tokens = {
     primary,
     ink: tint("#202126", "#eeeeef", 0.04),
     muted: tint("#60636b", "#abb0ba", 0.08),
-    surface: tint("#ffffff", "#131416", dark ? 0.033 : 0.008),
+    surface,
     "surface-low": tint("#fafafa", "#1b1c1f", 0.043),
     "surface-container": tint("#f3f3f4", "#242528", 0.055),
     "surface-high": tint("#ececee", "#303136", 0.075),
-    line: tint("#e8e8e9", "#303135", 0.052),
+    line,
+    "line-strong": "color-mix(in srgb, var(--outline) 34%, var(--line))",
     "primary-container": tint("#ffffff", "#17181d", dark ? 0.19 : 0.115),
     "secondary-container": tint("#ffffff", "#202126", dark ? 0.11 : 0.065),
     "theme-compose": tint("#ffffff", "#202124", dark ? 0.04 : 0),
+    "theme-header": "var(--surface)",
+    "shadow-sm": "0 1px 2px var(--shadow)",
+    "shadow-card": "0 4px 16px color-mix(in srgb, var(--shadow) 60%, transparent)",
   };
   for (const [key, value] of Object.entries(tokens)) root.style.setProperty("--" + key, value);
-  document.querySelector("#theme-open .theme-name").textContent = name;
+  const themeName = document.querySelector("#theme-open .theme-name");
+  if (themeName) themeName.textContent = name;
   for (const button of document.querySelectorAll("#appearance [data-options] button")) {
     const group = button.parentElement.dataset.options;
     const selected = group === "notify" ? (notificationsEnabled() ? "on" : "off") : prefs[group];

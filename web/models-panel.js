@@ -70,8 +70,9 @@ export async function openModelPanel({
   );
   let scope = "project", settings;
   const projectScope = () => role !== "leader" && scope === "project";
-  const roleConfig = (data = settings) => scope === "project" ? data.roles : data.globalRoles;
-  const overridden = () => settings?.overrides.includes(role);
+  const roleConfig = (data = settings) =>
+    (scope === "project" ? data?.roles : data?.globalRoles || data?.roles) || {};
+  const overridden = () => Boolean(settings?.overrides?.includes(role));
   runnerBar.hidden = reset.hidden = true;
   for (const button of runnerBar.querySelectorAll("[data-scope]")) {
     button.addEventListener("click", () => {

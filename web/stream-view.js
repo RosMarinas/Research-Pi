@@ -16,19 +16,64 @@ export function createStreamView(feed, onPaint, render) {
     fence = "",
     math = "",
     blank = false,
+    inTable = false,
+    tableHeader = false,
     frame = 0;
   const committedTimes = new Set();
   const blocks = [],
     deltas = [];
+  function isTableDelimiter(trimmed) {
+    return (
+      /^\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)+\|?$/.test(
+        trimmed,
+      ) || /^\|[ \t]*:?-{1,}:?[ \t]*\|$/.test(trimmed)
+    );
+  }
+  function isTableRow(value, trimmed) {
+    if (!trimmed) return false;
+    if (/^(?: {4}|\t)/.test(value)) return false;
+    if (/^ {0,3}(?:`{3,}|~{3,}|#{1,6}(?:\s|$)|>)/.test(value)) return false;
+    if (trimmed === "$$" || trimmed === "\\[") return false;
+    return trimmed.replace(/\\./g, "").includes("|");
+  }
   function line(value) {
     const trimmed = value.trim();
+    if (inTable) {
+      if (!trimmed) {
+        pending += value;
+        if (pending) {
+          blocks.push(pending);
+          pending = "";
+        }
+        inTable = false;
+        tableHeader = false;
+        blank = false;
+        return;
+      }
+      if (!isTableRow(value, trimmed)) {
+        if (pending) {
+          blocks.push(pending);
+          pending = "";
+        }
+        inTable = false;
+        tableHeader = false;
+        blank = false;
+      } else {
+        pending += value;
+        blank = false;
+        return;
+      }
+    }
     if (blank && trimmed && !/^\s/.test(value) && !fence && !math) {
-      blocks.push(pending);
-      pending = "";
+      if (pending) {
+        blocks.push(pending);
+        pending = "";
+      }
     }
     pending += value;
     let closed = false;
     if (fence) {
+      tableHeader = false;
       if (
         trimmed.startsWith(fence) &&
         [...trimmed].every((c) => c === fence[0])
@@ -37,6 +82,7 @@ export function createStreamView(feed, onPaint, render) {
         closed = true;
       }
     } else if (math) {
+      tableHeader = false;
       if (trimmed === math) {
         math = "";
         closed = true;
@@ -45,12 +91,20 @@ export function createStreamView(feed, onPaint, render) {
       fence = value.match(/^ {0,3}(`{3,}|~{3,})/)?.[1] || "";
       if (trimmed === "$$" || trimmed === "\\[")
         math = trimmed === "$$" ? "$$" : "\\]";
+      if (fence || math) {
+        tableHeader = false;
+      } else if (tableHeader && isTableDelimiter(trimmed)) {
+        inTable = true;
+        tableHeader = false;
+      } else {
+        tableHeader = isTableRow(value, trimmed);
+      }
     }
     if (closed) {
       blocks.push(pending);
       pending = "";
     }
-    blank = !trimmed && !fence && !math;
+    blank = !trimmed && !fence && !math && !inTable;
   }
   function paint() {
     frame = 0;
@@ -58,11 +112,24 @@ export function createStreamView(feed, onPaint, render) {
       article = document.createElement("article");
       article.id = "stream";
       article.className = "body rich";
+      article.setAttribute("role", "region");
+      article.setAttribute("aria-label", "Streaming response");
+      article.setAttribute("aria-live", "off");
       tail = document.createElement("span");
       tail.className = "stream-tail";
       text = document.createTextNode("");
       tail.append(text);
-      article.append(tail, messageCopyButton(() => source));
+      const actions = document.createElement("div");
+      actions.className = "reply-actions";
+      actions.setAttribute("role", "toolbar");
+      actions.setAttribute("aria-label", "Response actions");
+      actions.append(
+        messageCopyButton(() => source, {
+          labeled: true,
+          title: "Copy streaming response",
+        }),
+      );
+      article.append(tail, actions);
     }
     if (!article.isConnected) feed.append(article);
     const selection =
@@ -96,7 +163,7 @@ export function createStreamView(feed, onPaint, render) {
     timestamp = undefined;
     article = null;
     source = trailing = pending = partial = fence = math = "";
-    blank = false;
+    blank = inTable = tableHeader = false;
     blocks.length = deltas.length = 0;
   }
   function schedule() {

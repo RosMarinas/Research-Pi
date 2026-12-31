@@ -90,6 +90,21 @@ function applyMailboxCardState(box, mailboxStates, retiredSet) {
   }
 }
 
+const rowVersionDigests = new WeakMap();
+
+export function rowVersionKey(row) {
+  if (!row || typeof row !== "object") return String(row ?? "");
+  if (row.rowVersion) {
+    return [row.rowVersion, row.phase, row.durationMs].join(":");
+  }
+  let digest = rowVersionDigests.get(row);
+  if (digest === undefined) {
+    digest = JSON.stringify(row);
+    rowVersionDigests.set(row, digest);
+  }
+  return digest;
+}
+
 export function syncMailboxCardStates(feedEl, state = {}) {
   if (!feedEl) return;
   const mailboxStates = state?.mailboxStates || {};
@@ -197,23 +212,52 @@ export function createFeedRenderer({
     )
       return renderMarkdown(text, opts);
     const fragment = renderMarkdown(text.slice(0, pos), opts);
+    const encodedProjectId = encodeURIComponent(opts.projectId);
     for (const path of paths) {
-      const file = el("a", "attachment", path.split("/").at(-1));
+      const filename = path.split("/").at(-1);
+      const isVideo = /\.(mp4|m4v|webm|mov|ogv|mkv)$/i.test(path);
+      const file = el("a", "attachment", filename);
       file.href =
         "/api/projects/" +
-        opts.projectId +
+        encodedProjectId +
         "/download?path=" +
         encodeURIComponent(path);
-      file.download = path.split("/").at(-1);
-      addFileChip(file, { path });
+      file.download = filename;
+      addFileChip(file, { path, ...(isVideo ? { kind: "video" } : {}) });
       fragment.append(file, " ");
       if (!opts.embeddedImages && /\.(png|jpe?g|gif|webp)$/i.test(path)) {
         const image = el("img");
         image.loading = "lazy";
         image.alt = file.download;
         image.dataset.projectFile = path;
-        image.src = "/api/projects/" + opts.projectId + "/image?path=" + encodeURIComponent(path);
+        image.src = "/api/projects/" + encodedProjectId + "/image?path=" + encodeURIComponent(path);
         fragment.append(image);
+      } else if (isVideo) {
+        const card = el("figure", "pi-inline-video-card");
+        const video = el("video", "inline-rollout");
+        video.controls = true;
+        video.playsInline = true;
+        video.preload = "metadata";
+        video.dataset.projectFile = path;
+        video.src =
+          "/api/projects/" +
+          encodedProjectId +
+          "/media?path=" +
+          encodeURIComponent(path);
+        const bar = el("figcaption", "pi-inline-video-bar");
+        const nameEl = el("span", "pi-inline-video-name", filename);
+        const openLink = el("a", "pi-inline-video-open", "Open in player");
+        openLink.href =
+          "/api/projects/" +
+          encodedProjectId +
+          "/file?download=1&path=" +
+          encodeURIComponent(path);
+        openLink.dataset.projectFile = path;
+        openLink.dataset.projectKind = "video";
+        openLink.dataset.artifactLabel = filename;
+        bar.append(nameEl, openLink);
+        card.append(video, bar);
+        fragment.append(card);
       }
     }
     return fragment;
@@ -252,12 +296,6 @@ export function createFeedRenderer({
   }
   const listRowCache = new WeakMap();
   const groupUpdaters = new WeakMap();
-
-  function rowVersionKey(row) {
-    return row.rowVersion
-      ? [row.rowVersion, row.phase, row.durationMs].join(":")
-      : JSON.stringify(row);
-  }
 
   function buildActivityRow(row, index, expanded, detailId) {
     const info = activityInfo(row);
@@ -670,6 +708,12 @@ export function createFeedRenderer({
     }
     {
       const original = m.text || "";
+      const copyText =
+        original ||
+        (m.blocks || [])
+          .filter((b) => b.type !== "image" && b.text)
+          .map((b) => b.text)
+          .join("\n\n");
       const project = getProject();
       const opts = { root, projectId: project.id, cwd: project.cwd, embeddedImages:m.blocks?.some(b => b.type === "image") };
       if (m.mail?.from === "user") {
@@ -681,7 +725,8 @@ export function createFeedRenderer({
       } else if (m.kind !== "user" || m.label) {
         const who = el("div", "who");
         const label = (m.label || name()).replace(/^(pi|codex|antigravity) · /i, "");
-        if (m.kind === "assistant") who.append(root.querySelector(".agent-mark").cloneNode(true));
+        const mark = m.kind === "assistant" ? root.querySelector?.(".agent-mark") : null;
+        if (mark) who.append(mark.cloneNode(true));
         who.append(el("span", "author", label));
         const stamp = new Date(m.timestamp);
         if (m.timestamp && Number.isFinite(stamp.getTime())) {
@@ -756,6 +801,29 @@ export function createFeedRenderer({
         actions.append(messageCopyButton(() => original));
         (article.querySelector(":scope > .who") || article).append(actions);
         if (m.timestamp) article.title = new Date(m.timestamp).toLocaleString();
+      }
+      if (m.kind !== "user" && m.mail?.from !== "user" && copyText.trim()) {
+        const replyActions = el("div", "reply-actions");
+        replyActions.setAttribute("role", "toolbar");
+        replyActions.setAttribute("aria-label", "Response actions");
+        replyActions.append(
+          messageCopyButton(() => copyText, {
+            labeled: true,
+            title: "Copy Markdown response",
+          }),
+        );
+        if (setQuote) {
+          const quoteBtn = el("button", "reply-action-btn");
+          quoteBtn.type = "button";
+          quoteBtn.title = "Quote in reply";
+          quoteBtn.setAttribute("aria-label", "Quote in reply");
+          const quoteGlyph = el("span");
+          icon(quoteGlyph, "cite");
+          quoteBtn.append(quoteGlyph, el("span", "", "Quote"));
+          quoteBtn.onclick = () => setQuote({ key, text: copyText });
+          replyActions.append(quoteBtn);
+        }
+        article.append(replyActions);
       }
     }
     return article;

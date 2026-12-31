@@ -29,11 +29,30 @@ export function mediaUrl(projectId, path) {
   return `/api/projects/${encodeURIComponent(projectId)}/media?path=${encodeURIComponent(path)}`;
 }
 
+function downloadHrefFor(videoSrc) {
+  if (!videoSrc) return "";
+  try {
+    const base =
+      typeof location !== "undefined" ? location.href : "http://localhost/";
+    const url = new URL(videoSrc, base);
+    const match = /^(\/api\/projects\/[a-f0-9]{24}(?:-analysis)?)\/media$/.exec(
+      url.pathname,
+    );
+    const path = url.searchParams.get("path");
+    if (match && path) {
+      return `${match[1]}/file?download=1&path=${encodeURIComponent(path)}`;
+    }
+  } catch {}
+  return videoSrc;
+}
+
 export function mountVideoPlayer(
   container,
   { src, initialTime, tick, events = [], label = "Video" } = {},
 ) {
   const doc = container.ownerDocument;
+  const listeners = new AbortController();
+  const { signal } = listeners;
   const player = doc.createElement("div");
   player.className = "pi-video-player";
   const video = doc.createElement("video");
@@ -52,29 +71,106 @@ export function mountVideoPlayer(
   );
   const nextFrame = makeAction(doc, "next", "Next frame", "pi-frame-next");
   const speed = makeSpeedSelect(doc);
+  const loopBtn = doc.createElement("button");
+  loopBtn.type = "button";
+  loopBtn.className = "pi-video-loop";
+  loopBtn.textContent = "Loop";
+  loopBtn.title = "Toggle loop playback";
+  loopBtn.setAttribute("aria-pressed", "false");
+  loopBtn.onclick = () => {
+    video.loop = !video.loop;
+    loopBtn.setAttribute("aria-pressed", String(video.loop));
+  };
+  let pipBtn = null;
+  if (
+    doc.pictureInPictureEnabled &&
+    typeof video.requestPictureInPicture === "function"
+  ) {
+    pipBtn = doc.createElement("button");
+    pipBtn.type = "button";
+    pipBtn.className = "pi-video-pip";
+    pipBtn.textContent = "PiP";
+    pipBtn.title = "Picture-in-Picture";
+    pipBtn.setAttribute("aria-pressed", "false");
+    pipBtn.onclick = async () => {
+      try {
+        if (
+          doc.pictureInPictureElement === video &&
+          typeof doc.exitPictureInPicture === "function"
+        ) {
+          await doc.exitPictureInPicture();
+        } else {
+          await video.requestPictureInPicture();
+        }
+      } catch {}
+    };
+    video.addEventListener(
+      "enterpictureinpicture",
+      () => pipBtn.setAttribute("aria-pressed", "true"),
+      { signal },
+    );
+    video.addEventListener(
+      "leavepictureinpicture",
+      () => pipBtn.setAttribute("aria-pressed", "false"),
+      { signal },
+    );
+  }
+  const meta = doc.createElement("span");
+  meta.className = "pi-video-meta";
   const position = doc.createElement("output");
   position.className = "pi-video-position";
   position.textContent = "0:00";
-  controls.append(previousFrame, nextFrame, speed, position);
+  controls.append(previousFrame, nextFrame, speed, loopBtn);
+  if (pipBtn) controls.append(pipBtn);
+  controls.append(meta, position);
   player.append(video, controls);
   container.replaceChildren(player);
+
+  let disposed = false;
+  let errorBanner = null;
+  function clearErrorBanner() {
+    errorBanner?.remove();
+    errorBanner = null;
+  }
+  function showErrorBanner() {
+    if (disposed || !player.isConnected) return;
+    clearErrorBanner();
+    const banner = doc.createElement("div");
+    banner.className = "pi-video-error";
+    banner.setAttribute("role", "alert");
+    const msg = doc.createElement("span");
+    msg.textContent =
+      "Browser could not decode this video codec (H.264 / VP9 / AV1 recommended). Download to play locally.";
+    banner.append(msg);
+    const downloadHref = downloadHrefFor(src);
+    if (downloadHref) {
+      const link = doc.createElement("a");
+      link.className = "pi-video-error-download";
+      link.href = downloadHref;
+      link.download = label || "video";
+      link.textContent = "Download";
+      banner.append(link);
+    }
+    errorBanner = banner;
+    player.append(banner);
+  }
 
   const clock = frameClock(video, src);
   let indexing = false;
   async function seekFrame(resolveTime) {
-    if (indexing) return;
+    if (indexing || disposed) return;
     indexing = true;
     previousFrame.disabled = nextFrame.disabled = true;
     video.pause();
     position.textContent = "Reading frames…";
     try {
       const time = await resolveTime();
-      if (player.isConnected) {
+      if (!disposed && player.isConnected) {
         video.currentTime = time;
         position.textContent = time.toFixed(3) + " s";
       }
     } catch (e) {
-      position.textContent = e.message;
+      if (!disposed) position.textContent = e.message;
     } finally {
       indexing = false;
       previousFrame.disabled = nextFrame.disabled = false;
@@ -121,7 +217,7 @@ export function mountVideoPlayer(
     markersBar.className = "tick-markers";
     async function drawMarkers() {
       const pts = await clock.times().catch(() => null);
-      if (!pts || !player.isConnected) return;
+      if (disposed || !pts || !player.isConnected) return;
       markersBar.replaceChildren();
       for (const m of markers) {
         const t = m.time != null ? Number(m.time) : pts[asFrame(m.tick)];
@@ -140,28 +236,57 @@ export function mountVideoPlayer(
       }
     }
     player.append(markersBar, settings);
-    video.addEventListener("loadedmetadata", drawMarkers, { once: true });
+    video.addEventListener("loadedmetadata", drawMarkers, { once: true, signal });
   }
   previousFrame.onclick = () => stepFrame(-1);
   nextFrame.onclick = () => stepFrame(1);
   speed.onchange = () => {
     video.playbackRate = Number(speed.value);
   };
-  video.addEventListener("loadedmetadata", () => {
-    if (Number.isFinite(Number(initialTime)) && initialTime != null)
-      video.currentTime = Math.min(Number(initialTime), video.duration);
-    else if (tick != null) seekFrame(() => clock.at(asFrame(Number(tick))));
-  });
-  video.addEventListener("timeupdate", () => {
-    const min = Math.floor(video.currentTime / 60);
-    const sec = Math.floor(video.currentTime % 60)
-      .toString()
-      .padStart(2, "0");
-    position.textContent = `${min}:${sec}`;
-  });
+  video.addEventListener(
+    "loadedmetadata",
+    () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        meta.textContent = `${video.videoWidth}×${video.videoHeight}`;
+      }
+      if (Number.isFinite(Number(initialTime)) && initialTime != null) {
+        const targetTime = Number(initialTime);
+        video.currentTime = Number.isFinite(video.duration)
+          ? Math.min(targetTime, video.duration)
+          : targetTime;
+      } else if (tick != null) {
+        seekFrame(() => clock.at(asFrame(Number(tick))));
+      }
+    },
+    { signal },
+  );
+  video.addEventListener(
+    "loadeddata",
+    () => clearErrorBanner(),
+    { signal },
+  );
+  video.addEventListener(
+    "error",
+    () => showErrorBanner(),
+    { signal },
+  );
+  video.addEventListener(
+    "timeupdate",
+    () => {
+      const min = Math.floor(video.currentTime / 60);
+      const sec = Math.floor(video.currentTime % 60)
+        .toString()
+        .padStart(2, "0");
+      position.textContent = `${min}:${sec}`;
+    },
+    { signal },
+  );
   return {
     video,
     dispose() {
+      disposed = true;
+      listeners.abort();
+      clearErrorBanner();
       video.pause();
       video.removeAttribute("src");
       video.load();

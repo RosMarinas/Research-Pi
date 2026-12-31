@@ -62,7 +62,12 @@ export function mountExperimentHistory(root, fetchHistory, context) {
       );
       return;
     }
-    if (mode.value === "graph") return drawTracks(list, matches);
+    if (mode.value === "graph") {
+      const authoritativeTrack = (records || []).find(
+        (r) => typeof r?.activeTrackRef === "string",
+      )?.activeTrackRef;
+      return drawTracks(list, matches, { activeTrack: authoritativeTrack });
+    }
     if (mode.value === "compare") return compareExperiments(list, matches);
     for (const r of matches.slice(0, limit)) {
       const item = node("details", "", "experiment-event");
@@ -70,17 +75,25 @@ export function mountExperimentHistory(root, fetchHistory, context) {
       item.open = expanded.has(key);
       const summary = node("summary");
       const at = Date.parse(r.at);
-      const meta = node(
-        "small",
-        [
-          Number.isFinite(at) ? date.format(at) : "",
-          r.kind === "transition"
-            ? "Track pivot"
-            : judgments[r.judgment] || "Experiment",
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      );
+      const judgmentKey =
+        r.kind === "transition"
+          ? "transition"
+          : Object.hasOwn(judgments, r.judgment)
+            ? r.judgment
+            : "";
+      const judgmentLabel =
+        r.kind === "transition"
+          ? "Track pivot"
+          : judgments[r.judgment] || "Experiment";
+      const meta = node("small", "", "experiment-meta");
+      if (Number.isFinite(at))
+        meta.append(node("span", date.format(at), "experiment-date"));
+      const badge = node("span", judgmentLabel, "experiment-judgment");
+      if (judgmentKey) {
+        badge.dataset.judgment = judgmentKey;
+        item.dataset.judgment = judgmentKey;
+      }
+      meta.append(badge);
       summary.append(meta, node("strong", r.title));
       const takeaway = r.fields.find(
         ([label]) => label === (r.kind === "transition" ? "Pivot reason" : "Conclusion"),

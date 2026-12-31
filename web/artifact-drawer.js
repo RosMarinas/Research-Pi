@@ -3,7 +3,7 @@ import { element } from "./ui.js";
 import { imageBlob } from "./image-data.js";
 import { actionIcon } from "./icons.js";
 
-const videoExtensions = new Set(["mp4", "m4v", "webm", "mov"]);
+const videoExtensions = new Set(["mp4", "m4v", "webm", "mov", "ogv", "mkv"]);
 const imageExtensions = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
 
 function inferKind(path, hint) {
@@ -86,6 +86,28 @@ function currentArtifacts(surface) {
     };
     items.set(artifactKey(item), item);
   }
+  for (const video of root.querySelectorAll("video[data-project-file]")) {
+    if (
+      video.closest(
+        ".pi-code-block, .pi-image-lightbox, .pi-image-compare-dialog, .pi-video-compare-dialog",
+      )
+    )
+      continue;
+    const path = video.dataset.projectFile || "";
+    if (!path) continue;
+    const item = {
+      kind: "video",
+      path,
+      label: video.getAttribute("aria-label") || path.split("/").at(-1) || "Video",
+      entryId:
+        video.closest("article")?.dataset.entryId ||
+        video.closest("article")?.id ||
+        "",
+      element: video,
+    };
+    const key = artifactKey(item);
+    if (!items.has(key)) items.set(key, item);
+  }
   return [...items.values()];
 }
 
@@ -144,12 +166,13 @@ export function mountArtifactDrawer(
     return api("/api/projects/" + encodeURIComponent(id) + "/file-tree?dir=" + encodeURIComponent(dir));
   }, onFile);
 
-  let items = [], historical = [];
+  let items = [], historical = [], worktreeVideos = [];
   let historyRead;
   let activeKind = "worktree";
   let changesOnly = false;
   const selected = new Set();
   const thumbnailUrls = new Set();
+  const thumbnailVideos = new Set();
   let request = 0;
   let lastMediaSignature = null;
 
@@ -163,6 +186,14 @@ export function mountArtifactDrawer(
   function clearThumbs() {
     for (const url of thumbnailUrls) URL.revokeObjectURL(url);
     thumbnailUrls.clear();
+    for (const video of thumbnailVideos) {
+      try {
+        video.pause();
+        video.removeAttribute("src");
+        video.load?.();
+      } catch {}
+    }
+    thumbnailVideos.clear();
   }
 
   function choose(key) {
@@ -186,9 +217,12 @@ export function mountArtifactDrawer(
   }
 
   function renderMedia(force = false) {
+    const project = getProject();
     const visible = items.filter(item => item.kind === activeKind);
     const sig =
       activeKind +
+      "\0" +
+      (project?.id || "") +
       "\0" +
       visible
         .map((item) => {
@@ -216,12 +250,46 @@ export function mountArtifactDrawer(
       preview.className = "pi-artifact-preview";
       preview.title = `Open ${item.label}`;
       const thumbnail = item.kind === "image" ? thumbFor(item) : "";
+      const videoThumbSrc =
+        item.kind === "video"
+          ? item.path && project?.id
+            ? `/api/projects/${encodeURIComponent(project.id)}/media?path=${encodeURIComponent(item.path)}#t=0.001`
+            : item.url || ""
+          : "";
       if (thumbnail) {
         const image = documentRoot.createElement("img");
         image.src = thumbnail;
         image.loading = "lazy";
         image.alt = "";
         preview.append(image);
+      } else if (videoThumbSrc) {
+        const thumb = documentRoot.createElement("video");
+        thumb.className = "pi-artifact-video-thumb";
+        thumb.preload = "metadata";
+        thumb.muted = true;
+        thumb.playsInline = true;
+        thumb.tabIndex = -1;
+        thumb.setAttribute("aria-hidden", "true");
+        thumb.src = videoThumbSrc;
+        thumbnailVideos.add(thumb);
+        thumb.addEventListener("error", () => {
+          if (!thumbnailVideos.has(thumb)) return;
+          thumbnailVideos.delete(thumb);
+          try {
+            thumb.pause();
+            thumb.removeAttribute("src");
+            thumb.load?.();
+          } catch {}
+          const fallback = documentRoot.createElement("span");
+          fallback.className = "pi-artifact-kind";
+          fallback.textContent = "VID";
+          preview.replaceChildren(fallback);
+        });
+        const playBadge = documentRoot.createElement("span");
+        playBadge.className = "pi-artifact-play-badge";
+        playBadge.setAttribute("aria-hidden", "true");
+        playBadge.textContent = "▶";
+        preview.append(thumb, playBadge);
       } else {
         const icon = documentRoot.createElement("span");
         icon.className = "pi-artifact-kind";
@@ -255,7 +323,10 @@ export function mountArtifactDrawer(
     if (!visible.length) {
       const empty = documentRoot.createElement("p");
       empty.className = "pi-artifact-empty";
-      empty.textContent = activeKind === "image" ? "No images in this chat" : "No videos in this chat";
+      empty.textContent =
+        activeKind === "image"
+          ? "No images in this chat"
+          : "No videos in this worktree";
       grid.append(empty);
     }
     const picked = items.filter((item) => selected.has(artifactKey(item)));
@@ -305,7 +376,10 @@ export function mountArtifactDrawer(
     redraw = requestAnimationFrame(() => {
       redraw = 0;
       if (panel.hidden || grid.hidden) return;
-      items = mergeArtifacts(currentArtifacts(root), historical);
+      items = mergeArtifacts(
+        currentArtifacts(root),
+        activeKind === "video" ? [...historical, ...worktreeVideos] : historical,
+      );
       renderMedia();
     });
   });
@@ -336,20 +410,44 @@ export function mountArtifactDrawer(
     }
     const target = files ? treeBox : grid;
     target.setAttribute("aria-busy", "true");
-    let history;
-    try {
-      historyRead ??= getHistoricalArtifacts();
-      history = await historyRead;
-    } catch (error) {
-      if (turn !== request) return;
-      historyRead = undefined;
-      history = [];
-      refresh.title = "Retry loading history · " + error.message;
-    }
+    const id = getProject()?.id;
+    const [history, discoveredVideos] = await Promise.all([
+      (async () => {
+        try {
+          historyRead ??= getHistoricalArtifacts();
+          return await historyRead;
+        } catch (error) {
+          if (turn === request) {
+            historyRead = undefined;
+            refresh.title = "Retry loading history · " + error.message;
+          }
+          return [];
+        }
+      })(),
+      kind === "video" && id
+        ? api("/api/projects/" + encodeURIComponent(id) + "/file-search?kind=video")
+            .then((result) =>
+              Array.isArray(result?.files)
+                ? result.files
+                    .filter((f) => f && typeof f.path === "string" && f.path)
+                    .map((f) => ({
+                      kind: "video",
+                      path: f.path,
+                      label: f.path.split("/").at(-1) || f.path,
+                    }))
+                : [],
+            )
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
     if (turn !== request) return;
     historical = history;
+    worktreeVideos = kind === "video" ? discoveredVideos : [];
     target.removeAttribute("aria-busy");
-    items = mergeArtifacts(currentArtifacts(root), historical);
+    items = mergeArtifacts(
+      currentArtifacts(root),
+      kind === "video" ? [...historical, ...worktreeVideos] : historical,
+    );
     if (kind === "chat") tree.show({ items, cwd: getProject()?.cwd });
     else {
       renderMedia();
@@ -380,6 +478,7 @@ export function mountArtifactDrawer(
     grid.removeAttribute("aria-busy");
     items = [];
     historical = [];
+    worktreeVideos = [];
     historyRead = undefined;
     selected.clear();
     panel.hidden = true;
@@ -391,6 +490,7 @@ export function mountArtifactDrawer(
     request++;
     historyRead = undefined;
     historical = [];
+    worktreeVideos = [];
     items = [];
     selected.clear();
     lastMediaSignature = null;
