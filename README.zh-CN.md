@@ -12,8 +12,8 @@
 面向科研的多 Agent 工作台（基于 **Pi Core 1.10.0**，支持 macOS、Linux 与 WSL2）。它关心的不只是“代码跑没跑通”，而是：**实验是否检验了预期假设、证据支持什么结论、下一步做什么最有信息量**。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-zh-dark.png">
-  <img alt="Research Pi Web Hub 分屏展示 Leader 的风电预测对比表和 Analysis 的误差曲线" src="docs/assets/web-hub-zh.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-zh-dark.webp">
+  <img alt="Research Pi Web Hub 分屏展示 Leader 的风电预测对比表和 Analysis 的误差曲线" src="docs/assets/web-hub-zh.webp">
 </picture>
 
 *在 Wind Atlas 演示项目中，Leader 派发预测任务，Analysis 同屏复核结果。图中使用模拟数据。*
@@ -35,7 +35,7 @@
 
 | 双 Session 工作台 | 架构总览 |
 |---|---|
-| ![Research Pi 双 Session 工作台](docs/assets/dual-session-workbench.png) | ![Research Pi 架构图](docs/assets/research-pi-architecture.png) |
+| ![Research Pi 双 Session 工作台](docs/assets/dual-session-workbench.webp) | ![Research Pi 架构图](docs/assets/research-pi-architecture.webp) |
 
 ## 快速开始
 

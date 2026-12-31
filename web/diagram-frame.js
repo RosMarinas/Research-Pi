@@ -33,7 +33,7 @@ window.addEventListener("message", async (event) => {
           darkMode: input.dark,
         }
       : {};
-    mermaid.initialize({
+    window.mermaid.initialize({
       startOnLoad: false,
       theme: colors ? "base" : input.dark ? "dark" : "default",
       securityLevel: "strict",
@@ -45,7 +45,7 @@ window.addEventListener("message", async (event) => {
         fontFamily: "system-ui, sans-serif",
       },
     });
-    const { svg } = await mermaid.render("drawing-" + current, input.source);
+    const { svg } = await window.mermaid.render("drawing-" + current, input.source);
     if (revision !== current) return;
     const template = document.createElement("template");
     template.innerHTML = svg;

@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { ensureTwinFiles } from "./companion-twin.mjs";
+import { readJsonSafeSync as readJsonSafe, writeAtomicSync as writeAtomic } from "./fs-atomic.mjs";
 
 const ROUTINE_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -62,18 +62,6 @@ export const DEFAULT_ROUTINES = [
 		description: "Sunday 10:00 reflection summarizing verbatim researcher shifts and card dismissal feedback into 0-3 MIND approval proposals.",
 	},
 ];
-
-function writeAtomic(filePath, content) {
-	mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-	writeFileSync(tmp, content, { mode: 0o600 });
-	renameSync(tmp, filePath);
-}
-
-function readJsonSafe(filePath, fallback) {
-	if (!existsSync(filePath)) return fallback;
-	try { return JSON.parse(readFileSync(filePath, "utf8")); } catch { return fallback; }
-}
 
 export function routinesPath(root) {
 	return join(root, "routines.json");

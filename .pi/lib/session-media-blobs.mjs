@@ -11,7 +11,9 @@ export const MIME_TO_EXT = {
 	"image/webp": "webp",
 	"image/gif": "gif",
 };
-export const EXTERNALIZE_MIN_BYTES = 8 * 1024;
+// Every supported, nonempty image has one content identity, including small
+// images repeated across messages, forks and subagent sessions.
+export const EXTERNALIZE_MIN_BYTES = 1;
 export const COMPRESS_MIN_BYTES = 256 * 1024;
 export const DEFAULT_MAX_HYDRATED_IMAGES = 24;
 
@@ -57,8 +59,8 @@ export function blobFilePath(blobsDir, blobRef, mimeType) {
 	return join(dir, ref.slice(0, 2), `${ref}.${ext}`);
 }
 
-/** Store base64-encoded image bytes atomically by SHA-256 content hash. */
-export function writeImageBlobSync(blobsDir, base64Data, mimeType) {
+/** The extension is a lookup hint, not part of the image identity. */
+function imageBlob(blobsDir, base64Data, mimeType, drySeenRefs) {
 	if (typeof base64Data !== "string" || !base64Data) {
 		throw new Error("Invalid base64 image payload");
 	}
@@ -67,9 +69,13 @@ export function writeImageBlobSync(blobsDir, base64Data, mimeType) {
 		throw new Error("Empty image payload");
 	}
 	const blobRef = createHash("sha256").update(bytes).digest("hex");
-	const target = blobFilePath(blobsDir, blobRef, mimeType);
+	const existing = candidateBlobPaths(blobsDir, blobRef, mimeType).find(existsSync);
+	const target = existing ?? blobFilePath(blobsDir, blobRef, mimeType);
 	let created = false;
-	if (!existsSync(target)) {
+	if (drySeenRefs) {
+		created = !existing && !drySeenRefs.has(blobRef);
+		drySeenRefs.add(blobRef);
+	} else if (!existing) {
 		mkdirSync(dirname(target), { recursive: true });
 		const tmpPath = `${target}.${process.pid}.${randomUUID()}.tmp`;
 		try {
@@ -84,6 +90,11 @@ export function writeImageBlobSync(blobsDir, base64Data, mimeType) {
 		}
 	}
 	return { blobRef, bytes: bytes.length, mimeType, path: target, created };
+}
+
+/** Store the original decoded bytes, without resizing or transcoding. */
+export function writeImageBlobSync(blobsDir, base64Data, mimeType) {
+	return imageBlob(blobsDir, base64Data, mimeType);
 }
 
 function candidateBlobPaths(blobsDir, blobRef, mimeType) {
@@ -137,38 +148,22 @@ export function externalizeContentBlocksSync(blocks, blobsDir, options = {}) {
 		return { blocks, changed: false, extracted: 0, created: 0, deduplicated: 0, blobBytesWritten: 0 };
 	}
 	const minBytes = Number.isFinite(options.minBytes) ? options.minBytes : EXTERNALIZE_MIN_BYTES;
-	let needsWork = false;
-	for (const item of blocks) {
-		if (
-			item?.type === "image"
-			&& typeof item.data === "string"
-			&& MIME_TO_EXT[item.mimeType]
-			&& estimateBase64Bytes(item.data) >= minBytes
-		) {
-			needsWork = true;
-			break;
-		}
-	}
-	if (!needsWork) {
-		return { blocks, changed: false, extracted: 0, created: 0, deduplicated: 0, blobBytesWritten: 0 };
-	}
-
-	let changed = false;
+	let next;
 	let extracted = 0;
 	let created = 0;
 	let deduplicated = 0;
 	let blobBytesWritten = 0;
-	const next = blocks.map((item) => {
+	for (const [index, item] of blocks.entries()) {
 		if (
 			item?.type !== "image"
-			|| typeof item.data !== "string"
-			|| !MIME_TO_EXT[item.mimeType]
+			|| typeof item.data !== "string" || !item.data
+			|| !Object.hasOwn(MIME_TO_EXT, item.mimeType)
 			|| estimateBase64Bytes(item.data) < minBytes
-		) {
-			return item;
-		}
-		const res = writeImageBlobSync(blobsDir, item.data, item.mimeType);
-		changed = true;
+		) continue;
+		const { data, ...metadata } = item;
+		const res = imageBlob(blobsDir, data, item.mimeType, options.drySeenRefs);
+		next ??= blocks.slice();
+		next[index] = { ...metadata, blobRef: res.blobRef, bytes: res.bytes };
 		extracted += 1;
 		if (res.created) {
 			created += 1;
@@ -176,16 +171,8 @@ export function externalizeContentBlocksSync(blocks, blobsDir, options = {}) {
 		} else {
 			deduplicated += 1;
 		}
-		return {
-			type: "image",
-			mimeType: item.mimeType,
-			blobRef: res.blobRef,
-			bytes: res.bytes,
-			...(Number.isFinite(item.width) ? { width: item.width } : {}),
-			...(Number.isFinite(item.height) ? { height: item.height } : {}),
-		};
-	});
-	return { blocks: next, changed, extracted, created, deduplicated, blobBytesWritten };
+	}
+	return { blocks: next ?? blocks, changed: !!next, extracted, created, deduplicated, blobBytesWritten };
 }
 
 /**
@@ -266,6 +253,7 @@ export function hydrateContextImages(messages, blobsDir, options = {}) {
 	}
 
 	const nextMessages = messages.slice();
+	const payloads = new Map();
 	for (const [msgIdx, coords] of hydrateByCoord.entries()) {
 		const msg = messages[msgIdx];
 		const nextContent = msg.content.slice();
@@ -280,24 +268,23 @@ export function hydrateContextImages(messages, blobsDir, options = {}) {
 				};
 				continue;
 			}
-			let raw = null;
-			try {
-				raw = blobsDir ? readImageBlobSync(blobsDir, block.blobRef, block.mimeType) : null;
-			} catch {
-				raw = null;
+			const { blobRef, bytes, ...metadata } = block;
+			if (!payloads.has(blobRef)) {
+				try {
+					payloads.set(blobRef, readImageBlobSync(blobsDir, blobRef, block.mimeType)?.toString("base64"));
+				} catch {
+					payloads.set(blobRef, null);
+				}
 			}
-			if (!raw) {
+			const data = payloads.get(blobRef);
+			if (!data) {
 				nextContent[blockIdx] = {
 					type: "text",
 					text: `[Image unavailable: blobRef=${shortRef}]`,
 				};
 				continue;
 			}
-			nextContent[blockIdx] = {
-				type: "image",
-				mimeType: block.mimeType,
-				data: raw.toString("base64"),
-			};
+			nextContent[blockIdx] = { ...metadata, data };
 		}
 		nextMessages[msgIdx] = { ...msg, content: nextContent };
 	}

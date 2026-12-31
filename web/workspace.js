@@ -699,7 +699,7 @@ function makeRuntime(id) {
     }
     return expLoader();
   };
-  const treeTab = make("button", "", "Tree"),
+  const treeTab = make("button", "", "Graph"),
     lanes = make("div", "runtime-timeline");
   lanes.hidden = true;
   let version = 0;
@@ -717,6 +717,7 @@ function makeRuntime(id) {
       ]);
       if (turn === version && panel.isConnected)
         drawDelegationTree(lanes, board, {
+          getRuntime: () => runtimeCache.get(p.id),
           open: (actorId) =>
             openTile(
               p,

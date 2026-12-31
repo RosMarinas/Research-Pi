@@ -12,8 +12,8 @@ English · [简体中文](README.zh-CN.md)
 A research-first multi-agent workbench for AI, robotics, communications, optimization, and simulation. It cares about more than whether code compiles—it tracks whether an experiment tested your hypothesis, what conclusions the evidence supports, and what to run next.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-dark.png">
-  <img alt="Research Pi Web Hub with the Leader’s wind power forecast table and the Analysis error chart side by side" src="docs/assets/web-hub.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/web-hub-dark.webp">
+  <img alt="Research Pi Web Hub with the Leader’s wind power forecast table and the Analysis error chart side by side" src="docs/assets/web-hub.webp">
 </picture>
 
 *In the Wind Atlas demo, Leader delegates the forecast comparison while Analysis reviews the results using simulated data.*
@@ -35,7 +35,7 @@ In real research, work spans days, branches, and dozens of runs—an ordinary ch
 
 | Dual-Session Workbench | Architecture Overview |
 |---|---|
-| ![Dual-Session Workbench](docs/assets/dual-session-workbench.png) | ![Research Pi Architecture](docs/assets/research-pi-architecture.png) |
+| ![Dual-Session Workbench](docs/assets/dual-session-workbench.webp) | ![Research Pi Architecture](docs/assets/research-pi-architecture.webp) |
 
 ## Quick Start
 

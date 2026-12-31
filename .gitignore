@@ -21,6 +21,7 @@ node_modules
 .pi/web/
 .pi/web-ui/
 web/.local/
+/web/dist/
 .pi/capabilities/
 .pi/context-artifacts/
 /tmp/pi/

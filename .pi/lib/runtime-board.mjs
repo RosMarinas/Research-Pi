@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { runtimeActorRetired, RESEARCH_LEADER_ACTOR_ID, runtimeActorBackend, runtimeActorTarget } from "./research-runtime.mjs";
+import { latestActionsByActor } from "./runtime-projection.mjs";
 
 const ACTIVE_ACTION_STATUSES = new Set(["starting", "running", "cancelling"]);
 const OPEN_MESSAGE_STATUSES = new Set(["queued", "delivered"]);
@@ -13,12 +14,6 @@ function inline(value, limit = 240) {
 function shortId(value, length = 10) {
 	const text = String(value ?? "");
 	return text.length <= length ? text : text.slice(-length);
-}
-
-function latestActionsByActor(actions = []) {
-	const latest = new Map();
-	for (const action of actions) latest.set(action.actorId, action);
-	return latest;
 }
 
 function actorState(actor, action, attachment) {

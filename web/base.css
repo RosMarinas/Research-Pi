@@ -93,7 +93,7 @@ body {
   margin: 0;
   color: var(--ink);
   background: var(--surface);
-  font: 15px/1.65 var(--body-font);
+  font: 14.75px/1.55 var(--body-font);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -466,28 +466,37 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; backg
 #workspace-menu { position: absolute; top: 8px; right: 8px; z-index: 2; }
 
 /* Rich Markdown, Diagrams, Math & Code Blocks */
-.rich { min-width: 0; line-height: 1.75; overflow-wrap: anywhere; }
+.rich { min-width: 0; line-height: 1.56; overflow-wrap: anywhere; }
 .rich > :first-child { margin-top: 0; }
 .rich > :last-child { margin-bottom: 0; }
-.rich :is(p, ul, ol, blockquote, pre, table, .katex-display) { margin: 0.7em 0; }
+.rich :is(p, ul, ol, blockquote, pre, table) { margin: 0.45em 0; }
 .rich :is(ul, ol) { padding-left: 1.5em; }
+.rich li + li { margin-top: 0.14em; }
+.rich li > p { margin: 0.18em 0; }
+.rich li > :first-child { margin-top: 0; }
+.rich li > :last-child { margin-bottom: 0; }
+.rich hr { border: 0; border-top: 1px solid var(--line); margin: 0.72em 0; }
+.rich :is(h1, h2, h3, h4) { line-height: 1.32; margin-block: 0.82em 0.28em; }
+.rich hr + :is(h1, h2, h3, h4) { margin-top: 0.52em; }
 .rich blockquote { border-left: 3px solid var(--theme-emphasis, var(--line)); margin-left: 0; padding-left: 1em; color: var(--muted); background: var(--theme-quote); }
 .rich a { color: var(--primary); text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .rich code { border-radius: 4px; background: var(--surface-container); padding: 0.12em 0.3em; font: 0.88em var(--mono-font); color: var(--ink); }
-.rich pre { overflow: auto; padding: 12px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-container); color: var(--ink); }
-.rich pre code { display: block; padding: 0; background: transparent; line-height: 1.55; white-space: pre; color: var(--muted); }
-.rich .pi-table-wrap { overflow-x: auto; overscroll-behavior-inline: contain; max-width: 100%; margin: 10px 0; border-radius: 8px; }
+.rich pre { overflow: auto; padding: 10px 13px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-container); color: var(--ink); }
+.rich pre code { display: block; padding: 0; background: transparent; line-height: 1.52; white-space: pre; color: var(--muted); }
+.rich .pi-table-wrap { overflow-x: auto; overscroll-behavior-inline: contain; max-width: 100%; margin: 7px 0; border-radius: 8px; }
 .rich table { display: table; width: 100%; overflow-wrap: normal; border-collapse: collapse; font-size: 0.92em; }
-.rich :is(th, td) { padding: 6px 9px; border: 1px solid var(--line); text-align: left; }
+.rich :is(th, td) { padding: 5px 9px; border: 1px solid var(--line); text-align: left; }
 .rich [align="right"] { text-align: right; }
 .rich [align="center"] { text-align: center; }
 .rich th { background: var(--surface-container); white-space: nowrap; word-break: keep-all; color: var(--ink); }
 .rich :is(td, th) code { white-space: nowrap; }
-.rich img { display: block; max-width: min(100%, 680px); max-height: 65vh; margin: 12px 0; border-radius: 9px; object-fit: contain; width: auto; height: auto; }
-.rich .katex-display { overflow-x: auto; overflow-y: hidden; padding: 2px 0 5px; }
+.rich img { display: block; max-width: min(100%, 680px); max-height: 65vh; margin: 8px 0; border-radius: 9px; object-fit: contain; width: auto; height: auto; }
+.rich .pi-display-math { margin: 0.45em 0; overflow-x: auto; overflow-y: hidden; }
+.rich .katex-display { margin: 0.35em 0; overflow-x: auto; overflow-y: hidden; padding: 1px 0 3px; }
+.rich .pi-display-math .katex-display { margin: 0; }
 .rich .katex { font-size: 1.04em; }
 
-pi-diagram { display: block; margin: 0.65em 0; min-width: 0; }
+pi-diagram { display: block; margin: 0.52em 0; min-width: 0; }
 pi-diagram details { color: var(--muted); font-size: 12px; }
 pi-diagram summary { cursor: pointer; }
 pi-diagram .diagram-error { white-space: pre-wrap; font-size: 12px; color: var(--error); }
@@ -497,7 +506,7 @@ pi-diagram > img[hidden] { display: none; }
 
 .pi-code-block {
   min-width: 0;
-  margin: 0.85em 0;
+  margin: 0.6em 0;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -537,10 +546,10 @@ pi-diagram > img[hidden] { display: none; }
 .pi-code-wrap { font-size: 12px; }
 .pi-code-wrap[aria-pressed="true"] { color: var(--primary); background: var(--surface); }
 .pi-code-copy:hover, .pi-code-wrap:hover { border-color: var(--line); background: var(--surface); }
-.pi-code-block > pre, .rich .pi-code-block > pre { max-width: 100%; margin: 0; padding: 11px 13px; overflow: auto; border: 0; border-radius: 0; background: transparent; color: var(--ink); font: 13px/1.6 var(--mono-font); tab-size: 2; }
+.pi-code-block > pre, .rich .pi-code-block > pre { max-width: 100%; margin: 0; padding: 9px 12px; overflow: auto; border: 0; border-radius: 0; background: transparent; color: var(--ink); font: 12.75px/1.52 var(--mono-font); tab-size: 2; }
 .pi-code-block pre > code { display: block; min-width: max-content; padding: 0; background: transparent; font: inherit; line-height: inherit; white-space: pre; }
 .pi-code-block pre > code:has(.pi-code-line) { white-space: normal; }
-.pi-code-block .pi-code-line { display: block; min-height: 1.6em; padding: 0 2px; white-space: pre; }
+.pi-code-block .pi-code-line { display: block; min-height: 1.52em; padding: 0 2px; white-space: pre; }
 .pi-code-block .pi-code-line.is-target-line { border-radius: 3px; background: color-mix(in srgb, var(--primary) 14%, transparent); }
 .pi-code-block:not(.is-wrapped) > pre {
   scrollbar-width: thin;

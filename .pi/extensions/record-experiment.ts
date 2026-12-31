@@ -1,9 +1,9 @@
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHash } from "node:crypto";
 import { CONFIG_DIR_NAME, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { sha256 } from "../lib/fs-atomic.mjs";
 import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
 import { captureTwinSignal, evaluateTwinStaleness, shouldCaptureExperiment } from "../lib/companion-twin.mjs";
 import {
@@ -51,10 +51,6 @@ interface ExperimentRecord {
 	sessionFile?: string;
 	model?: string;
 	recordedAtGit: GitIdentity;
-}
-
-function sha256(value: string): string {
-	return createHash("sha256").update(value).digest("hex");
 }
 
 export function sanitizeMetrics(input: unknown): Record<string, number | string> | undefined {
