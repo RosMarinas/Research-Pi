@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { Check } from "typebox/value";
 import { executeActorWatch } from "../.pi/lib/subagent-run-watch.mjs";
 import { createSubagentSessionManager } from "../.pi/lib/subagent-sessions.mjs";
 import { CODEX_ADVISOR_PROFILE } from "../.pi/lib/project-boundary.mjs";
@@ -33,6 +34,27 @@ import { buildFrontier, findQuestion, frontierDelta, frontierSummary } from "../
 import { buildProjectView, renderProjectView } from "../.pi/lib/project-view.mjs";
 import { activeWatches, experimentHistory, frontierPanel, frontierCursor } from "../web/runtime-panel.mjs";
 import { analysisSessionToolBlockReason } from "../.pi/extensions/research-runtime-sanitize.ts";
+
+test("ACP can advertise experiment metrics as a scalar map alongside linked questions", () => {
+	let tool;
+	registerEvidence({ registerTool(definition) { tool = definition; } });
+	const schema = tool.parameters;
+	assert.equal(tool.name, "record_experiment");
+	assert.doesNotMatch(JSON.stringify(schema), /"patternProperties":/);
+	const record = {
+		question: { ref: "P1", alsoAffects: [{ ref: "Q2", role: "context" }] },
+		intervention: "paired replay",
+		observation: "43 of 48",
+		validityJudgment: "valid",
+		validityChecks: ["paired"],
+		conclusion: "local only",
+	};
+	assert.ok(Check(schema, record));
+	assert.ok(Check(schema, { ...record, metrics: { correct: 43, unit: "notes" } }));
+	for (const value of [false, [43], { correct: 43 }, null]) {
+		assert.equal(Check(schema, { ...record, metrics: { invalid: value } }), false);
+	}
+});
 
 async function fixture(t, legacy = false) {
 	const root = mkdtempSync(join(tmpdir(), "pi-frontier-"));

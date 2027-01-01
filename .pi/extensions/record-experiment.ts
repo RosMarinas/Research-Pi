@@ -196,7 +196,11 @@ export default function (pi: ExtensionAPI) {
 			runId: Type.Optional(Type.String({ description: "External training/evaluation run identifier, if any" })),
 			runGitCommit: Type.Optional(Type.String({ description: "Git commit of the code that actually produced the run; do not substitute the record-time HEAD" })),
 			artifacts: Type.Optional(Type.Array(Type.String(), { maxItems: 12, description: "At most 12 concise paths or URLs to already-existing canonical evidence; never enumerate raw files" })),
-			metrics: Type.Optional(Type.Record(Type.String(), Type.Union([Type.Number(), Type.String()]), { description: 'Optional structured scalar metrics actually observed in this experiment (e.g. {"accuracy": 0.842, "val_loss": 0.193}). Omit when no quantitative metrics were measured; never invent numbers.' })),
+			// ACP omits the entire tool if a map uses patternProperties (Type.Record).
+			metrics: Type.Optional(Type.Unsafe<Record<string, number | string>>(Type.Object({}, {
+				additionalProperties: Type.Union([Type.Number(), Type.String()]),
+				description: 'Optional structured scalar metrics actually observed in this experiment (e.g. {"accuracy": 0.842, "val_loss": 0.193}). Omit when no quantitative metrics were measured; never invent numbers.',
+			}))),
 			trackRef: Type.Optional(Type.String({ description: "Exact Runtime research-track provenance when this result belongs to a non-current route" })),
 			idempotencyKey: Type.Optional(Type.String({ description: "Stable caller key for safe retries; runId plus question is used when available" })),
 		}),
