@@ -10,6 +10,7 @@ import {
 } from "./companion-federation.mjs";
 import { canonicalProjectRootForPath, isHubRole, readTwinSettings, resolveProjectEntryForCwd } from "./companion-settings.mjs";
 import { loadJSON } from "./companion-twin.mjs";
+import { buildFrontier, currentFrontierQuestion } from "./research-frontier.mjs";
 import { readProjectAnchor } from "./project-view.mjs";
 import { listResearchBranches, researchBranchContext } from "./research-branches.mjs";
 import { readRuntimeSnapshot, resolveResearchRuntime } from "./research-runtime.mjs";
@@ -282,9 +283,11 @@ function summarizeBranch(scope, snapshot, fallbackRoot) {
 		}
 		: null;
 
+	const graph=buildFrontier(snapshot??{},scope);
+	const pending=graph.nodes.filter(n=>n.pending.length).map(n=>n.question);
 	const confounders = Array.isArray(state?.unresolvedConfounders) ? state.unresolvedConfounders : [];
 	const openQuestions = Array.isArray(state?.openQuestions) ? state.openQuestions : [];
-	const openBottlenecks = [...confounders, ...openQuestions]
+	const openBottlenecks = [...pending,...confounders, ...openQuestions]
 		.map((item) => compact(item, 220))
 		.filter(Boolean)
 		.slice(0, 5);
@@ -302,7 +305,7 @@ function summarizeBranch(scope, snapshot, fallbackRoot) {
 			branchId: scope.branchId ?? null,
 			branchName: scope.branchName ?? (scope.branchId ? scope.branchId : "legacy"),
 			workspaceRoot,
-			currentQuestion: compact(state?.researchQuestion || latestTransition?.to || "", 260),
+			currentQuestion: compact(currentFrontierQuestion(graph) || state?.researchQuestion || latestTransition?.to || "", 260),
 			currentClaim: compact(state?.currentClaim || "", 320),
 			openBottlenecks,
 			latestTransition,

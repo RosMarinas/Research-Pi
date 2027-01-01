@@ -1,4 +1,5 @@
 import { createTextPreview, displayMessage } from "../.pi/lib/acp-display-message.mjs";
+import { priorDesigns } from "../.pi/lib/research-frontier.mjs";
 import { acpActivity } from "./acp-activity.mjs";
 import {sessionTransfer} from "./session-transfer.mjs";
 import { createShikiService } from "./highlight-server.mjs";
@@ -24,6 +25,7 @@ import { stopNativeRuntime } from "../.pi/lib/native-runtime-launcher.mjs";
 import { chooseFolder, droppedFolder } from "./folder-picker.mjs";
 import {
   activeWatches,
+  frontierCursor,
   actorDelegationBoard,
   actorNetwork,
   actorTimeline,
@@ -31,6 +33,7 @@ import {
   runtimeMailboxState,
   runtimeRows,
   experimentHistory,
+  frontierPanel,
 } from "./runtime-panel.mjs";
 import {
   cachedWorkspaceEntry,
@@ -718,6 +721,7 @@ const files = new Map([
     "tiles",
     "file-layout",
     "experiment-history",
+    "frontier-panel",
     "stream-view",
     "pane-poll",
     "pane-dialog",
@@ -1220,7 +1224,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
     const runtimeRoute =
-      /^\/api\/worktrees\/([a-f0-9]{24}(?:-analysis)?)\/(runtime|timeline|board|experiments|topology|memory-entry|watch-job)$/.exec(
+      /^\/api\/worktrees\/([a-f0-9]{24}(?:-analysis)?)\/(runtime|timeline|board|experiments|frontier|topology|memory-entry|watch-job)$/.exec(
         path,
       );
     if (req.method === "GET" && runtimeRoute) {
@@ -1285,6 +1289,14 @@ const server = http.createServer(async (req, res) => {
         );
       }
       const snapshot = await runtimeApi.readRuntimeSnapshot(scope);
+      if (runtimeRoute[2] === "frontier") {
+        const through = query.get("through");
+        if (through!==null && !/^\d+$/.test(through)) return output(400,{error:"Invalid frontier position"});
+        const watches = through === null ? activeWatches(await readWatches(), scope, tree.cwd, snapshot) : [];
+        const graph = frontierPanel(snapshot, scope, through === null ? undefined : Number(through), watches);
+        if(!graph.past&&!graph.nodes.length)graph.priorDesigns=await priorDesigns(snapshot,scope,root);
+        return output(200,graph);
+      }
       if (runtimeRoute[2] === "experiments") {
         const { readRecentExperiments } = await import(
           pathToFileURL(join(install, ".pi/lib/project-view.mjs"))
@@ -1306,9 +1318,11 @@ const server = http.createServer(async (req, res) => {
       const rows = runtimeRows(snapshot, scope.workspaceKey, runtimeApi);
       if (!query.has("watches") && !query.has("mailbox")) return output(200, rows);
       const mailbox = runtimeMailboxState(snapshot, runtimeApi);
+      const watches = activeWatches(await readWatches(), scope, tree.cwd, snapshot);
       return output(200, {
         rows,
-        watches: activeWatches(await readWatches(), scope, tree.cwd, snapshot),
+        frontierCursor: frontierCursor(snapshot, watches),
+        watches,
         ...mailbox,
       });
     }

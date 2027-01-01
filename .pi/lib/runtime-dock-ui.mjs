@@ -169,7 +169,9 @@ export function runtimeDockVisible(model, mode = "auto") {
 	if (mode === "off") return false;
 	if (mode === "always") return true;
 	return Boolean(
-		model.counts.active
+		model.frontier?.runningCount
+		|| model.frontier?.reviewCount
+		|| model.counts.active
 		|| model.counts.waiting
 		|| model.counts.unknown
 		|| model.counts.openMessages
@@ -229,7 +231,18 @@ export class RuntimeDockComponent {
 			unknown ? `${unknown} unknown` : "",
 			open ? `${open} open` : "",
 		].filter(Boolean).join(" · ") || "idle";
-		const state = `${leader} · ${th.fg(stateColor, `memory ${freshness}`)} · ${counters}`;
+		const frontier = this.model.frontier;
+		const frontierParts = frontier?.total > 0
+			? [
+					frontier.reviewCount ? `${frontier.reviewCount} review` : "",
+					frontier.runningCount ? `${frontier.runningCount} run` : "",
+					frontier.openCount ? `${frontier.openCount} open` : "",
+				].filter(Boolean)
+			: [];
+		const frontierBadge = frontier?.total > 0
+			? ` · ${th.fg(frontier.reviewCount ? "warning" : "accent", `F: ${frontierParts.length ? frontierParts.join(" · ") : frontier.total}`)}`
+			: "";
+		const state = `${leader} · ${th.fg(stateColor, `memory ${freshness}`)} · ${counters}${frontierBadge}`;
 		const visibleJobLimit = usable < 64 || this.density === "compact" ? 3 : 4;
 		const visibleJobs = jobs.slice(0, visibleJobLimit);
 		const jobLines = visibleJobs.map((job) => jobLine(job, th, this.currentTime));
@@ -290,6 +303,14 @@ export function runtimeDockFingerprint(model, jobs = [], density = "balanced") {
 			isCurrentSessionAttached: model?.leader?.isCurrentSessionAttached ?? null,
 		},
 		counts: model?.counts ?? {},
+		frontier: model?.frontier?.total > 0
+			? {
+					total: model.frontier.total,
+					reviewCount: model.frontier.reviewCount ?? 0,
+					runningCount: model.frontier.runningCount ?? 0,
+					openCount: model.frontier.openCount ?? 0,
+				}
+			: null,
 		jobs: liveJobs(jobs).map((job) => ({
 			id: job.id,
 			backend: job.backend ?? null,

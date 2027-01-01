@@ -547,6 +547,7 @@ async function readRuntime(p, force = false) {
     ]);
     data = {
       rows: runtime.rows ?? runtime,
+      frontierCursor: runtime.frontierCursor,
       watches: runtime.watches ?? [],
       mailboxStates: runtime.mailboxStates ?? {},
       retiredActorIds: runtime.retiredActorIds ?? [],
@@ -578,8 +579,10 @@ async function readRuntime(p, force = false) {
       actorListState(p.id).checked = 0;
       void refreshActors();
     }
-    for (const panel of canvas.querySelectorAll(".runtime-pane"))
+    for (const panel of canvas.querySelectorAll(".runtime-pane")) {
       paintRuntime(panel);
+      if (previous?.frontierCursor!==data.frontierCursor || JSON.stringify(previous?.rows)!==JSON.stringify(data.rows)) panel.refreshFrontier?.();
+    }
     for (const frame of frames.values()) {
       const summary = frame.shadowRoot?.querySelector("#runtime-count");
       if (summary) runtimeBadge(summary, p);
@@ -646,6 +649,10 @@ function makeRuntime(id) {
   bindDrag(header, runtimePane, project, id);
   header.append(menu, heading);
   const tabs = make("div", "runtime-tabs");
+  const frontierTab = make("button", "", "研究图");
+  const frontier = make("section", "rf-panel");
+  const agentTools = make("div", "runtime-tools");
+  const listTab = make("button", "", "Tasks");
   const history = make("button", "", "Experiments");
   const agents = make("button", "runtime-agents-tab", "Subagent");
   const experiments = make("div", "experiment-history");
@@ -674,7 +681,7 @@ function makeRuntime(id) {
     frame.client.openFile(path, opts);
   };
   let expLoader;
-  const load = async () => {
+  const load = async (focus) => {
     if (!expLoader) {
       const { mountExperimentHistory } = await import("./experiment-history.js");
       expLoader = mountExperimentHistory(
@@ -682,6 +689,7 @@ function makeRuntime(id) {
         () => api("/api/worktrees/" + p.id + "/experiments"),
         {
           project: p,
+          openQuestion: ref => showFrontier(ref),
           openFile: (path, opts) => {
             if (!p.connected && !browsingOffline) {
               browsingOffline = true;
@@ -697,18 +705,52 @@ function makeRuntime(id) {
         },
       );
     }
-    return expLoader();
+    return focus ? expLoader.focus(focus) : expLoader(true);
   };
-  const treeTab = make("button", "", "Graph"),
+  const treeTab = make("button", "", "Collaboration"),
     lanes = make("div", "runtime-timeline");
   lanes.hidden = true;
-  let version = 0;
+  let version = 0, graph;
+  const selectTab=tab=>{
+    frontier.hidden=tab!==frontierTab;
+    agentTools.hidden=tab!==agents;
+    for(const b of [frontierTab,history,agents])b.setAttribute("aria-pressed",String(tab===b));
+  };
+  const showFrontier=async ref=>{
+    const turn=++version;
+    selectTab(frontierTab);
+    lanes.hidden=body.hidden=experiments.hidden=true;
+    try{
+      if(!graph){
+        skeleton(frontier);
+        const {mountFrontier}=await import("./frontier-panel.js");
+        if(turn!==version)return;
+        graph=mountFrontier(frontier,{
+          read:through=>api("/api/worktrees/"+p.id+"/frontier"+(through==null?"":"?through="+through)),
+          openExperiments:focus=>show(true,focus),
+          openAgent:actor=>openTile(p,actor,id),
+          discuss:p.connected?(n,customPrompt)=>{
+            openTile(p,"leader",id);
+            const frame=frames.get(state.active);
+            const text=customPrompt||("围绕研究问题 "+n.id+" 讨论。"+n.question+"\n");
+            if(frame?.client?.insertResearchPrompt)frame.client.insertResearchPrompt(text);
+            else stageStarter(p.id,state.active,text);
+          }:null,
+        });
+      }
+      await graph.load({id:ref});
+      if (workspacePollsStarted) scheduleRuntimePoll();
+    }catch(error){frontier.textContent=error.message}
+  };
+  panel.showQuestion=showFrontier;
+  panel.refreshFrontier=()=>{if(!frontier.hidden)void graph?.refresh()};
   treeTab.onclick = async () => {
     const turn = ++version;
     body.hidden = experiments.hidden = true;
     lanes.hidden = false;
-    for (const b of [history, agents, treeTab])
-      b.setAttribute("aria-pressed", String(b === treeTab));
+    selectTab(agents);
+    listTab.setAttribute("aria-pressed","false");
+    treeTab.setAttribute("aria-pressed","true");
     skeleton(lanes);
     try {
       const [board, { drawDelegationTree }] = await Promise.all([
@@ -735,15 +777,17 @@ function makeRuntime(id) {
       if (turn === version) lanes.textContent = e.message;
     }
   };
-  function show(experimentTab) {
+  function show(experimentTab,focus) {
     version++;
+    selectTab(experimentTab?history:agents);
+    listTab.setAttribute("aria-pressed","true");
     lanes.hidden = true;
     treeTab.setAttribute("aria-pressed", "false");
     history.setAttribute("aria-pressed", String(experimentTab));
     agents.setAttribute("aria-pressed", String(!experimentTab));
     experiments.hidden = !experimentTab;
     body.hidden = experimentTab;
-    if (experimentTab) load();
+    if (experimentTab) load(focus);
     else {
       paintRuntime(panel);
       readRuntime(p);
@@ -752,9 +796,12 @@ function makeRuntime(id) {
   }
   history.onclick = () => show(true);
   agents.onclick = () => show(false);
-  tabs.append(history, agents, treeTab);
-  panel.append(header, tabs, experiments, body, lanes);
-  show(true);
+  listTab.onclick=agents.onclick;
+  frontierTab.onclick=()=>showFrontier();
+  tabs.append(frontierTab, history, agents);
+  agentTools.append(listTab,treeTab);
+  panel.append(header,tabs,frontier,experiments,agentTools,body,lanes);
+  showFrontier();
   return panel;
 }
 function paintRuntime(panel) {
@@ -823,6 +870,11 @@ function paintRuntime(panel) {
         }
       };
       body.append(button);
+      if(row.question){
+        const link=make("button","rf-actor-question",row.question.ref+" · "+row.question.question+" ↗");
+        link.onclick=()=>panel.showQuestion(row.question.ref);
+        body.append(link);
+      }
     }
   }
 }
@@ -946,6 +998,7 @@ function mountChat(content, node) {
       };
       next.signature = JSON.stringify({
         rows: next.rows,
+        frontierCursor:next.frontierCursor,
         watches: next.watches,
         mailboxStates: next.mailboxStates,
         retiredActorIds: next.retiredActorIds,
@@ -1738,6 +1791,9 @@ async function refreshLeaderStatuses() {
   leaderStatusSeeded = true;
   if (changed) nav();
 }
+function runtimePanelVisible() {
+  return Boolean(canvas.querySelector(".runtime-body:not([hidden]), .runtime-pane .rf-panel:not([hidden])"));
+}
 function startWorkspacePolls() {
   if (workspacePollsStarted) return;
   workspacePollsStarted = true;
@@ -1747,18 +1803,17 @@ function startWorkspacePolls() {
     if (
       project &&
       (project.connected || canvas.querySelector(".runtime-pane")) &&
-      !canvas.querySelector(".runtime-body:not([hidden])") &&
+      !runtimePanelVisible() &&
       Date.now() - (runtimeCache.get(project.id)?.checked || 0) >= 19000
     )
       await readRuntime(project);
   });
   scheduleRuntimePoll = pollWorkspace(
     "workspace-runtime",
-    () => (canvas.querySelector(".runtime-body:not([hidden])") ? 5000 : 20000),
+    () => (runtimePanelVisible() ? 5000 : 20000),
     () => {
       if (!project) return;
-      const visible = Boolean(canvas.querySelector(".runtime-body:not([hidden])"));
-      if (visible) return readRuntime(project);
+      if (runtimePanelVisible()) return readRuntime(project);
       if (
         (runtimeCache.get(project.id)?.watches?.length ||
           runtimeCache.get(project.id)?.pendingMailbox?.length) &&

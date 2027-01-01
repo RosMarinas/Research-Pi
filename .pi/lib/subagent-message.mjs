@@ -8,10 +8,14 @@ export const SUBAGENT_EXECUTION_DISCIPLINE = "Execute authorized tasks directly 
 
 export const SUBAGENT_TEXT_CLOSING_FORMAT = "Keep your final answer concise (aim for under 1,000 characters when possible; rely on existing logs/files for raw detail). When stopping with partial progress or a blocker, or offering a next step, include compact lines at the end: `Outcome: completed|partial|blocked` and optionally `Next: <one-line non-binding suggestion>`.";
 
-export function formatSubagentScopeConstraints({ role = "executor", writeScope, experiment, resourceClaims } = {}) {
+export function formatSubagentScopeConstraints({ role = "executor", writeScope, readOnly = false, experiment, resourceClaims } = {}) {
 	const parts = [];
 	const normalizedRole = String(role ?? "executor").toLowerCase();
-	if (normalizedRole !== "advisor" && Array.isArray(writeScope) && writeScope.length > 0) {
+	if (normalizedRole !== "advisor" && (readOnly === true || (Array.isArray(writeScope) && writeScope.length === 0))) {
+		parts.push(
+			`<write_ownership>\nRead-only probe (writeScope=[]): do not modify project source files, commit, or alter shared run state.\n</write_ownership>`,
+		);
+	} else if (normalizedRole !== "advisor" && Array.isArray(writeScope) && writeScope.length > 0) {
 		const ownsWorkspace = writeScope.includes(".");
 		parts.push(
 			`<write_ownership>\nWrite only: ${JSON.stringify(writeScope)}. Preserve others' edits. Ask Pi before expanding scope. ${ownsWorkspace ? "This job owns the workspace." : "Outside this scope, do not stage, commit, reset, switch branches, install shared dependencies, or change shared run state. Pi integrates."} This is coordination, not OS permission.\n</write_ownership>`,
@@ -87,6 +91,7 @@ function traceLines(job, messageId) {
 		messageId ? `Message: ${messageId}.` : undefined,
 		`Job: ${line(job?.id) || "unknown"}.`,
 		job?.actionId ? `Action: ${line(job.actionId)}.` : undefined,
+		job?.experiment?.probeRef ? `Design: ${job.experiment.probeRef}${job.experiment.ref ? " → "+job.experiment.ref : ""}. Use question.ref for decision-changing evidence.` : undefined,
 		job?.mission ? `Mission: ${line(job.mission)}.` : undefined,
 	].filter(Boolean);
 }
@@ -417,6 +422,71 @@ function fullRuntimeMessageCard(message) {
 	return legacyRuntimeMessageCard(message);
 }
 
+function truncateClean(text, limit) {
+	if (text.length <= limit) return text;
+	const slice = text.slice(0, Math.max(0, limit - 3));
+	const boundary = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
+	const cut = boundary > Math.floor(limit * 0.6) ? slice.slice(0, boundary) : slice;
+	return `${cut.trimEnd()}...`;
+}
+
+function excerptResultDigestBody(message, limit = 800) {
+	const raw = block(message?.body);
+	if (!raw) return ["No content."];
+	const rawLines = raw.split("\n");
+	const skipExact = new Set(["RUNTIME RESULT"]);
+	const skipPrefixes = [
+		"Message:",
+		"Job:",
+		"Action:",
+		"State:",
+		"Available detail:",
+		"To read one detail section,",
+		"No acknowledgement is required.",
+	];
+	const kept = [];
+	const sectionNames = new Set([
+		"Design",
+		"Mission",
+		"Outcome",
+		"Goal satisfied",
+		"Result",
+		"Summary",
+		"Observation",
+		"Observations",
+		"Metrics",
+		"Decision evidence",
+		"Evidence",
+		"Uncertainties",
+		"Notes",
+		"Warnings",
+		"Remaining work",
+		"Error",
+		"External runs",
+		"Worker suggestion (non-binding)",
+	]);
+	let currentSection = null;
+	for (const rawLine of rawLines) {
+		const trimmed = rawLine.trim();
+		if (!trimmed) continue;
+		if (skipExact.has(trimmed) || skipPrefixes.some((p) => trimmed.startsWith(p))) {
+			currentSection = null;
+			continue;
+		}
+		const headingMatch = trimmed.match(/^([A-Za-z][A-Za-z0-9 ()_-]{1,36}):\s*(.*)$/);
+		if (headingMatch && sectionNames.has(headingMatch[1])) {
+			currentSection = headingMatch[1];
+			kept.push(trimmed);
+			continue;
+		}
+		if (currentSection || !raw.startsWith("RUNTIME RESULT")) {
+			kept.push(trimmed);
+		}
+	}
+	const combined = (kept.length ? kept.join("\n") : raw).trim();
+	return truncateClean(combined, limit).split("\n");
+}
+
 function summarizeMailboxMessageBody(message, limit = 240) {
 	const raw = block(message?.body);
 	if (!raw) return "No content.";
@@ -469,6 +539,10 @@ export function formatLeaderMailboxDigest(messages = [], options = {}) {
 			const cardText = fullRuntimeMessageCard(message) || "No content.";
 			for (const cardLine of cardText.split("\n")) {
 				lines.push(cardLine ? `   ${cardLine}` : "");
+			}
+		} else if (type === "result") {
+			for (const excerptLine of excerptResultDigestBody(message, 800)) {
+				lines.push(excerptLine ? `   ${excerptLine}` : "");
 			}
 		} else {
 			lines.push(`   ${summarizeMailboxMessageBody(message)}`);

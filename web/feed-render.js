@@ -584,6 +584,7 @@ export function createFeedRenderer({
       box.id = "msg-" + key;
       const head = el("summary");
       box.dataset.kind = card.kind;
+      if (card.kind === "frontier") box.open = true;
       const messageId =
         card.messageId ||
         m.messageId ||
@@ -652,7 +653,7 @@ export function createFeedRenderer({
         );
       }
       box.toggleAttribute("data-running", m.phase === "running");
-      fillOnOpen(box, expanded.has(box.id), () => {
+      fillOnOpen(box, card.kind === "frontier" || expanded.has(box.id), () => {
         const body = el("div", "body rich event-detail"), project = getProject();
         body.dataset.key = key;
         body.append(messageText(card.body || card.summary, {root, projectId:project.id, cwd:project.cwd}, false));

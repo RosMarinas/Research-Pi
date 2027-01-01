@@ -1,3 +1,4 @@
+import { buildFrontier, frontierSummary } from "../lib/research-frontier.mjs";
 import { stat } from "node:fs/promises";
 import { readResearchPiConfig, projectRunnerConfig } from "../lib/research-config.mjs";
 import { resolveResearchPiPaths } from "../lib/runtime-paths.mjs";
@@ -157,20 +158,36 @@ const ParamsSchema = Type.Object({
 		}),
 	),
 	writeScope: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 1_000 }), {
-		minItems: 1,
+		minItems: 0,
 		maxItems: 64,
-		description: "Executor-owned literal files/directories relative to the workspace root, e.g. ['src/model', 'tests/model.test.ts']. Disjoint scopes allow concurrent executors; omission owns the entire workspace exclusively. No globs. This coordinates ownership, not OS permissions. Resume inherits the previous scope unless supplied.",
+		description: "Executor-owned literal files/directories relative to the workspace root, e.g. ['src/model', 'tests/model.test.ts']. Use [] (or readOnly:true) for a read-only probe with no write lock. Disjoint scopes allow concurrent executors; omission owns the entire workspace exclusively. No globs. This coordinates ownership, not OS permissions. Resume inherits the previous scope unless supplied.",
+	})),
+	readOnly: Type.Optional(Type.Boolean({
+		description: "Run read-only with no workspace write lock (writeScope=[]). Access is fixed per worker. Resume inherits it. To switch access, start a new task.",
+	})),
+	waveId: Type.Optional(Type.String({
+		maxLength: 80,
+		description: "Optional comparison group. A label alone never delays results. Use a fresh ID per comparison.",
+	})),
+	waitForWave: Type.Optional(Type.Integer({
+		minimum: 2,
+		description: "Explicitly wait for N results. Only for a joint decision, use the same fresh waveId and total N on every background member. Normally omit for asynchronous delivery.",
 	})),
 	resourceClaims: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 240 }), {
 		maxItems: 16,
 		description: "Optional exclusive shared resource keys, e.g. ['gpu:server-a:0', 'run:server-a:/runs/ablation']. All dispatchers using this Research Pi state store must use the same exact keys. Conflicts return immediately. Resume inherits these; use [] for a monitoring-only continuation while an earlier external run still holds them. Not an OS or cluster lock.",
 	})),
-	experiment: Type.Optional(Type.Object({
+	experiment: Type.Optional(Type.Union([Type.Object({
+		ref: Type.String({description:"Existing research_frontier question ID. Inherits question, test and constraints."}),
+		budgetAndStop: Type.Optional(Type.String({maxLength:600})),
+		distinguishingOutcomes: Type.Optional(Type.Array(Type.String({maxLength:600}), {maxItems:6})),
+		validityChecks: Type.Optional(Type.Array(Type.String({maxLength:600}), {maxItems:6})),
+	},{additionalProperties:false}), Type.Object({
 		question: Type.String({ maxLength: 600 }),
 		distinguishingOutcomes: Type.Array(Type.String({ maxLength: 600 }), { maxItems: 6 }),
 		validityChecks: Type.Array(Type.String({ maxLength: 600 }), { maxItems: 6 }),
 		budgetAndStop: Type.Optional(Type.String({ maxLength: 600 })),
-	}, { description: "Only for an actual research experiment: a concise question, discriminating observations, minimum checks, and optional budget/stop condition. Guidance for the worker, not automatic external process cancellation; omit for ordinary code tasks." })),
+	}, { description: "Only for an actual research experiment: a concise question, discriminating observations, minimum checks, and optional budget/stop condition. Guidance for the worker, not automatic external process cancellation; omit for ordinary code tasks." })])),
 	runId: Type.Optional(Type.String({ description: "Research Pi run ID from a job's externalRuns; required for settle_run" })),
 	context: Type.Optional(
 		Type.String({
@@ -1382,6 +1399,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 		await reattachBranchJobs(ctx);
 	});
 
+
 	pi.on("input", (event) => {
 		if (event.source === "extension") return;
 		genuineUserRunActive = true;
@@ -1598,19 +1616,34 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 			}
 			let job;
 			let commandReceipt: string | undefined;
-			const dispatchTask = async () => dispatchRuntimeSubagent({
-				...params, runtime: owner.runtime, backend, cwd: ctx.cwd, ctx, defaults: configured,
-				role: params.action === "start" ? startRole : params.role,
-				task: params.action === "start" ? requireText(params.task, "task") : undefined,
-				followUp: params.action === "resume" ? requireText(params.followUp, "followUp") : undefined,
-				jobId: params.action === "resume" ? requireText(params.jobId, "jobId") : undefined,
-				reuse: owner.inheritancePolicy === "clean" ? "never" : params.reuse,
-				projectKey: owner.projectKey, workspaceKey: owner.runtime.workspaceKey,
-				projectRevision: owner.projectRevision, researchTrackRef: owner.researchTrackRef, researchTrackLabel: owner.researchTrackLabel,
-				workstreamId: owner.workstreamId,
-				leaderSessionId: owner.leaderSessionId, leaderActorId: owner.leaderActorId, leaderBranchAnchorId: owner.leaderBranchAnchorId,
-				background: effectiveBackground,
-			});
+			const designReceipt = async (job: any) => {
+				if (owner.inheritancePolicy==="clean" || !job?.experiment?.probeRef || !["start","resume","result"].includes(params.action)) return "";
+				const ref=job.experiment.probeRef;
+				const graph=buildFrontier(await readRuntimeSnapshot(owner.runtime),owner.runtime);
+				if(!graph.nodes.some(n=>n.probes.some(p=>p.probeRef===ref))) return "";
+				return `Design ${ref} · use record_experiment(question:{ref:"${ref}",detail:"…"}) for its results.\n${frontierSummary(graph,{ref,limit:5})}`;
+			};
+			const dispatchTask = async () => {
+				const waveId = params.waveId?.trim();
+				if (params.waitForWave !== undefined && (!waveId || !effectiveBackground || !Number.isInteger(params.waitForWave) || params.waitForWave < 2)) {
+					throw Error("waitForWave requires a waveId, background execution and an integer member count of at least 2");
+				}
+				return dispatchRuntimeSubagent({
+					cleanSession: owner.inheritancePolicy === "clean",
+					...params, runtime: owner.runtime, backend, cwd: ctx.cwd, ctx, defaults: configured,
+					role: params.action === "start" ? startRole : params.role,
+					task: params.action === "start" ? requireText(params.task, "task") : undefined,
+					followUp: params.action === "resume" ? requireText(params.followUp, "followUp") : undefined,
+					jobId: params.action === "resume" ? requireText(params.jobId, "jobId") : undefined,
+					reuse: owner.inheritancePolicy === "clean" ? "never" : params.reuse,
+					waveId: waveId || undefined, waveStartedAt: params.waitForWave ? Date.now() : undefined,
+					projectKey: owner.projectKey, workspaceKey: owner.runtime.workspaceKey,
+					projectRevision: owner.projectRevision, researchTrackRef: owner.researchTrackRef, researchTrackLabel: owner.researchTrackLabel,
+					workstreamId: owner.workstreamId,
+					leaderSessionId: owner.leaderSessionId, leaderActorId: owner.leaderActorId, leaderBranchAnchorId: owner.leaderBranchAnchorId,
+					background: effectiveBackground,
+				});
+			};
 			if (ctx.hasUI && (params.action === "start" || params.action === "resume")) {
 				ctx.ui.setWorkingMessage(params.action === "start" ? `Starting ${backend} subagent...` : `Resuming ${backend} subagent...`);
 				ctx.ui.setStatus("subagent", `⚙ ${backend}/${startRole} · ${params.action === "start" ? "starting" : "resuming"}`);
@@ -1704,7 +1737,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 						content: [{
 							type: "text",
 							text: [
-								commandReceipt,
+								commandReceipt, await designReceipt(job),
 								params.action === "result" && params.resultSection
 									? subagentResultSection(job, params.resultSection)
 									: formatSubagentSessionJob(job),
@@ -1859,7 +1892,7 @@ export default function codexDelegateExtension(pi: ExtensionAPI) {
 					content: [{
 						type: "text",
 						text: [
-							commandReceipt,
+							commandReceipt, await designReceipt(view),
 							params.action === "result" && params.resultSection
 								? subagentResultSection(view, params.resultSection)
 								: formatCodexJob(view),

@@ -1,3 +1,4 @@
+import { isReadOnlySubagent as isReadOnlyJob, resumeReadOnly } from "./subagent-access.mjs";
 import { executeActorWatch } from "./subagent-run-watch.mjs";
 import { runtimePerformance } from "./runtime-performance.mjs";
 import { buildSubagentSystemPrompt } from "./research-prompts.mjs";
@@ -112,6 +113,7 @@ function createJobId(backend) {
 }
 
 function publicJob(job) {
+	const readOnly = isReadOnlyJob(job);
 	return {
 		id: job.id,
 		actionId: job.actionId,
@@ -119,13 +121,17 @@ function publicJob(job) {
 		backend: job.backend,
 		role: job.role,
 		mode: job.role,
+		readOnly,
 		mission: job.mission,
 		task: job.task,
 		model: job.model,
 		thinking: job.thinking,
 		contextUsage: job.contextUsage,
 		reasoningEffort: job.thinking,
-		writeScope: job.writeScope ?? (job.role === "advisor" ? [] : ["."]),
+		writeScope: job.writeScope ?? (readOnly ? [] : ["."]),
+		waveId: job.waveId ?? null,
+		waitForWave: job.waitForWave ?? null,
+		waveStartedAt: Number.isFinite(job.waveStartedAt) ? job.waveStartedAt : null,
 		resourceClaims: job.resourceClaims ?? [],
 		experiment: job.experiment ?? null,
 		timeoutMinutes: job.timeoutMinutes ?? null,
@@ -171,12 +177,16 @@ function durableJob(job) {
 		actorId: job.actorId,
 		backend: job.backend,
 		role: job.role,
+		readOnly: isReadOnlyJob(job),
 		fullAccess: Boolean(job.fullAccess),
 		leaderSessionId: job.leaderSessionId ?? null,
 		mission: job.mission ?? null,
 		model: job.model ?? "inherit",
 		thinking: job.thinking ?? "inherit",
-		writeScope: job.writeScope ?? (job.role === "advisor" ? [] : ["."]),
+		writeScope: job.writeScope ?? (isReadOnlyJob(job) ? [] : ["."]),
+		waveId: job.waveId ?? null,
+		waitForWave: job.waitForWave ?? null,
+		waveStartedAt: Number.isFinite(job.waveStartedAt) ? job.waveStartedAt : null,
 		resourceClaims: job.resourceClaims ?? [],
 		experiment: job.experiment ?? null,
 		timeoutMinutes: job.timeoutMinutes ?? null,
@@ -223,6 +233,7 @@ export function formatSubagentSessionJob(job) {
 export function buildWorkerPrompt(input) {
 	return buildSubagentSystemPrompt({
 		role: input.role,
+		readOnly: isReadOnlyJob(input),
 		systemPrompt: input.systemPrompt,
 		writeScope: input.writeScope,
 		experiment: input.experiment,
@@ -267,16 +278,17 @@ export function buildPiRunnerArgs(input) {
 }
 
 export function buildAntigravityRunnerArgs(input) {
+	const readOnly = isReadOnlyJob(input);
 	const args = [
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
-		"--mode", input.role === "advisor" ? "plan" : "accept-edits",
+		"--mode", readOnly ? "plan" : "accept-edits",
 	];
-	if (input.role === "advisor" || input.fullAccess !== true) args.push("--sandbox");
-	// Headless Antigravity cannot show permission prompts. Non-advisor work is
+	if (readOnly || input.fullAccess !== true) args.push("--sandbox");
+	// Headless Antigravity cannot show permission prompts. Write-enabled work is
 	// auto-approved inside the CLI sandbox so environment commands are executed
 	// instead of being silently soft-denied.
-	if (input.role !== "advisor") args.push("--dangerously-skip-permissions");
+	if (!readOnly) args.push("--dangerously-skip-permissions");
 	if (input.model && input.model !== "inherit") args.push("--model", input.model);
 	if (input.thinking && input.thinking !== "inherit" && input.thinking !== "off" && input.thinking !== "none") {
 		args.push("--effort", input.thinking);
@@ -545,9 +557,9 @@ export function createSubagentSessionManager(options = {}) {
 		const child = spawnProcess(process.execPath, [options.piRunner ?? fileURLToPath(new URL("./subagent-native-process.mjs", import.meta.url)), ...args], {
 			cwd: job.cwd,
 			env: { ...(options.environment ?? process.env),
-				RESEARCH_PI_SUBAGENT: JSON.stringify({ id: job.id, actorId: job.actorId, mission: job.mission, role: job.role, fullAccess: job.fullAccess, stateRoot, projectKey: job.projectKey, branchId: job.branchId, workspaceKey: job.workspaceKey, researchTrackRef: job.researchTrackRef, leaderSessionId: job.leaderSessionId, workstreamId: job.workstreamId ?? null }),
-				RESEARCH_PI_FULL_ACCESS: job.fullAccess ? "1" : "0",
-				RESEARCH_PI_INITIAL_SESSION_MODE: job.role === "advisor" ? "analysis" : "project",
+				RESEARCH_PI_SUBAGENT: JSON.stringify({ id: job.id, actorId: job.actorId, mission: job.mission, role: job.role, readOnly: isReadOnlyJob(job), fullAccess: job.fullAccess, stateRoot, projectKey: job.projectKey, branchId: job.branchId, workspaceKey: job.workspaceKey, researchTrackRef: job.researchTrackRef, leaderSessionId: job.leaderSessionId, workstreamId: job.workstreamId ?? null }),
+				RESEARCH_PI_FULL_ACCESS: !isReadOnlyJob(job) && job.fullAccess ? "1" : "0",
+				RESEARCH_PI_INITIAL_SESSION_MODE: isReadOnlyJob(job) ? "analysis" : "project",
 				RESEARCH_PI_CAPABILITY_SESSION_ID: job.leaderSessionId ?? job.sessionId,
 			},
 			shell: false,
@@ -675,6 +687,7 @@ export function createSubagentSessionManager(options = {}) {
 				job.approvals.clear();
 				job.pendingRequest = null; job.nativeBlocked = false; job.cancelledByShutdown = false;
 				job.reportToLeader = false;
+				job.waveId = job.waveStartedAt = job.waitForWave = null;
 				job.turn += 1; job.actionId = `action:${job.id}:turn-${job.turn}`;
 				job.status = "running"; job.result = null; job.finishedAt = null; job.error = null; job.lastResponse = ""; job.lastStopReason = null; job.cancelling = false;
 				await emit(job, { type: "progress", summary: "User started a turn in the native conversation" });
@@ -898,7 +911,8 @@ Task: ${task}`);
 		const id = input.id ?? createJobId(backend);
 		if (actorJobs.has(input.actorId)) throw new Error("This Actor already has a session; continue it instead of starting another process");
 		const role = input.role ?? "general";
-		const writeScope = role === "advisor"
+		const readOnly = isReadOnlyJob({ role, writeScope: input.writeScope, readOnly: input.readOnly });
+		const writeScope = readOnly
 			? []
 			: Array.isArray(input.writeScope) && input.writeScope.length > 0
 				? [...input.writeScope]
@@ -909,13 +923,17 @@ Task: ${task}`);
 			actorId: input.actorId,
 			backend,
 			role,
-			fullAccess: role !== "advisor" && (input.fullAccess ?? process.env.RESEARCH_PI_FULL_ACCESS === "1"),
+			readOnly,
+			fullAccess: !readOnly && (input.fullAccess ?? process.env.RESEARCH_PI_FULL_ACCESS === "1"),
 			leaderSessionId: input.leaderSessionId,
 			mission: input.mission ?? null,
 			task: input.task,
 			model: input.model ?? "inherit",
 			thinking: input.thinking ?? "inherit",
 			writeScope,
+			waveId: typeof input.waveId === "string" && input.waveId.trim() ? input.waveId.trim() : null,
+			waitForWave: input.waitForWave ?? null,
+			waveStartedAt: Number.isFinite(input.waveStartedAt) ? input.waveStartedAt : null,
 			resourceClaims: Array.isArray(input.resourceClaims) ? [...input.resourceClaims] : [],
 			experiment: input.experiment ?? null,
 			timeoutMinutes: Number.isFinite(Number(input.timeoutMinutes)) && Number(input.timeoutMinutes) > 0 ? Number(input.timeoutMinutes) : null,
@@ -1010,7 +1028,7 @@ Task: ${task}`);
 		return id ? get(id) : null;
 	};
 
-	const send = async (actorId, message, { jobId, onReady } = {}) => {
+	const send = async (actorId, message, { jobId, onReady, wave } = {}) => {
 		const id = jobId ?? actorJobs.get(actorId);
 		const job = id ? jobs.get(id) : null;
 		if (!job) return { status: "queued", detail: `No live ${actorId} session is attached` };
@@ -1027,6 +1045,12 @@ Task: ${task}`);
 		onReady?.();
 		if (message.metadata?.afterTurn && (["running", "starting", "cancelling"].includes(job.status) || job.nativeBlocked))
 			return { status: "queued", detail: "Waiting for the current Actor turn" };
+		// An explicit group belongs to one dispatch, never to a resident Actor.
+		if (FINAL_STATUSES.has(job.status)) {
+			job.waveId = wave?.waveId?.trim() || null;
+			job.waitForWave = job.waveId ? wave.waitForWave ?? null : null;
+			job.waveStartedAt = job.waitForWave ? wave.waveStartedAt ?? Date.now() : null;
+		}
 		const restoreForWatch = message.metadata?.watchId && job.closed && !job.retired;
 		if (!job.retired && (job.residency === "cold" || (restoreForWatch && job.backend === "pi" && job.resumeSessionFile))) {
 			job.waking = (async () => {
@@ -1079,15 +1103,16 @@ Task: ${task}`);
 		if ((input.model && input.model !== job.model) || (input.thinking && input.thinking !== job.thinking)) {
 			throw new Error("A live Pi/Antigravity session keeps its model settings; use reuse=never to choose another model or thinking level");
 		}
-		if (job.role !== "advisor" && Array.isArray(input.writeScope) && input.writeScope.length > 0) {
-			job.writeScope = [...input.writeScope];
-		}
+		const readOnly = resumeReadOnly(job, input);
+		if (!readOnly && input.writeScope?.length) job.writeScope = [...input.writeScope];
+
 		if (input.timeoutMinutes !== undefined) {
 			job.timeoutMinutes = Number.isFinite(Number(input.timeoutMinutes)) && Number(input.timeoutMinutes) > 0 ? Number(input.timeoutMinutes) : null;
 		}
+		if (input.experiment) job.experiment = input.experiment;
 		job.researchTrackRef = input.researchTrackRef ?? job.researchTrackRef;
 		job.workstreamId = job.workstreamId ?? normalizeWs(input.workstreamId);
-		await send(job.actorId, { body: input.followUp, from: "research-leader" }, { jobId: id, onReady: input.onReady });
+		await send(job.actorId, { body: input.followUp, from: "research-leader" }, { jobId: id, onReady: input.onReady, wave: input });
 		return publicJob(job);
 	};
 
@@ -1210,13 +1235,17 @@ Task: ${task}`);
 				actorId: data.actorId,
 				backend: data.backend,
 				role,
-				fullAccess: Boolean(data.fullAccess),
+				readOnly: isReadOnlyJob({ role, writeScope: data.writeScope, readOnly: data.readOnly }),
+				fullAccess: !isReadOnlyJob(data) && Boolean(data.fullAccess),
 				leaderSessionId: data.leaderSessionId ?? null,
 				mission: data.mission ?? null,
 				task: null,
 				model: data.model ?? "inherit",
 				thinking: data.thinking ?? "inherit",
-				writeScope: Array.isArray(data.writeScope) ? data.writeScope : (role === "advisor" ? [] : ["."]),
+				writeScope: Array.isArray(data.writeScope) ? data.writeScope : (role === "advisor" || data.readOnly ? [] : ["."]),
+				waveId: data.waveId ?? null,
+				waitForWave: data.waitForWave ?? null,
+				waveStartedAt: Number.isFinite(data.waveStartedAt) ? data.waveStartedAt : null,
 				resourceClaims: Array.isArray(data.resourceClaims) ? data.resourceClaims : [],
 				experiment: data.experiment ?? null,
 				timeoutMinutes: data.timeoutMinutes ?? null,

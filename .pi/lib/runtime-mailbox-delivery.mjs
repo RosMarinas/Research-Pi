@@ -5,6 +5,7 @@ import { formatLeaderMailboxDigest } from "./subagent-message.mjs";
 
 const WAKING_TYPES = new Set(["ask", "result", "steer"]);
 const TERMINAL_ACTION_STATES = new Set(["completed", "failed", "cancelled", "outcome_unknown"]);
+const DEFAULT_WAVE_BARRIER_TIMEOUT_MS = 300_000;
 
 /**
  * Classify a Leader mailbox message as "waking" or "passive".
@@ -48,6 +49,59 @@ export function deriveLeaderAttachmentReason(eventReason, snapshot = null, sessi
 		return "session_switch";
 	}
 	return "initial_attach";
+}
+
+function planWaveBarriers(wakingMessages, actionById, latestActionByJobId, options) {
+	// A label is never a barrier by itself. Each explicit member declares
+	// the expected number of replies, including members not yet registered.
+	const held = new Set();
+	let nextBarrierDeadlineAt = null;
+	const groups = new Map();
+	const now = options.now ?? Date.now();
+	const timeout = options.waveBarrierTimeoutMs > 0 ? options.waveBarrierTimeoutMs : DEFAULT_WAVE_BARRIER_TIMEOUT_MS;
+	const waveKey = (meta, action) =>
+		JSON.stringify([
+			meta.waveId,
+			action?.metadata?.workspaceKey,
+			action?.metadata?.generation,
+			action?.trackRef,
+			action?.workstreamId ?? action?.metadata?.workstreamId,
+		]);
+	const waits = (meta) => meta?.waveId && Number.isInteger(meta.waitForWave) && meta.waitForWave >= 2;
+	const interrupted = (status, outcome) =>
+		["blocked", "partial", "failed", "cancelled", "cancelling", "outcome_unknown", "input_required"].includes(status) ||
+		["blocked", "partial", "failed", "cancelled", "outcome_unknown"].includes(outcome);
+	for (const message of wakingMessages) {
+		const meta = message.metadata ?? {};
+		if (message.type !== "result" || !waits(meta)) continue;
+		const action = actionById.get(meta.actionId) ?? latestActionByJobId.get(meta.jobId);
+		const key = waveKey(meta, action);
+		const group = groups.get(key) ?? { messages: [], expected: meta.waitForWave, start: Infinity, interrupted: false };
+		group.messages.push(message);
+		group.interrupted ||=
+			interrupted(meta.status, meta.outcome ?? action?.metadata?.outcome) || group.expected !== meta.waitForWave;
+		const start = meta.waveStartedAt ?? Date.parse(message.queuedAt);
+		if (Number.isFinite(start)) group.start = Math.min(group.start, start);
+		groups.set(key, group);
+	}
+	if (!groups.size) return { held, nextBarrierDeadlineAt };
+	for (const action of actionById.values()) {
+		const meta = action.metadata;
+		if (!waits(meta)) continue;
+		const group = groups.get(waveKey(meta, action));
+		if (!group) continue;
+		group.interrupted ||= interrupted(action.status, meta.outcome) || group.expected !== meta.waitForWave;
+		const start = meta.waveStartedAt ?? Date.parse(action.createdAt);
+		if (Number.isFinite(start)) group.start = Math.min(group.start, start);
+	}
+	for (const group of groups.values()) {
+		const members = new Set(group.messages.map((m) => m.metadata.actionId || m.metadata.jobId || m.from));
+		const deadline = group.start + timeout;
+		if (group.interrupted || members.size >= group.expected || !Number.isFinite(deadline) || deadline <= now) continue;
+		for (const m of group.messages) held.add(m.id);
+		nextBarrierDeadlineAt = Math.min(nextBarrierDeadlineAt ?? Infinity, deadline);
+	}
+	return { held, nextBarrierDeadlineAt };
 }
 
 /**
@@ -231,13 +285,16 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 		else passiveMessages.push(message);
 	}
 
-	const shouldWake = wakingMessages.length > 0;
-	const wakeOnly = options.wakeOnly === true;
-	const deliverableMessages = wakeOnly && !shouldWake ? [] : remaining;
-	const deferredPassiveMessages = wakeOnly && !shouldWake ? passiveMessages : [];
-	const triggerTurn = deliverableMessages.length > 0 && shouldWake && options.triggerTurn !== false;
 	const framingMode = options.framingMode === "background" ? "background" : "wake";
 	const background = framingMode === "background";
+	const { held, nextBarrierDeadlineAt } = planWaveBarriers(wakingMessages, actionById, latestActionByJobId, options);
+	const heldByWaveBarrier = held.size > 0;
+	const ready = wakingMessages.filter(m => !held.has(m.id));
+	const shouldWake = ready.length > 0;
+	const wakeOnly = options.wakeOnly === true;
+	const deliverableMessages = wakeOnly && !shouldWake ? [] : remaining.filter(m => !held.has(m.id));
+	const deferredPassiveMessages = wakeOnly && !shouldWake ? passiveMessages : [];
+	const triggerTurn = deliverableMessages.length > 0 && shouldWake && options.triggerTurn !== false;
 
 	let delivery = null;
 	if (deliverableMessages.length === 1) {
@@ -283,7 +340,7 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 				from: actorSet.length === 1 ? actorSet[0] : "runtime-mailbox",
 				to: deliverableMessages[0]?.to ?? "research-leader",
 				count: deliverableMessages.length,
-				wakingCount: wakingMessages.length,
+				wakingCount: ready.length,
 				passiveCount: passiveMessages.length,
 				hasBlockingAsk: deliverableMessages.some((message) => isRespondableRuntimeAsk(message)),
 				framingMode,
@@ -294,13 +351,16 @@ export function planLeaderMailboxBatch(openMessages = [], options = {}) {
 
 	return {
 		superseded,
-		wakingMessages,
+		wakingMessages: ready,
+		heldMessageIds: [...held],
 		passiveMessages,
 		deliverableMessages,
 		deferredPassiveMessages,
 		deferredOtherWorkstreamMessages,
 		shouldWake,
 		triggerTurn,
+		heldByWaveBarrier,
+		nextBarrierDeadlineAt,
 		delivery,
 	};
 }

@@ -1,3 +1,4 @@
+import { isReadOnlySubagent } from "./subagent-access.mjs";
 import { actorWatchTool, executeActorWatch } from "./subagent-run-watch.mjs";
 import { uploadedImages } from "./workspace-uploads.mjs";
 import { spawn } from "node:child_process";
@@ -26,7 +27,7 @@ import {
 	updateJobFile,
 	writeJsonAtomic,
 } from "./codex-jobs.mjs";
-import { codexPermissionConfigArguments, codexRuntimePolicy, projectTemporaryEnvironment, resolveExecutablePath, runCodexSandboxPreflight } from "./project-boundary.mjs";
+import { codexPermissionConfigArguments, codexPermissionProfile, codexRuntimePolicy, projectTemporaryEnvironment, resolveExecutablePath, runCodexSandboxPreflight } from "./project-boundary.mjs";
 import { resolveSystemRuntimePolicy } from "./security-policy.mjs";
 import { CODEX_COLLABORATION_TOOL, collaborateWithCodexPeers, formatPeerMessage } from "./codex-collaboration.mjs";
 import { CODEX_RUN_TOOL, listCodexExternalRuns, registerCodexExternalRun, releaseCodexResources, settleCodexExternalRun } from "./codex-resources.mjs";
@@ -193,6 +194,12 @@ function hostCapabilityQuestion(request, input = {}) {
 async function main() {
 	const jobDir = parseArguments(process.argv.slice(2));
 	const request = await readJson(join(jobDir, "request.json"));
+	// The role still determines the result schema. Derive all access decisions
+	// from the same immutable launch policy, including app-server preflight.
+	const readOnly = isReadOnlySubagent(request);
+	const permissionMode = readOnly ? "advisor" : "executor";
+	const fullAccess = !readOnly && request.fullAccess === true;
+	const sandbox = codexPermissionProfile(permissionMode, { fullAccess });
 	const outputSchema = await readJson(request.schemaPath);
 	const { $schema: _schemaDialect, title: _schemaTitle, ...resultInputSchema } = outputSchema;
 	const eventsStream = createWriteStream(join(jobDir, "events.jsonl"), { flags: "a", mode: 0o600 });
@@ -436,7 +443,7 @@ async function main() {
 				return;
 			}
 			if (method === "item/tool/call" && params.tool === "research_pi_run") {
-				if (request.mode !== "executor" || submittedResult) throw new Error("External-run tools require an active executor before final handoff");
+				if (readOnly || submittedResult) throw new Error("External-run tools require an active executor before final handoff");
 				const args = params.arguments ?? {};
 				const ownerJobId = args.ownerJobId ?? request.jobId;
 				if (ownerJobId !== request.jobId) {
@@ -483,8 +490,8 @@ async function main() {
 			if (method === "item/tool/call" && params.tool === "research_pi_host") {
 				if (!request.hostCapabilityContext) throw new Error("This Codex job has no Pi session capability ledger");
 				const args = params.arguments ?? {};
-				if (request.mode === "advisor" && args.action !== "read") {
-					throw new Error("Advisor mode may use only external-read host capabilities");
+				if (readOnly && args.action !== "read") {
+					throw new Error("Read-only workers may use only external-read host capabilities");
 				}
 				const input = args.action === "read"
 					? { kind: "external-read", path: args.path }
@@ -511,7 +518,7 @@ async function main() {
 							timeoutSeconds: args.timeoutSeconds,
 						};
 				let inspected = await inspectCapabilityAuthorization(request.hostCapabilityContext, input);
-				if (!inspected.grant && request.fullAccess === true && request.mode !== "advisor") {
+				if (!inspected.grant && fullAccess) {
 					await createCapabilityGrant(request.hostCapabilityContext, inspected.request, "once");
 					inspected = await inspectCapabilityAuthorization(request.hostCapabilityContext, input);
 				}
@@ -970,12 +977,12 @@ async function main() {
 		});
 		const systemRuntime = codexRuntimePolicy(baseRuntime, codexBin);
 		const permissionArgs = codexPermissionConfigArguments(
-			request.mode,
+			permissionMode,
 			request.boundaryRoot ?? request.cwd,
 			request.runtimeTmp,
 			request.gitIdentity,
 			systemRuntime,
-			{ fullAccess: request.fullAccess === true },
+			{ fullAccess },
 		);
 		if (await checkEarlyCancel()) return;
 		if (!request.skipSandboxPreflight) {
@@ -986,13 +993,13 @@ async function main() {
 			}));
 			await runCodexSandboxPreflight({
 				codexBin,
-				mode: request.mode,
+				mode: permissionMode,
 				cwd: request.boundaryRoot ?? request.cwd,
 				runtimeTmp: request.runtimeTmp,
 				gitIdentity: request.gitIdentity,
 				runtimePolicy: systemRuntime,
 				environment: process.env,
-				fullAccess: request.fullAccess === true,
+				fullAccess,
 			});
 		}
 		const appServerArgs = [
@@ -1084,7 +1091,7 @@ async function main() {
 		const dynamicTools = [
 			actorWatchTool,
 			CODEX_COLLABORATION_TOOL,
-			...(request.mode === "executor" ? [CODEX_RUN_TOOL] : []),
+			...(!readOnly ? [CODEX_RUN_TOOL] : []),
 			{
 				type: "function",
 				name: "submit_research_pi_result",
@@ -1097,13 +1104,13 @@ async function main() {
 				type: "function",
 				name: "research_pi_host",
 				description:
-					"Use Research Pi host capabilities for justified SSH or host-user operations. Project-trusted SSH targets and command prefixes run automatically. For a listed command grant, pass grantId so its approved cwd is restored; do not switch capability kind or create a shell wrapper after a cwd mismatch. A missing grant pauses this same tool call for the Pi TUI decision; do not duplicate it through consult_research_pi. Normal uv/Python/shell commands stay in the project sandbox. Advisor mode may use read only.",
+					readOnly ? "Only external reads are available to this read-only worker." : "Use Research Pi host capabilities for justified SSH or host-user operations. Project-trusted SSH targets and command prefixes run automatically. For a listed command grant, pass grantId so its approved cwd is restored; do not switch capability kind or create a shell wrapper after a cwd mismatch. A missing grant pauses this same tool call for the Pi TUI decision; do not duplicate it through consult_research_pi. Normal uv/Python/shell commands stay in the project sandbox. Advisor mode may use read only.",
 				inputSchema: {
 					type: "object",
 					additionalProperties: false,
 					required: ["action"],
 					properties: {
-						action: { type: "string", enum: ["read", "ssh", "command", "script"] },
+						action: { type: "string", enum: readOnly ? ["read"] : ["read", "ssh", "command", "script"] },
 						path: { type: "string", maxLength: 4096 },
 						target: { type: "string", maxLength: 255 },
 						port: { type: "integer", minimum: 1, maximum: 65535 },
@@ -1138,7 +1145,7 @@ async function main() {
 			model: request.model,
 			...codexServiceTierParams(request.serviceTier),
 			approvalPolicy: "never",
-			permissions: request.sandbox,
+			permissions: sandbox,
 		};
 		// Dynamic tools are a thread/start-only capability in the App Server
 		// protocol. Compatible Research Pi threads retain the tools they were
@@ -1149,7 +1156,7 @@ async function main() {
 		registerRootThread(threadResponse?.thread?.id ?? request.continuationThreadId);
 		if (!threadId) throw new Error("Codex app-server did not return a thread id");
 		if (await checkEarlyCancel()) return;
-		if (request.mode === "executor") {
+		if (!readOnly) {
 			const startedAt = now();
 			await writeJobUpdate((current) => ({
 				...current,
@@ -1169,7 +1176,7 @@ async function main() {
 				effort: request.reasoningEffort,
 				...codexServiceTierParams(request.serviceTier),
 				approvalPolicy: "never",
-				permissions: request.sandbox,
+				permissions: sandbox,
 			},
 			60_000,
 		);
@@ -1264,7 +1271,7 @@ async function main() {
 			resultPath,
 			resultSource: submittedResult ? "submit_research_pi_result" : finalAgentText ? "final_answer" : unphasedAgentText ? "unphased_message" : "fallback",
 			error: status === "failed" ? lastError || "Codex turn failed" : null,
-			sideEffect: request.mode === "executor"
+			sideEffect: !readOnly
 				? { ...current.sideEffect, state: "settled", outcome: status, settledAt }
 				: current.sideEffect,
 			logCapped: { events: eventLogCapped, stderr: stderrLogCapped },
@@ -1276,7 +1283,7 @@ async function main() {
 		lastError = diagnosticReceipt(error?.stack ?? String(error), 12000, "events.jsonl and stderr.log");
 		const resultPath = join(jobDir, "result.json");
 		await writeJsonAtomic(resultPath, submittedResult ?? parseStructuredResult(finalAgentText || unphasedAgentText, lastError, request.mode)).catch(() => undefined);
-		const unknownOutcome = request.mode === "executor" && sideEffectStarted;
+		const unknownOutcome = !readOnly && sideEffectStarted;
 		const finishedAt = now();
 		const terminalStatus = unknownOutcome ? "outcome_unknown" : cancellationRequested ? "cancelled" : "failed";
 		await supersedePendingCodexRequests(request.jobId, {

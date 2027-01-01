@@ -1,3 +1,4 @@
+import { buildFrontier, frontierWatchStamp } from "../.pi/lib/research-frontier.mjs";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
@@ -22,13 +23,19 @@ export function activeWatches(watches, scope, cwd, snapshot) {
     (w.branchId ?? null) === (scope.branchId ?? null) &&
     (w.workspaceKey ? w.workspaceKey === scope.workspaceKey : w.cwd === cwd)
   ).map(w => ({
-    kind: w.kind, label: w.label, ownerActorId: w.ownerActorId, createdAt: w.createdAt,
+    id: w.id, status: w.status, kind: w.kind, label: w.label, ownerActorId: w.ownerActorId, ownerJobId: w.ownerJobId,
+    frontierRef: w.frontierRef ?? null, createdAt: w.createdAt,
     at: w.at, everyMs: w.everyMs, deadlineAt: w.deadlineAt, deliveryState: w.deliveryState,
     lastCheckedAt: w.lastCheckedAt, lastError: w.lastError?.slice(0, 400), settledAt: w.settledAt,
     nextCheckAt: w.nextCheckAt, intervalMs: w.intervalMs, runs: w.runs, maxRuns: w.maxRuns,
     sshTarget: w.sshTarget, jobId: w.jobId, slurmState: w.slurmState,
   })).concat(pendingWatchDeliveries(snapshot, scope))
     .sort((a, b) => due(a) - due(b) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
+}
+
+export function frontierCursor(snapshot, watches) {
+  const watchVersion = createHash("sha256").update(frontierWatchStamp(watches)).digest("base64url");
+  return [snapshot.generation, snapshot.revision, snapshot.frontierEvents?.at(-1)?.eventId, watchVersion].join("/");
 }
 
 // Project ledgers can contain several worktrees. Use the same Actor ownership
@@ -40,6 +47,12 @@ export function runtimeRows(
 ) {
   const actions = latestActionsByActor(snapshot.actions);
   const asks = openUserAsksByActor(snapshot.messages);
+  const byProbe = new Map();
+  if(snapshot.frontierEvents?.length){
+    const graph=buildFrontier(snapshot,{branchId:snapshot.branchId,workspaceKey});
+    for (const n of graph.nodes) for (const p of n.probes)
+      byProbe.set(p.probeRef,{ref:n.id,question:n.question});
+  }
   const rows = [];
   for (const actor of snapshot.actors) {
     if (!runtimeActorBackend(actor) || runtimeActorRetired(actor)) continue;
@@ -58,6 +71,7 @@ export function runtimeRows(
       label: actor.label || actor.id,
       group,
       status,
+      ...(byProbe.has(action?.metadata?.probeRef)?{question:byProbe.get(action.metadata.probeRef)}:{}),
       detail: String(
         (!ask?.metadata?.secret && ask?.body) || action?.label || "",
       ).slice(0, 300),
@@ -68,10 +82,11 @@ export function runtimeRows(
 
 export function experimentHistory(snapshot, scope, localRecords, cwd) {
   const { ref: activeTrackRef, label: activeTrackLabel } = authoritativeResearchTrack(snapshot);
+  const lookup = researchLinks(buildFrontier(snapshot, scope));
   const records = new Map();
   const inTree = (root) => root === cwd || root === scope.workspaceRoot;
   for (const item of snapshot?.evidence || []) {
-    if (scope.branchId || inTree(item.source?.workspaceRoot))
+    if (scope.branchId || (item.source?.workspaceKey ? item.source.workspaceKey === scope.workspaceKey : inTree(item.source?.workspaceRoot)))
       records.set(item.id, item);
   }
   // The worktree ledger keeps the full text; its Runtime mirror may be truncated.
@@ -97,6 +112,8 @@ export function experimentHistory(snapshot, scope, localRecords, cwd) {
       ),
       title: item.question,
       judgment: item.validityJudgment,
+      evidenceMode: item.evidenceMode,
+      links: lookup.get(item.id) ?? [],
       fields: [
         ["Hypothesis", item.hypothesis],
         ["Intervention", item.intervention],
@@ -1066,5 +1083,74 @@ export function runtimeMailboxState(snapshot, api = {}) {
     retiredActorIds,
     pendingMailbox,
     autoSupersededCount: plan.superseded.length,
+  };
+}
+
+// A question may explain a result, be prompted by it, or just be waiting
+// for it. Preserve those roles on the reverse link from Experiments.
+export function researchLinks(graph) {
+  const byExperiment = new Map();
+  function add(id, n, role) {
+    if (!byExperiment.has(id)) byExperiment.set(id, []);
+    byExperiment.get(id).push({ref:n.id, key:n.key, question:n.question, role});
+  }
+  for (const n of graph.nodes) {
+    if(n.mergedInto) continue;
+    for(const item of n.links) add(item.id,n,item.role);
+    for(const condition of n.conditions)
+      for(const id of condition.evidenceIds) if(!n.links.some(e=>e.id===id)) add(id,n,"dependency");
+  }
+  return byExperiment;
+}
+
+export function frontierPanel(snapshot, scope, through, watches = []) {
+  const graph = buildFrontier(snapshot, scope, {
+    through,
+    timeline: true,
+    watches: through == null ? watches : [],
+  });
+  const linked = researchLinks(graph);
+  const unlinked = (snapshot.evidence || []).filter(e =>
+    (scope.branchId || (e.source?.workspaceKey?e.source.workspaceKey===scope.workspaceKey:e.source?.workspaceRoot===scope.workspaceRoot)) &&
+    (!graph.past || (e.recordedAt || e.timestamp)<=graph.cutoff) && !linked.has(e.id));
+  const unplanned = new Map();
+  if (!graph.past) for (const a of snapshot.actions||[]) {
+    if(a.kind!=="subagent" || a.metadata?.probeRef || a.metadata?.workspaceKey!==scope.workspaceKey ||
+      (a.metadata?.generation??0)!==(snapshot.generation??0) || !a.externalId)continue;
+    unplanned.set(a.externalId,{id:a.externalId,mission:a.label,actorId:a.actorId,status:a.status});
+  }
+  const counts = {
+    all: graph.nodes.length,
+    active: 0,
+    review: 0,
+    running: 0,
+    open: 0,
+    waiting: 0,
+    evidence: 0,
+    defer: 0,
+    closed: 0,
+    provisional: 0,
+  };
+  for (const n of graph.nodes) {
+    if (n.active) {
+      counts.active++;
+      if (n.provisional) counts.provisional++;
+      if (n.status === "review") counts.review++;
+      if (n.status === "running" || n.running) counts.running++;
+      if (n.status === "open") counts.open++;
+      if (n.status === "waiting") counts.waiting++;
+      if (n.status === "evidence") counts.evidence++;
+      if (n.status === "defer") counts.defer++;
+    } else {
+      counts.closed++;
+    }
+  }
+  return {
+    ...graph,
+    invariants: graph.invariants ?? [],
+    counts,
+    unlinkedCount:unlinked.length,
+    unlinked:unlinked.slice(-6).reverse().map(e=>({id:e.id,question:e.question})),
+    unplanned:[...unplanned.values()].slice(-5).reverse(),
   };
 }

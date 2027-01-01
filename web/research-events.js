@@ -1,5 +1,5 @@
 // Project public transcript rows only. Reading a card never acknowledges a mailbox item.
-const names = { experiment: "Experiment", analysis: "Analysis", dispatch: "Dispatch", message: "Message", result: "Result" };
+const names = { frontier: "Research", experiment: "Experiment", analysis: "Analysis", dispatch: "Dispatch", message: "Message", result: "Result" };
 const actorName = id => id === "research-leader" ? "Leader" : id === "user" ? "You" : id;
 const route = (from, to) => [from, to].filter(Boolean).map(actorName).join(" → ");
 const firstLine = value => String(value || "").trim().split(/\r?\n/)[0];
@@ -51,6 +51,8 @@ function toolEvent(row, actor) {
   const name = row.tool || row.label, a = row.args || {}, id = row.messageId;
   const key = id && "mail:" + id;
   const text = row.text || "";
+  if (name === "research_frontier" && a.action !== "view" && !row.isError)
+    return event("frontier", a.question || "研究判断", text, text.split("\n")[1] || a.question || text, row.toolCallId && "plan:"+row.toolCallId);
   if (name === "record_experiment") {
     const body = [a.question, a.evidenceMode, a.validityJudgment, a.hypothesis, a.prediction, a.intervention, a.observation, a.conclusion, a.nextStep,
       ...(a.artifacts || []), text].filter(Boolean).join("\n\n");

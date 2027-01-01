@@ -10,7 +10,7 @@ export function providerExtensionPaths(config) {
 export function researchPiExtensions(root, { search = false, anchor = false, trace = false, web = false } = {}) {
 	const extensions = [
 		"openai-codex-terra", "project-boundary", "runtime-performance", "tool-activity", "research-config", "research-mode",
-		"record-experiment", "research-transition", "amend-project-state",
+		"record-experiment", "research-frontier", "research-transition", "amend-project-state",
 		"research-checkpoint", "research-branches", "research-memory", "research-compaction",
 		"research-runtime", "research-side", "subagent-runners", "subagent-watch", "run-supervisor", "codex-delegate", "cache-audit", "token-speed",
 	];

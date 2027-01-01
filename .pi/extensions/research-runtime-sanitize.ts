@@ -60,6 +60,7 @@ export function projectViewToolMutates(
 	toolName: string,
 	input: Record<string, unknown> = {},
 ): boolean {
+	if (toolName === "research_frontier") return input.action !== "view";
 	if (toolName === "subagent") {
 		return !PROJECT_VIEW_READ_ONLY_SUBAGENT_ACTIONS.has(String(input.action ?? ""));
 	}
@@ -72,6 +73,7 @@ export function analysisSessionToolBlockReason(
 	input: Record<string, unknown> = {},
 ): string | null {
 	if (policy !== "analysis") return null;
+	if (toolName === "research_frontier" && input.action === "view") return null;
 	if (ANALYSIS_SAFE_TOOLS.has(toolName)) return null;
 	if (toolName === "subagent" && ANALYSIS_SUBAGENT_READ_ACTIONS.has(String(input.action ?? ""))) return null;
 	if (toolName === "watch_run" && String(input.action ?? "") === "list") return null;

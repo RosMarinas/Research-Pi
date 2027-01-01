@@ -1,3 +1,4 @@
+import { isReadOnlySubagent } from "./subagent-access.mjs";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
@@ -12,6 +13,7 @@ export const watchRunParameters = Type.Object({
 	at: Type.Optional(Type.String({ description: "First firing, ISO timestamp with zone" })),
 	everyMs: Type.Optional(Type.Integer({ minimum: 1, description: "Repeat interval in milliseconds; defaults the first firing to one interval from now" })),
 	workstreamId: Type.Optional(Type.String({ maxLength: 120 })),
+	ref: Type.Optional(Type.String({ minLength: 1, maxLength: 80, description: "Optional research_frontier question or design ID (Q... or P...) tracked by this watch" })),
 	timeoutMs: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "Overall probe deadline in ms" })),
 	intervalMs: Type.Optional(Type.Integer({ minimum: 1, description: "Probe interval, required for command. Timers use everyMs." })),
 	maxRuns: Type.Optional(Type.Integer({ minimum: 1, description: "Command attempt limit" })),
@@ -61,12 +63,13 @@ export async function executeActorWatch(stateRoot, owner, params) {
 	const supervisor = createRunSupervisor({ stateRoot, registrationOnly: true });
 	try {
 		if (params.action === "start") {
-			const advisor = owner.role === "advisor" || owner.mode === "advisor";
-			if (advisor && params.kind === "command") throw Error("Read-only advisors can use timers or dedicated probes");
+			const readOnly = isReadOnlySubagent(owner);
+			if (readOnly && params.kind === "command") throw Error("Read-only workers can use timers or dedicated probes");
 			const watch = await supervisor.start({
 				...params, id: undefined, ownerActorId: actorId, ownerJobId, cwd, projectRoot: cwd,
+				frontierRef: params.ref ? String(params.ref).trim() : null,
 				ownerThreadId: owner.threadId ?? null,
-				ownerFullAccess: !advisor && owner.fullAccess === true,
+				ownerFullAccess: !readOnly && owner.fullAccess === true,
 				projectKey, branchId, workspaceKey, workstreamId,
 				runtimeRoot: owner.runtimeRoot ?? process.env.RESEARCH_PI_RUNTIME_DIR ?? join(stateRoot, "runtime", "projects"),
 				researchTrackRef: owner.researchTrackRef ?? "project:initial",

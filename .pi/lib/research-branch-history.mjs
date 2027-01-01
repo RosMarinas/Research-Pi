@@ -11,7 +11,7 @@ import { withOwnerFileLock } from "./owner-file-lock.mjs";
 const execute = promisify(execFile);
 const hash = value => createHash("sha256").update(typeof value === "string" ? value : JSON.stringify(value)).digest("hex");
 const LIVE = new Set(["queued", "starting", "running", "input_required", "cancelling", "outcome_unknown"]);
-const RESEARCH_FIELDS = ["projectState", "projectBrief", "evidence", "transitions", "revision"];
+const RESEARCH_FIELDS = ["projectState", "projectBrief", "evidence", "transitions", "revision", "frontierEvents"];
 const researchState = snapshot => Object.fromEntries(RESEARCH_FIELDS.map(field => [field, snapshot[field]]));
 const text = (value, field, max = 3000) => {
 	value = String(value ?? "").trim();

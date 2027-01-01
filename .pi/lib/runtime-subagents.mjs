@@ -1,3 +1,5 @@
+import { isReadOnlySubagent, resumeReadOnly } from "./subagent-access.mjs";
+import { buildFrontier, resolveDesign } from "./research-frontier.mjs";
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -27,15 +29,20 @@ export function subagentBelongsToWorkspace(job, runtime) {
 	return Boolean(job.cwd && resolve(job.cwd) === resolve(runtime.cwd ?? runtime.workspaceRoot));
 }
 
+export { isReadOnlySubagent };
+
 export function selectRuntimeSubagent(jobs, input) {
 	if (input.reuse === "never" || !missionKey(input.mission)) return null;
 	return [...jobs].reverse().find((job) =>
 		(job.backend ?? "codex") === input.backend
 		&& (job.role ?? job.mode ?? "general") === input.role
 		&& missionKey(job.mission) === missionKey(input.mission)
+		&& isReadOnlySubagent(job) === isReadOnlySubagent(input)
+		&& !(input.experiment?.ref && job.experiment?.ref && input.experiment.ref !== job.experiment.ref)
 		&& subagentBelongsToWorkspace(job, input.runtime)
 		&& (job.researchTrackRef ?? "project:initial") === (input.researchTrackRef ?? "project:initial")
 		&& (job.workstreamId ?? DEFAULT_WORKSTREAM_ID) === (normalizeWs(input.workstreamId) ?? DEFAULT_WORKSTREAM_ID)
+		&& !(input.waitForWave && LIVE.has(job.status))
 		&& job.reusable !== false
 		&& (input.backend !== "codex" || LIVE.has(job.status) || job.threadId || job.status === "outcome_unknown")
 	) ?? null;
@@ -45,6 +52,7 @@ export function subagentTaskText(input) {
 	const scopeText = formatSubagentScopeConstraints({
 		role: input.role ?? "executor",
 		writeScope: input.writeScope,
+		readOnly: isReadOnlySubagent({ role: input.role, writeScope: input.writeScope, readOnly: input.readOnly }),
 		experiment: input.experiment,
 		resourceClaims: input.resourceClaims,
 	});
@@ -62,12 +70,13 @@ export async function assertCrossBackendWriteScope({
 	role,
 	cwd,
 	writeScope,
+	readOnly = false,
 	excludeActorId = null,
 	excludeJobId = null,
 	listInput = {},
 	prefetchedLists = null,
 }) {
-	if (String(role ?? "executor").toLowerCase() === "advisor") return [];
+	if (isReadOnlySubagent({ role, writeScope, readOnly })) return [];
 	const normalizedScope = await normalizeCodexWriteScope(cwd, writeScope ?? ["."]);
 	const actorsById = new Map((snapshot?.actors ?? []).map((actor) => [actor.id, actor]));
 	const liveJobs = new Map();
@@ -90,7 +99,7 @@ export async function assertCrossBackendWriteScope({
 			if (!subagentBelongsToWorkspace(item, runtime)) continue;
 			if (!LIVE.has(item.status) && item.status !== "outcome_unknown") continue;
 			const itemRole = String(item.role ?? item.mode ?? "executor").toLowerCase();
-			if (itemRole === "advisor") continue;
+			if (isReadOnlySubagent({ role: itemRole, writeScope: item.writeScope, readOnly: item.readOnly })) continue;
 			liveJobs.set(item.id, {
 				id: item.id,
 				actorId: item.actorId ?? null,
@@ -115,18 +124,20 @@ export async function assertCrossBackendWriteScope({
 			cwd: actionCwd,
 		}, runtime)) continue;
 		const itemRole = String(action.metadata?.role ?? action.metadata?.mode ?? actor?.role ?? "executor").toLowerCase();
-		if (itemRole === "advisor") continue;
+		const actionWriteScope = Array.isArray(action.metadata?.writeScope)
+			? action.metadata.writeScope
+			: Array.isArray(actor?.metadata?.writeScope)
+				? actor.metadata.writeScope
+				: undefined;
+		const actionReadOnly = action.metadata?.readOnly === true || actor?.metadata?.readOnly === true;
+		if (isReadOnlySubagent({ role: itemRole, writeScope: actionWriteScope, readOnly: actionReadOnly })) continue;
 		liveJobs.set(action.externalId, {
 			id: action.externalId,
 			actorId: action.actorId ?? null,
 			backend: String(action.metadata?.backend ?? actor?.backend ?? "codex").toLowerCase(),
 			role: itemRole,
 			status: action.status,
-			writeScope: Array.isArray(action.metadata?.writeScope) && action.metadata.writeScope.length > 0
-				? action.metadata.writeScope
-				: Array.isArray(actor?.metadata?.writeScope) && actor.metadata.writeScope.length > 0
-					? actor.metadata.writeScope
-					: ["."],
+			writeScope: Array.isArray(actionWriteScope) && actionWriteScope.length > 0 ? actionWriteScope : ["."],
 		});
 	}
 	for (const active of liveJobs.values()) {
@@ -390,6 +401,10 @@ export async function dispatchRuntimeSubagent(input) {
 		if (input.leaderSessionId) await assertRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, { sessionId: input.leaderSessionId });
 		const snapshot = await readRuntimeSnapshot(runtime);
 		const retired = new Set(snapshot.actors.filter(runtimeActorRetired).map((actor) => actor.id));
+		if (input.experiment && !input.cleanSession) {
+			input = resolveDesign(input, buildFrontier(snapshot,runtime), input.researchTrackRef ?? "project:initial");
+		}
+		if (input.cleanSession && input.experiment?.ref) throw Error("Inherit project context before dispatch by reference.");
 		const backendJobs = input.jobId ? null : await adapter.list(input);
 		const previous = input.jobId
 			? await adapter.status({ ...input, jobId: input.jobId })
@@ -400,7 +415,9 @@ export async function dispatchRuntimeSubagent(input) {
 		if (previous && input.role && input.role !== (previous.role ?? previous.mode)) throw new Error("Choose a new subagent to change its role");
 		if (previous?.status === "outcome_unknown") throw new Error("Reconcile the previous subagent outcome before continuing");
 		if (previous?.status === "cancelling") throw new Error("Wait for cancellation to settle before continuing this subagent");
+		const previousAccess = previous ? resumeReadOnly(previous, input) : undefined;
 		if (previous && LIVE.has(previous.status)) {
+			if (input.waitForWave) throw Error("A running action cannot join a new wave. Start a separate task with reuse=never.");
 			if ((input.model && input.model !== previous.model) || (input.thinking && input.thinking !== (previous.thinking ?? previous.reasoningEffort))) {
 				throw new Error("The subagent is running; keep its settings or start a fresh context with reuse=never");
 			}
@@ -416,12 +433,14 @@ export async function dispatchRuntimeSubagent(input) {
 		}
 		if (previous) {
 			const previousRole = previous.role ?? previous.mode ?? input.role ?? "executor";
+			const effectiveReadOnly = previousAccess;
 			const effectiveWriteScope = await assertCrossBackendWriteScope({
 				runtime,
 				snapshot,
 				role: previousRole,
 				cwd: input.cwd,
-				writeScope: input.writeScope ?? previous.writeScope,
+				writeScope: effectiveReadOnly ? [] : (input.writeScope ?? previous.writeScope),
+				readOnly: effectiveReadOnly,
 				excludeActorId: previous.actorId,
 				excludeJobId: previous.id,
 				listInput: input,
@@ -430,6 +449,7 @@ export async function dispatchRuntimeSubagent(input) {
 			const workstreamId = normalizeWs(previous.workstreamId ?? input.workstreamId);
 			const job = await adapter.resume({
 				...input,
+				readOnly: effectiveReadOnly,
 				writeScope: effectiveWriteScope,
 				jobId: previous.id,
 				previous,
@@ -440,18 +460,21 @@ export async function dispatchRuntimeSubagent(input) {
 			return { job, reused: true, receipt: `Continued ${backend} Actor ${previous.actorId}` };
 		}
 		const role = input.role ?? "executor";
+		const effectiveReadOnly = isReadOnlySubagent({ role, writeScope: input.writeScope, readOnly: input.readOnly });
 		const effectiveWriteScope = await assertCrossBackendWriteScope({
 			runtime,
 			snapshot,
 			role,
 			cwd: input.cwd,
-			writeScope: input.writeScope,
+			writeScope: effectiveReadOnly ? [] : input.writeScope,
+			readOnly: effectiveReadOnly,
 			listInput: input,
 			prefetchedLists,
 		});
 		const actorId = subagentActorId({ backend, role, jobId: `actor-${randomUUID().replaceAll("-", "").slice(0, 16)}` });
 		const workstreamId = normalizeWs(input.workstreamId);
 		const job = await adapter.start({ ...input, role, actorId,
+			readOnly: effectiveReadOnly,
 			writeScope: effectiveWriteScope,
 			...(workstreamId ? { workstreamId } : {}),
 			model: input.model ?? input.defaults.model, thinking: input.thinking ?? input.defaults.thinking,

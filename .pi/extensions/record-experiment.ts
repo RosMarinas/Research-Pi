@@ -1,3 +1,4 @@
+import {buildFrontier, resolveEvidenceQuestion, findQuestion, frontierSummary} from "../lib/research-frontier.mjs";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,7 @@ import { sha256 } from "../lib/fs-atomic.mjs";
 import { resolveTwinProjectPolicy } from "../lib/companion-settings.mjs";
 import { captureTwinSignal, evaluateTwinStaleness, shouldCaptureExperiment } from "../lib/companion-twin.mjs";
 import {
+	changeResearchFrontier, runtimeSessionInheritancePolicy,
 	readRuntimeSnapshot,
 	recordRuntimeEvidence,
 	resolveResearchRuntime,
@@ -162,7 +164,13 @@ export default function (pi: ExtensionAPI) {
 			"For an older route, provide its exact trackRef. Provide runGitCommit when known; recordedAtGit never substitutes for executed-code identity.",
 		],
 		parameters: Type.Object({
-			question: Type.String({ maxLength: 600, description: "Research question or concrete design uncertainty, one sentence" }),
+			question: Type.Union([Type.String({minLength:1,maxLength:600}), Type.Object({
+				ref:Type.String({minLength:1,maxLength:80}),detail:Type.Optional(Type.String({minLength:1,maxLength:600})),
+				alsoAffects:Type.Optional(Type.Array(Type.Object({
+					ref:Type.String({minLength:1,maxLength:80}),
+					role:Type.Optional(Type.Union([Type.Literal("test"),Type.Literal("context"),Type.Literal("origin")])),
+				},{additionalProperties:false}),{maxItems:6})),
+			},{additionalProperties:false})],{description:"For a planned experiment use {ref: design or question ID, detail: optional more specific question, alsoAffects?: secondary frontier links}. Otherwise a plain question."}),
 			hypothesis: Type.Optional(Type.String({ maxLength: 800, description: "Hypothesis evaluated; required only for confirmatory evidence, otherwise omit rather than reconstructing one" })),
 			intervention: Type.String({ maxLength: 1200, description: "What was changed, compared, or inspected; refer to the existing configuration rather than copying it" }),
 			prediction: Type.Optional(Type.String({ maxLength: 800, description: "Pre-observation distinguishing prediction, only if it was actually recorded; omit rather than reconstructing it post hoc" })),
@@ -236,12 +244,56 @@ export default function (pi: ExtensionAPI) {
 
 			const runtime = await resolveResearchRuntime(ctx.cwd);
 			const snapshot = await readRuntimeSnapshot(runtime);
-			const route = resolveRuntimeResearchTrack(snapshot, params.trackRef);
+			const graph=buildFrontier(snapshot,runtime);
+			const resolved=resolveEvidenceQuestion(params.question,graph);
+			const alsoAffects = typeof params.question === "object" && Array.isArray(params.question.alsoAffects)
+				? params.question.alsoAffects
+				: [];
+			if ((resolved.frontierRef || alsoAffects.length) && runtimeSessionInheritancePolicy(ctx.sessionManager.getBranch(),snapshot,ctx.sessionManager.getSessionId())==="clean")
+				throw Error("Inherit project context before linking an experiment.");
+			for (const item of alsoAffects) findQuestion(graph, item.ref);
+			if (resolved.trackRef && params.trackRef && resolved.trackRef!==params.trackRef) throw Error("Experiment belongs to another research track");
+			const route = resolveRuntimeResearchTrack(snapshot, params.trackRef ?? resolved.trackRef);
+			const receipt=async (id:string,duplicate=false) => {
+				const ref=resolved.frontierRef;
+				if(!ref) return graph.nodes.some(n=>n.active) ? "\nUnlinked evidence. If it bears on a live question, use research_frontier(revise) with link:{id:'"+id+"', role:'test' or 'context'}." : "";
+				try {
+					let next=buildFrontier(await readRuntimeSnapshot(runtime),runtime);
+					const target=findQuestion(next,ref);
+					const changesByTrack = new Map<string, Array<{ ref: string; link: { id: string; role: string } }>>();
+					const seenTargets = new Set<string>();
+					const queueLink = (targetNode: any, role: string) => {
+						if (seenTargets.has(targetNode.id) || targetNode.links.some((x: any) => x.id === id)) return;
+						seenTargets.add(targetNode.id);
+						const list = changesByTrack.get(targetNode.trackRef) ?? [];
+						list.push({ ref: targetNode.id, link: { id, role } });
+						changesByTrack.set(targetNode.trackRef, list);
+					};
+					if (duplicate && !target.links.some((x: any) => x.id === id)) {
+						queueLink(target, "test");
+					} else {
+						seenTargets.add(target.id);
+					}
+					for (const item of alsoAffects) {
+						const secTarget = findQuestion(next, item.ref);
+						queueLink(secTarget, item.role ?? "context");
+					}
+					if (changesByTrack.size) {
+						for (const [trackRef, changes] of changesByTrack) {
+							await changeResearchFrontier(runtime, { action: "revise", trackRef, changes },
+								{ sessionId: ctx.sessionManager.getSessionId(), toolCallId });
+						}
+						next=buildFrontier(await readRuntimeSnapshot(runtime),runtime);
+					} else if (duplicate) return "";
+					return "\n"+frontierSummary(next,{ref,limit:5});
+				} catch(error){ return "\nExperiment saved, frontier link needs inspection: "+String(error); }
+			};
 			const ledgerDir = join(ctx.cwd, CONFIG_DIR_NAME, "research");
 			const ledgerPath = runtime.branchId ? runtime.ledgerPath : join(ledgerDir, "experiments.jsonl");
 			const sessionId = ctx.sessionManager.getSessionId();
 			const baseRecord = {
-				question: String(params.question).trim(),
+				question: resolved.question,
+				...(resolved.frontierRef ? {frontierRef:resolved.frontierRef} : {}),
 				hypothesis,
 				intervention: String(params.intervention).trim(),
 				prediction,
@@ -284,7 +336,7 @@ export default function (pi: ExtensionAPI) {
 					source: { workspaceRoot: ctx.cwd, ledgerPath, sessionId: existing.sessionId ?? sessionId },
 				}, { sessionId });
 				return {
-					content: [{ type: "text", text: `Experiment ${existing.id} was already recorded; no duplicate ledger or Session entry was created.` }],
+					content: [{ type: "text", text: `Experiment ${existing.id} was already recorded; no duplicate ledger or Session entry was created.` + await receipt(existing.id,true) }],
 					details: { ...existing, runtimeMirrored: true, duplicateSkipped: true },
 				};
 			}
@@ -341,7 +393,7 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 				return {
-					content: [{ type: "text", text: `Recorded ${id} in research branch ${runtime.branchName}.` }],
+					content: [{ type: "text", text: `Recorded ${id} in research branch ${runtime.branchName}.` + await receipt(id,event.duplicate === true) }],
 					details: { ...record, branchId: runtime.branchId, duplicateSkipped: event.duplicate === true },
 				};
 			}
@@ -390,7 +442,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			return {
-				content: [{ type: "text", text: `Recorded ${id} in the canonical lightweight ledger ${join(CONFIG_DIR_NAME, "research", "experiments.jsonl")}; no duplicate Markdown or artifact copy is needed.${runtimeWarning ? ` Project Runtime mirror warning: ${runtimeWarning}` : ""}` }],
+				content: [{ type: "text", text: `Recorded ${id} in the canonical lightweight ledger ${join(CONFIG_DIR_NAME, "research", "experiments.jsonl")}; no duplicate Markdown or artifact copy is needed.${runtimeWarning ? ` Project Runtime mirror warning: ${runtimeWarning}` : ""}` + (runtimeWarning ? "" : await receipt(id)) }],
 				details: { ...record, runtimeMirrored: !runtimeWarning, runtimeWarning, duplicateSkipped: false },
 			};
 		},

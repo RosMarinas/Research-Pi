@@ -49,6 +49,8 @@ export function summarizeToolCall(toolName: string, rawArgs: unknown): string {
 			return bounded(`S:${args.sessionId ?? "?"}/E:${args.entryId ?? "?"}`);
 		case "research_checkpoint":
 			return bounded(args.label);
+		case "research_frontier":
+			return bounded([args.action, args.question ?? args.ref].filter(Boolean).join(" · "));
 		case "record_experiment":
 			return bounded(args.runId ?? args.validityJudgment ?? "research memo");
 		case "subagent":

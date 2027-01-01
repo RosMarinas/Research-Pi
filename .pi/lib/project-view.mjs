@@ -1,3 +1,4 @@
+import { buildFrontier, frontierSummary, nextFrontierAction, currentFrontierQuestion } from "./research-frontier.mjs";
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -6,7 +7,7 @@ import { RESEARCH_LEADER_ACTOR_ID, runtimeResearchTrack, runtimeTrackStatus } fr
 
 export const PROJECT_VIEW_KIND = "research-project-view";
 export const PROJECT_VIEW_DELTA_KIND = "research-project-view-delta";
-export const PROJECT_VIEW_VERSION = 8;
+export const PROJECT_VIEW_VERSION = 9;
 export const PROJECT_ANCHOR_FILE = "RESEARCH.md";
 const MAX_SESSION_FILES = 24;
 const MAX_SESSION_BYTES = 64 * 1024 * 1024;
@@ -72,6 +73,7 @@ const TERMINAL_ACTION_STATUSES = new Set(["completed", "failed", "cancelled"]);
 // snapshot fields that can change the rendered Delta between explicit refreshes.
 export function projectViewRefreshFingerprint(snapshot = {}) {
 	return fingerprint({
+		frontierEvent: snapshot.frontierEvents?.at(-1)?.eventId,
 		projectRevision: snapshot.revision ?? 0,
 		branchId: snapshot.branchId ?? null,
 		actions: (snapshot.actions ?? [])
@@ -230,7 +232,7 @@ export async function readRecentExperiments(path, maxRecords = 6) {
 	return records.slice(-maxRecords);
 }
 
-export function buildProjectView({ runtime, snapshot, git = {}, experiments = [], anchor = null, siblingBranches = [] }) {
+export function buildProjectView({ runtime, snapshot, git = {}, experiments = [], anchor = null, siblingBranches = [], watches = [] }) {
 	const currentTrack = runtimeResearchTrack(snapshot);
 	const liveTracks = new Set(["project:initial"]);
 	let primaryTrack = "project:initial";
@@ -324,7 +326,20 @@ export function buildProjectView({ runtime, snapshot, git = {}, experiments = []
 		if (actionAfterState) freshnessReasons.push("Runtime activity is newer than the last compacted state.");
 		if (gitChanged) freshnessReasons.push("The Git branch or commit changed after the last compacted state.");
 	}
+	const graph = buildFrontier(snapshot, runtime, { watches });
+	const currentNext = transitionAfterState || (!snapshot.projectState && snapshot.activeTransition)
+		? snapshot.activeTransition?.nextDecision : null;
+	const researchNext = nextFrontierAction(graph) || currentNext ||
+		(graph.nodes.some(n=>n.active) ? "No pending action." :
+			freshness === "current" ? (snapshot.projectState?.state?.nextExperiment?.question || snapshot.projectState?.state?.nextExperiment?.intervention)
+				: pendingEvidenceCount ? "Review newer evidence before choosing a next experiment." : "");
 	return {
+		frontierVersion: graph.version,
+		frontierQuestion: currentFrontierQuestion(graph),
+		frontierInvariants: graph.invariants ?? [],
+		frontierText: frontierSummary(graph, { limit: 10, includeInvariants: false }),
+		watches,
+		researchNext, currentNext,
 		version: PROJECT_VIEW_VERSION,
 		projectKey: runtime.projectKey,
 		branchId: runtime.branchId ?? null,
@@ -508,7 +523,7 @@ export function renderProjectViewDelta(view, options = {}) {
 		header.push(
 			`Research transition: ${compact(transition.from, 300) || "previous route"} -> ${compact(transition.to, 420)} (${transition.oldDisposition})`,
 			`Reason: ${compact(transition.reason, 800)}`,
-			transition.nextDecision ? `Next decision: ${compact(transition.nextDecision, 600)}` : undefined,
+			view.currentNext && !view.frontierText ? `Next decision: ${compact(view.currentNext, 600)}` : undefined,
 		);
 	}
 	if (view.stateAmendment) {
@@ -555,6 +570,13 @@ export function renderProjectViewDelta(view, options = {}) {
 	);
 
 	const frontier = ["=== CURRENT RESEARCH FRONTIER ==="];
+	if (view.frontierInvariants?.length) {
+		frontier.push(
+			"INVARIANTS (pinned project rules/findings):",
+			...view.frontierInvariants.map((inv) => `- ${inv.id}${inv.key ? ` [${inv.key}]` : ""} (${inv.source?.kind ?? "leader"}): ${compact(inv.text, lean ? 180 : 320)}`),
+		);
+	}
+	if(view.frontierText)frontier.push("Open questions, not execution authority. Use research_frontier(view) for omitted details.",view.frontierText);
 	if (state && !view.transitionSupersedesState) {
 		const hypotheses = Array.isArray(state.hypotheses) ? state.hypotheses : [];
 		const selectedHypotheses = hypotheses.slice(0, 4);
@@ -565,19 +587,20 @@ export function renderProjectViewDelta(view, options = {}) {
 		const selectedOpenItems = [...selectedConfounders, ...selectedQuestions];
 		const openItemCount = confounders.length + questions.length;
 		frontier.push(
-			`Current question: ${compact(state.researchQuestion, lean ? 400 : 900) || "not established"}`,
-			`Evidence-bounded position: ${compact(state.currentClaim, lean ? 500 : 900) || "no supported claim recorded"}`,
+			`Current question: ${compact(view.frontierQuestion || state.researchQuestion, lean ? 400 : 900) || "not established"}`,
+			`${view.frontierQuestion ? "Earlier project synthesis" : "Evidence-bounded position"}: ${compact(state.currentClaim, lean ? 500 : 900) || "no supported claim recorded"}`,
 			`Competing hypotheses${selectedHypotheses.length < hypotheses.length ? ` (showing ${selectedHypotheses.length} of ${hypotheses.length}; use /runtime view for all)` : ""}:`,
 			...bullets(selectedHypotheses, (item) => `${item.id} [${item.status}] ${compact(item.statement, lean ? 240 : 460)}${item.evidenceRefs?.length ? ` | refs=${item.evidenceRefs.join(",")}` : ""}`, "none recorded"),
 			`Open questions and confounders${selectedOpenItems.length < openItemCount ? ` (showing ${selectedOpenItems.length} of ${openItemCount}; use /runtime view for all)` : ""}:`,
 			...bullets(selectedOpenItems, (item) => compact(item, lean ? 240 : 460), "none recorded"),
-			`Candidate next experiment: ${compact(state.nextExperiment?.question, 560) || "not determined"}`,
-			state.nextExperiment?.intervention ? `  intervention: ${compact(state.nextExperiment.intervention, 680)}` : undefined,
+			view.frontierText ? undefined : `Candidate next experiment: ${compact(state.nextExperiment?.question, 560) || "not determined"}`,
+			...(!view.frontierText ? (state.nextExperiment?.distinguishingOutcomes??[]).map(item=>`  decide by: ${compact(item,320)}`) : []),
+			!view.frontierText && state.nextExperiment?.intervention ? `  intervention: ${compact(state.nextExperiment.intervention, 680)}` : undefined,
 		);
 	} else if (state) {
 		frontier.push("The structured frontier belongs to a retired route. Use the active transition and newer evidence; do not carry its claim or next experiment forward.");
 	} else {
-		frontier.push("No structured current frontier is available yet.");
+		if (!view.frontierText && !view.frontierInvariants?.length) frontier.push("No structured current frontier is available yet.");
 	}
 	const siblings = siblingBranchLines(view.siblingBranches, { lean });
 	const footer = [

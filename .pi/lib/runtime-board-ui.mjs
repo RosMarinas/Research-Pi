@@ -115,7 +115,7 @@ export class RuntimeBoardOverlay {
 			const selector = this.watchTarget();
 			if (selector) this.close({ action: "watch", selector });
 		}
-		else if (/^[1-4]$/.test(data)) {
+		else if (/^[1-5]$/.test(data)) {
 			this.sectionIndex = Number(data) - 1;
 			this.tui.requestRender();
 		}
@@ -242,6 +242,65 @@ export class RuntimeBoardOverlay {
 		return rows;
 	}
 
+	frontierLines() {
+		const th = this.theme;
+		const f = this.model.frontier ?? { total: 0, reviewCount: 0, runningCount: 0, openCount: 0, invariants: [], rows: [] };
+		const invariants = Array.isArray(f.invariants) ? f.invariants : [];
+		const treeRows = Array.isArray(f.rows) ? f.rows : [];
+		const rows = [
+			` ${th.fg("dim", `Research Frontier · ${f.total} active (${f.reviewCount} review · ${f.runningCount} running · ${f.openCount} open)`)}`,
+			"",
+		];
+		let budget = 10;
+		if (invariants.length) {
+			rows.push(` ${th.fg("accent", "INVARIANTS")}`);
+			const shownInv = invariants.slice(0, 3);
+			for (const inv of shownInv) {
+				rows.push(`  ${th.fg("success", "★")} ${th.fg("accent", inv.id)}${inv.key ? ` [${inv.key}]` : ""} · ${inv.text}`);
+			}
+			if (invariants.length > shownInv.length) {
+				rows.push(`  ${th.fg("dim", `… +${invariants.length - shownInv.length} more invariants`)}`);
+			}
+			rows.push("");
+			budget = Math.max(4, budget - shownInv.length - (invariants.length > shownInv.length ? 3 : 2));
+		}
+		if (!treeRows.length) {
+			rows.push(` ${th.fg("dim", invariants.length ? "No open frontier questions." : "No frontier questions recorded yet.")}`);
+			return rows;
+		}
+		const frontierColor = (status) => {
+			if (status === "review") return "warning";
+			if (status === "running") return "accent";
+			if (status === "evidence" || status === "closed") return "success";
+			if (status === "defer" || status === "waiting") return "dim";
+			return "text";
+		};
+		const frontierIcon = (status) => {
+			if (status === "review") return "?";
+			if (status === "running") return "●";
+			if (status === "evidence") return "✓";
+			if (status === "defer") return "⏸";
+			if (status === "waiting") return "◷";
+			return "○";
+		};
+		const visibleRows = treeRows.slice(0, budget);
+		for (const item of visibleRows) {
+			const indent = item.depth > 0 ? `${"  ".repeat(Math.min(item.depth - 1, 3))}└ ` : "";
+			const color = frontierColor(item.status);
+			const meta = [
+				item.key ? item.key : "",
+				item.status,
+				item.watchCount ? `${item.watchCount}w` : "",
+				item.resultCount ? `${item.resultCount}r` : "",
+			].filter(Boolean).join(" · ");
+			rows.push(` ${indent}${th.fg(color, `${frontierIcon(item.status)} ${item.id}`)} ${th.fg("dim", `[${meta}]`)} ${item.question}`);
+		}
+		if (treeRows.length > visibleRows.length) {
+			rows.push(` ${th.fg("dim", `… ${treeRows.length - visibleRows.length} more · use research_frontier(action="view")`)}`);
+		}
+		return rows;
+	}
+
 	render(width) {
 		const th = this.theme;
 		const { project, leader } = this.model;
@@ -265,6 +324,7 @@ export class RuntimeBoardOverlay {
 		if (section === "actors") body = this.actorLines();
 		else if (section === "messages") body = this.messageLines();
 		else if (section === "sessions") body = this.sessionLines();
+		else if (section === "frontier") body = this.frontierLines();
 		else body = this.overviewLines(Math.max(1, width - 2));
 		const updated = clock(this.model.generatedAt);
 		const footer = [

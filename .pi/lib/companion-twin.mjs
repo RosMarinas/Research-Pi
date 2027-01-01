@@ -59,6 +59,7 @@ const DIFF_MAX_BYTES = 32 * 1024;
 
 const VALID_KINDS = new Set([
 	"user_thought",
+	"user_rule",
 	"transition",
 	"experiment",
 	"validity_failure",
@@ -1058,6 +1059,7 @@ export async function captureTwinSignal(root, signal = {}) {
 
 	// Epistemic invariant: LLM calls from Project Leaders cannot claim proposer="user" without a verbatim quote.
 	let kind = rawKind;
+	if (kind === "user_rule" && (proposer !== "user" || !quote?.trim())) return { captured: false };
 	if (source === "leader" && proposer === "user" && !quote) {
 		proposer = "leader";
 		if (["user_thought", "taste", "correction"].includes(kind)) kind = "note";

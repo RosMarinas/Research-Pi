@@ -1,3 +1,4 @@
+import { frontierChange } from "./research-frontier.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -85,6 +86,7 @@ export const SUPPORTED_RUNTIME_EVENT_TYPES = Object.freeze(new Set([
 	"research.transition.recorded",
 	"evidence.imported",
 	"evidence.recorded",
+	"frontier.changed",
 	"work.handoff.recorded",
 	"workstream.upserted",
 	"workstream.compacted",
@@ -1081,6 +1083,12 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 		}
 		return rejectedStates;
 	};
+	let frontierEvents = baseState?.frontierEvents ?? [];
+	let frontierCopied = false;
+	function frontier(event, entry) {
+		if (!frontierCopied) { frontierEvents = frontierEvents.slice(); frontierCopied = true; }
+		frontierEvents.push({ ...entry, at:event.at, eventId:event.id });
+	}
 	let projectState = baseState?.projectState ?? null;
 	let projectBrief = baseState?.projectBrief ?? null;
 	let revision = baseState?.revision ?? 0;
@@ -1114,6 +1122,8 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 			case "branch.rewound": {
 				const research = data.research;
 				projectState = research.projectState;
+				frontierEvents = research.frontierEvents ?? [];
+				frontierCopied = false;
 				projectBrief = research.projectBrief;
 				evidence.clear();
 				for (const item of research.evidence) evidence.set(item.id, event.type === "branch.forked" ? {
@@ -1187,8 +1197,12 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 				}
 				break;
 			}
+			case "frontier.changed": frontier(event, data); break;
 			case "action.upsert": {
 				const current = actions.get(data.id) ?? {};
+				if (!current.id && data.probe?.probeRef && (data.metadata?.generation ?? 0) === generation) {
+					frontier(event,{kind:"probe",probe:data.probe,trackRef:data.trackRef,workspaceKey:data.metadata.workspaceKey,label:data.probe.question});
+				}
 				const mayReconcileUnknown = current.status === "outcome_unknown" && FINAL_ACTION_STATES.has(data.status);
 				if (!FINAL_ACTION_STATES.has(current.status) && (current.status !== "outcome_unknown" || mayReconcileUnknown)) {
 					actions.set(data.id, { ...current, ...data, createdAt: current.createdAt ?? data.createdAt ?? event.at, updatedAt: event.at });
@@ -1257,6 +1271,10 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 			case "evidence.imported":
 			case "evidence.recorded": {
 				const current = evidence.get(data.id) ?? {};
+				if (event.type==="evidence.recorded" && data.frontierRef && !current.frontierRef) {
+					frontier(event,{kind:"evidence",ref:data.frontierRef,evidenceId:data.id,label:data.question,
+						workspaceKey:data.source?.workspaceKey,trackRef:data.trackRef});
+				}
 				evidence.set(data.id, { ...current, ...data, recordedAt: event.at, revision, eventId: event.id });
 				break;
 			}
@@ -1368,6 +1386,7 @@ export function projectRuntimeEvents(runtime, events, baseState = null) {
 		activations: activationList,
 		activeActivations: activeActivationList,
 		workstreams: workstreams.finalize(),
+		frontierEvents,
 		projectState,
 		projectBrief,
 		revision,
@@ -1831,6 +1850,7 @@ export async function upsertRuntimeAction(runtime, action) {
 	const data = {
 		id,
 		kind: action.kind ?? "delegation",
+		...(!existing && action.probe ? {probe:action.probe} : {}),
 		actorId: action.actorId ?? null,
 		status: action.status ?? "queued",
 		label: action.label ? boundedRuntimeText(action.label, 240) : null,
@@ -1908,3 +1928,13 @@ export function assertResearchBranchQuiescent(snapshot, { detached = false } = {
 
 export * from "./research-runtime-mailbox.mjs";
 export * from "./research-runtime-records.mjs";
+
+export async function changeResearchFrontier(runtime, input, source, entries = []) {
+	return withRuntimeActorAttachment(runtime, RESEARCH_LEADER_ACTOR_ID, source, async ({snapshot}) => {
+		const track = resolveRuntimeResearchTrack(snapshot, input.trackRef);
+		if (track.status === "retired") throw Error("This research route is retired");
+		const change = frontierChange(snapshot, runtime, input, source, track.trackRef, entries);
+		await writeRuntimeEvent(runtime, prepareRuntimeEvent(runtime,"frontier.changed",change));
+		return change;
+	});
+}

@@ -38,10 +38,17 @@ export function mountExperimentHistory(root, fetchHistory, context) {
     loading = false,
     limit = 25;
   const expanded = new Set();
+  const question = node("select");
+  question.setAttribute("aria-label","Research question");
+  question.hidden = true;
+  tools.prepend(question);
+  let target = "";
+  const relations={test:"直接检验",context:"背景",origin:"引出问题",dependency:"影响前提",review:"判断依据"};
   function draw() {
     const term = search.value.trim().toLowerCase();
     const matches = (records || []).filter(
       (r) =>
+        (!question.value || (question.value==="__none" ? r.kind==="experiment" && !r.links?.length : r.links?.some(x=>x.ref===question.value))) &&
         (!track.value ||
           track.value === r.track ||
           track.value === r.previousTrack ||
@@ -52,6 +59,10 @@ export function mountExperimentHistory(root, fetchHistory, context) {
             .toLowerCase()
             .includes(term)),
     );
+    if(target) {
+      const index=matches.findIndex(r=>r.id===target);
+      if(index>0)matches.unshift(...matches.splice(index,1));
+    }
     list.replaceChildren();
     if (!matches.length) {
       list.append(
@@ -94,7 +105,18 @@ export function mountExperimentHistory(root, fetchHistory, context) {
         item.dataset.judgment = judgmentKey;
       }
       meta.append(badge);
+      if(r.evidenceMode)meta.append(node("small",r.evidenceMode));
       summary.append(meta, node("strong", r.title));
+      if(r.links?.length && context?.openQuestion){
+        const refs=node("span","","rf-links");
+        for(const x of r.links) {
+          const btn=node("button",(relations[x.role]||x.role)+" · "+(x.key||x.ref)+" ↗");
+          btn.title=x.question;
+          btn.onclick=e=>{e.preventDefault();e.stopPropagation();context.openQuestion(x.ref)};
+          refs.append(btn);
+        }
+        summary.append(refs);
+      }
       const takeaway = r.fields.find(
         ([label]) => label === (r.kind === "transition" ? "Pivot reason" : "Conclusion"),
       );
@@ -144,7 +166,8 @@ export function mountExperimentHistory(root, fetchHistory, context) {
       list.append(more);
     }
   }
-  track.onchange = search.oninput = () => {
+  track.onchange = question.onchange = search.oninput = () => {
+    target="";
     limit = 25;
     draw();
   };
@@ -155,6 +178,11 @@ export function mountExperimentHistory(root, fetchHistory, context) {
     if (!records) skeleton(list);
     try {
       records = await fetchHistory();
+      const q=question.value;
+      const questions=new Map(records.flatMap(r=>(r.links||[]).map(x=>[x.ref,x.question])));
+      question.replaceChildren(new Option("全部问题",""),...[...questions].map(([id,title])=>new Option(id+" · "+title.slice(0,60),id)),new Option("未关联","__none"));
+      question.hidden=!questions.size;
+      question.value=questions.has(q)||q==="__none"?q:"";
       const selected = track.value;
       const names = new Map();
       for (const r of records) {
@@ -182,5 +210,13 @@ export function mountExperimentHistory(root, fetchHistory, context) {
     }
   }
   refresh.onclick = () => load(true);
+  load.focus = async ({id,ref})=>{
+    await load(true);
+    target=id||"";
+    question.value=ref||"";
+    if(id)expanded.add("experiment:"+id);
+    track.value=search.value="";
+    mode.value="list";limit=25;draw();root.scrollTop=0;
+  };
   return load;
 }

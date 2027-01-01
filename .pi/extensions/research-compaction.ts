@@ -1,3 +1,4 @@
+import { buildFrontier, frontierSummary } from "../lib/research-frontier.mjs";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -161,7 +162,8 @@ export default function (pi: ExtensionAPI) {
 
 		const { branchEntries, customInstructions, reason, signal } = event;
 		try {
-			const runtimeSnapshot = await readRuntimeSnapshot(await resolveResearchRuntime(ctx.cwd));
+			const runtimeScope = await resolveResearchRuntime(ctx.cwd);
+			const runtimeSnapshot = await readRuntimeSnapshot(runtimeScope);
 			const inheritancePolicy = runtimeSessionInheritancePolicy(branchEntries, runtimeSnapshot, ctx.sessionManager.getSessionId());
 			const projectRevision = runtimeSnapshot.revision;
 			// Pi 1.0 prepares the canonical projection, including context edits,
@@ -199,6 +201,7 @@ export default function (pi: ExtensionAPI) {
 			);
 			const selectedTransitions = inheritancePolicy === "clean" ? [] : runtimeSnapshot.transitions?.slice(-4) ?? [];
 			const activeTrackRef = inheritancePolicy === "clean" ? null : runtimeResearchTrack(runtimeSnapshot).ref;
+			const open = inheritancePolicy==="project" ? frontierSummary(buildFrontier(runtimeSnapshot,runtimeScope), {limit:10}) : "";
 			const prompt = buildResearchCompactionPrompt({
 				conversationText,
 				previousState: evidence.previousState,
@@ -215,7 +218,7 @@ export default function (pi: ExtensionAPI) {
 				projectTransitionCount: inheritancePolicy === "clean" ? 0 : runtimeSnapshot.transitions?.length ?? 0,
 				workstreamId,
 				customInstructions,
-			});
+			}) + (open ? "\nIndependent persistent question graph. Preserve alternatives and conditions. Do not rewrite them as a single nextExperiment or as authorized work.\n"+open : "");
 
 			ctx.ui.notify(
 				`Research compaction #${policy.ordinal}${inheritancePolicy === "clean" ? " (clean Session, no Project inheritance)" : inheritancePolicy === "analysis" ? " (Analysis Session, Project read-only)" : ""}: ${preparation.tokensBefore.toLocaleString()} tokens, keeping ~${policy.keepRecentTokens.toLocaleString()} recent tokens, ${evidence.experiments.length} experiment record(s).`,

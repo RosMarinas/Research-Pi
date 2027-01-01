@@ -28,6 +28,7 @@ export function toolArgs(args, tool = "") {
   ])
     if (typeof args[key] === "string") out[key] = args[key].slice(0, 2048);
   if (tool === "record_experiment") {
+    if (args.question?.ref) out.question = [args.question.ref, args.question.detail].filter(Boolean).join(" · ");
     for (const key of ["hypothesis","prediction","intervention","observation","conclusion","nextStep","evidenceMode","validityJudgment"])
       if (typeof args[key] === "string") out[key] = args[key];
     if (Array.isArray(args.artifacts)) out.artifacts = args.artifacts.filter(x => typeof x === "string");

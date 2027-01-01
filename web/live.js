@@ -2,7 +2,7 @@ import { shortAge } from "./format.js";
 import { mountResearchCards } from "./research-cards.js";
 import { mountFeedNav } from "./feed-nav.js";
 import { mountWatchTimes } from "./watch-times.js";
-import { starterCards, takeStarter } from "./starter-cards.js";
+import { starterCards, takeStarter, stageStarter } from "./starter-cards.js";
 import { statusLabel, leaderStatus, sidebarLeaderStatus, isWorking } from "./status.js";
 import { mountIcons, actionIcon, agentIcon, icon, iconLabel } from "./icons.js";
 import { mountComposerSize } from "./composer-size.js";
@@ -2381,6 +2381,12 @@ export function mountConversation(
   );
   return {
     layout,
+    insertResearchPrompt(text) {
+      if(!currentKey){stageStarter(project.id,paneId,text);return}
+      input.value=[input.value,text].filter(Boolean).join("\n");
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+    },
     setWatches,
     setRuntime(data) {
       if (!data) return;

@@ -1,3 +1,4 @@
+import { isReadOnlySubagent } from "./subagent-access.mjs";
 import { mkdir } from "node:fs/promises";
 import { applyResearchStatePatch, RESEARCH_COMPACTION_KIND, RESEARCH_COMPACTION_VERSION } from "./research-compact.mjs";
 import { subagentModelCard } from "./subagent-message.mjs";
@@ -169,6 +170,7 @@ export async function recordRuntimeEvidence(runtime, record, options = {}) {
 		id: String(record.id),
 		timestamp: record.timestamp ?? now(),
 		question: boundedRuntimeText(record.question, 1200),
+		...(record.frontierRef ? {frontierRef:record.frontierRef} : {}),
 		hypothesis: boundedRuntimeText(record.hypothesis, 1200),
 		intervention: boundedRuntimeText(record.intervention, 1200),
 		prediction: boundedRuntimeText(record.prediction, 1200),
@@ -198,6 +200,7 @@ export async function recordRuntimeEvidence(runtime, record, options = {}) {
 		artifacts: Array.isArray(record.artifacts) ? record.artifacts.map((item) => boundedRuntimeText(item, 1000)).filter(Boolean).slice(0, 12) : [],
 		...(metrics ? { metrics } : {}),
 		source: {
+			workspaceKey: runtime.workspaceKey,
 			workspaceRoot: boundedRuntimeText(record.source?.workspaceRoot, 4000) || null,
 			ledgerPath: boundedRuntimeText(record.source?.ledgerPath, 4000) || null,
 			sessionId: boundedRuntimeText(record.source?.sessionId, 200) || null,
@@ -578,6 +581,7 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			mode: job.mode ?? role,
 			model: job.model,
 			thinking,
+			readOnly: isReadOnlySubagent(job),
 			writeScope: Array.isArray(job.writeScope) ? job.writeScope : null,
 			backendSessionId: job.backendSessionId ?? job.threadId ?? job.conversationId ?? job.sessionId ?? null,
 			threadId: job.threadId ?? null,
@@ -586,26 +590,33 @@ export async function registerSubagentRuntimeJob(runtime, job) {
 			researchTrackLabel: trackLabel,
 		},
 	});
+	const design = job.experiment;
+	const newProbe = design?.probeRef && !snapshot.frontierEvents?.some(e=>e.probe?.probeRef===design.probeRef);
 	const rawWorkstreamId = job.workstreamId ?? job.metadata?.workstreamId ?? null;
 	const workstreamId = rawWorkstreamId ? normalizeWorkstreamId(rawWorkstreamId, null) : null;
 	await upsertRuntimeAction(runtime, {
 		id: job.actionId ?? `action:${job.id}`,
 		kind: "subagent",
+		...(newProbe ? {probe:design} : {}),
 		actorId,
 		status: job.status,
 		label: boundedRuntimeText(job.mission ?? `${role} ${String(job.id).slice(-8)}`, 240),
 		externalId: job.id,
 		metadata: {
 			backend,
+			...(design?.probeRef ? {probeRef:design.probeRef} : {}),
 			cwd: job.cwd ?? null,
-			workspaceKey: job.workspaceKey ?? null,
+			workspaceKey: job.workspaceKey ?? runtime.workspaceKey ?? null,
 			branchId: job.branchId ?? null,
 			activityPath: job.activityPath ?? null,
 			residency: job.residency ?? null,
 			nativeTerminal: job.nativeTerminal ?? null,
 			turn: job.turn ?? null,
 			role,
+			readOnly: isReadOnlySubagent(job),
 			writeScope: Array.isArray(job.writeScope) ? job.writeScope : null,
+			...(job.waveId ? { waveId: job.waveId, waitForWave: job.waitForWave ?? null } : {}),
+			...(Number.isFinite(job.waveStartedAt) ? { waveStartedAt: job.waveStartedAt } : {}),
 			stalled: Boolean(job.stalled),
 			stallReason: job.stallReason ? conciseRuntimeField(job.stallReason, 400) : null,
 			threadId: job.threadId ?? null,
@@ -711,6 +722,7 @@ export async function recordSubagentRuntimeEvent(runtime, job, options = {}) {
 			jobId: job.id,
 			actionId,
 			status: job.status,
+			outcome: job.result?.outcome ?? null,
 			stalled: isStall,
 			requestId: job.pendingRequest?.id ?? null,
 			requestKind: job.pendingRequest?.kind ?? null,
@@ -718,6 +730,8 @@ export async function recordSubagentRuntimeEvent(runtime, job, options = {}) {
 			secret: job.pendingRequest?.secret === true,
 			modelCardVersion: 1,
 			resultRef: `subagent:${job.id}`,
+			...(job.waveId ? { waveId: job.waveId, waitForWave: job.waitForWave ?? null } : {}),
+			...(Number.isFinite(job.waveStartedAt) ? { waveStartedAt: job.waveStartedAt } : {}),
 			...(workstreamId ? { workstreamId } : {}),
 		},
 		projectRevision: job.projectRevision,

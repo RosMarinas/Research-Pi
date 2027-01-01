@@ -1,6 +1,18 @@
+import {
+	buildFrontier,
+	deepFocusHint,
+	frontierDelta,
+	frontierOpportunity,
+	frontierWatchStamp,
+	readScopedActiveWatches,
+	unplannedProvisionalHint,
+	visibleFrontierEvents,
+} from "../lib/research-frontier.mjs";
+import { isReadOnlySubagent } from "../lib/subagent-access.mjs";
 import { leaderDelegationSystemPrompt } from "../lib/research-prompts.mjs";
 import { createCodemodeExtension, getMarkdownTheme, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
+import { unwatchFile, watchFile } from "node:fs";
 import { basename, join } from "node:path";
 import { Type } from "typebox";
 import { projectDirectory } from "../lib/project-access.mjs";
@@ -139,6 +151,7 @@ type ProjectViewReceipt = {
 	mode: "snapshot";
 	content: string;
 	briefRevision: number;
+	frontierVersion?: number;
 	fingerprint: string;
 };
 
@@ -196,13 +209,16 @@ function latestProjectViewReceipt(entries: any[]): ProjectViewReceipt | undefine
 function projectViewReceipt(
 	view: Awaited<ReturnType<typeof buildProjectView>>,
 	role: "analysis" | "leader",
+	ambientRecall = "",
 ): ProjectViewReceipt {
+	const baseContent = sessionRoleContext(role, renderProjectView(view, { snapshot: true, includeDirectedMessages: role !== "analysis" }));
 	return {
 		version: view.version,
 		persistent: true,
 		mode: "snapshot",
-		content: sessionRoleContext(role, renderProjectView(view, { snapshot: true, includeDirectedMessages: role !== "analysis" })),
+		content: ambientRecall ? `${baseContent}\n\n${ambientRecall}` : baseContent,
 		briefRevision: view.briefRevision ?? 0,
+		frontierVersion: view.frontierVersion ?? 0,
 		fingerprint: projectViewFingerprint(view),
 	};
 }
@@ -284,6 +300,15 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	let leaderDeliveryChain: Promise<unknown> = Promise.resolve();
 	let postSettleWakeTimer: ReturnType<typeof setTimeout> | null = null;
 	let postSettleWakeNonce = 0;
+	let waveBarrierTimer: ReturnType<typeof setTimeout> | null = null;
+	let waveBarrierDeadlineAt: number | null = null;
+	const clearWaveBarrierTimer = () => {
+		if (waveBarrierTimer) {
+			clearTimeout(waveBarrierTimer);
+			waveBarrierTimer = null;
+		}
+		waveBarrierDeadlineAt = null;
+	};
 	const materializedMessages = new Map<string, {
 		attachmentEpoch: string | null;
 		requestId: string | null;
@@ -310,6 +335,16 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		process.env.RESEARCH_PI_INITIAL_SESSION_MODE === "analysis" ? "analysis" : undefined;
 	let lastUserPrompt = "";
 	let projectWorkThisRun = false;
+	let frontierCursor = 0;
+	let lastUnplannedHintVersion = -3;
+	let lastDeepFocusHintVersion = -3;
+	let sawExperimentDispatch = false;
+	let proposalsThisTurn = false;
+	let rememberDiscussion = "";
+	const unplannedDesigns = new Set<string>();
+	const unlinkedInspections = new Set<string>();
+	const runtimeStateRoot = () => resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT }).stateRoot;
+	const readScopedWatches = (activeRuntime: RuntimeContext) => readScopedActiveWatches(runtimeStateRoot(), activeRuntime);
 	const projectToolsThisRun = new Set<string>();
 	const toolExecutionInputs = new Map<string, Record<string, unknown>>();
 	const setSessionMode = (
@@ -465,18 +500,40 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}
 			snapshot = await readRuntimeSnapshot(activeRuntime);
 		}
-		const [git, experiments, anchor, siblingBranches] = await Promise.all([
+		const [git, experiments, anchor, siblingBranches, watches] = await Promise.all([
 			getGitSnapshot(ctx.cwd),
 			readRecentExperiments(join(ctx.cwd, ".pi", "research", "experiments.jsonl")),
 			suppliedAnchor === undefined ? readProjectAnchor(ctx.cwd) : Promise.resolve(suppliedAnchor),
 			readSiblingBranchSummaries(activeRuntime).catch(() => []),
+			readScopedWatches(activeRuntime).catch(() => []),
 		]);
-		const view = buildProjectView({ runtime: activeRuntime, snapshot, git, experiments, anchor, siblingBranches });
+		const view = buildProjectView({ runtime: activeRuntime, snapshot, git, experiments, anchor, siblingBranches, watches });
 		latestProjectView = view;
 		projectViewHash = projectViewFingerprint(view);
 		projectViewSnapshotHash = projectViewRefreshFingerprint(snapshot);
 		projectViewDirty = false;
 		return { snapshot, view };
+	};
+
+	const computeInitialAmbientRecall = async (
+		activeRuntime: RuntimeContext,
+		ctx: ExtensionContext,
+		view: Awaited<ReturnType<typeof buildProjectView>>,
+	): Promise<string> => {
+		if (isCompanionWorkspace(ctx.cwd)) return "";
+		try {
+			const paths = resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT });
+			const recallText = await buildLeaderAmbientRecall(paths, {
+				cwd: activeRuntime.workspaceRoot || ctx.cwd,
+				projectKey: activeRuntime.projectKey,
+				projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
+				runtime: activeRuntime,
+				state: view?.state,
+			});
+			return recallText || "";
+		} catch {
+			return "";
+		}
 	};
 
 	const ensureProjectSnapshot = async (ctx: ExtensionContext) => {
@@ -485,8 +542,10 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			if (storedSnapshot) {
 				persistedProjectView = storedSnapshot;
 			} else {
+				const activeRuntime = await getRuntime(ctx);
 				const { view } = await refreshProjectView(ctx);
-				persistedProjectView = projectViewReceipt(view, isAnalysisSession() ? "analysis" : "leader");
+				const ambientRecall = await computeInitialAmbientRecall(activeRuntime, ctx, view);
+				persistedProjectView = projectViewReceipt(view, isAnalysisSession() ? "analysis" : "leader", ambientRecall);
 			}
 		}
 		return persistedProjectView;
@@ -523,6 +582,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			health,
 			sessionId,
 			inheritancePolicy: sessionInheritancePolicy,
+			watches: view.watches ?? [],
 		});
 		const deferredOtherWorkstreamCount = deferredOtherWorkstreamCountForSnapshot(snapshot, sessionId);
 		const workstreamBadge = [
@@ -553,7 +613,11 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			view = (await refreshProjectView(ctx, snapshot)).view;
 		} else {
 			const currentHash = projectViewRefreshFingerprint(snapshot);
-			if (currentHash !== projectViewSnapshotHash) {
+			const changed = currentHash !== projectViewSnapshotHash;
+			const watches = changed || snapshot.frontierEvents?.length
+				? await readScopedWatches(activeRuntime).catch(() => [])
+				: view.watches;
+			if (changed || frontierWatchStamp(view.watches) !== frontierWatchStamp(watches)) {
 				view = buildProjectView({
 					runtime: activeRuntime,
 					snapshot,
@@ -561,6 +625,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					experiments: view.experiments ?? [],
 					anchor: view.anchor,
 					siblingBranches: view.siblingBranches,
+					watches,
 				});
 				latestProjectView = view;
 				projectViewSnapshotHash = currentHash;
@@ -575,6 +640,9 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		return assembleRuntimeBoardModel(ctx, activeRuntime, snapshot, view);
 	};
 
+	// A watch can start, settle or be cancelled without a runtime event or a model turn.
+	let stopDockWatches: (() => void) | undefined;
+	let renderedWatchStamp = "";
 	const refreshDock = async (ctx: ExtensionContext, options: { snapshot?: RuntimeSnapshot; backend?: string; jobs?: any[]; codexJobs?: any[] } = {}) => {
 		if (!ctx.hasUI || typeof ctx.ui.setWidget !== "function") return;
 		if (options.codexJobs) latestSubagentJobs.set("codex", options.codexJobs.map((job) => ({ ...job, backend: "codex", role: job.role ?? job.mode, thinking: job.thinking ?? job.reasoningEffort })));
@@ -589,6 +657,20 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		const activeRuntime = await getRuntime(ctx);
 		const snapshot = options.snapshot ?? await readRuntimeSnapshot(activeRuntime);
 		const model = await runtimeModelFromSnapshot(ctx, activeRuntime, snapshot);
+		renderedWatchStamp = frontierWatchStamp(latestProjectView?.watches);
+		if (!stopDockWatches && snapshot.frontierEvents?.length) {
+			const path = join(runtimeStateRoot(), "supervisor", "watches.json");
+			const listener = async () => {
+				if (runtime !== activeRuntime || !stopDockWatches) return;
+				const watches = await readScopedWatches(activeRuntime);
+				if (runtime === activeRuntime && stopDockWatches && frontierWatchStamp(watches) !== renderedWatchStamp) {
+					await refreshDock(ctx);
+				}
+			};
+			const onChange = () => void listener().catch(() => undefined);
+			watchFile(path, { interval: 1000, persistent: false }, onChange);
+			stopDockWatches = () => unwatchFile(path, onChange);
+		}
 		if (!runtimeDockVisible(model, UI_RUNTIME_STRIP)) {
 			if (runtimeDockComponent) ctx.ui.setWidget(RUNTIME_DOCK_KEY, undefined);
 			runtimeDockTui = undefined;
@@ -754,6 +836,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			forAttachmentEpoch: attachment.epoch,
 		});
 		if (!openMessages.length) {
+			clearWaveBarrierTimer();
 			return emptyOutcome("handled", { attachmentEpoch: attachment.epoch ?? null });
 		}
 		const plan = planLeaderMailboxBatch(openMessages, {
@@ -766,6 +849,35 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			activeWorkstreamId: options.workstreamId ?? activeWorkstreamId,
 			includeOtherWorkstreams: options.includeOtherWorkstreams === true,
 		});
+		if (plan.heldByWaveBarrier && plan.nextBarrierDeadlineAt) {
+			const delayMs = Math.max(25, plan.nextBarrierDeadlineAt - Date.now() + 25);
+			if (!waveBarrierTimer || waveBarrierDeadlineAt !== plan.nextBarrierDeadlineAt) {
+				clearWaveBarrierTimer();
+				waveBarrierDeadlineAt = plan.nextBarrierDeadlineAt;
+				const expectedRuntime = activeRuntime;
+				waveBarrierTimer = setTimeout(() => {
+					waveBarrierTimer = null;
+					waveBarrierDeadlineAt = null;
+					if (sessionInheritancePolicy !== "project" || runtime !== expectedRuntime) return;
+					runtimeMailboxWatcher.wake();
+					if (ctx.isIdle() && !ctxHasPendingMessages(ctx) && !editorHasDraft(ctx) && !runtimeCompactionReserved(ctx)) {
+						void drainLeaderMailboxIfAttached(expectedRuntime, ctx, {
+							triggerTurn: true,
+							deferWhenBusy: true,
+							wakeOnly: true,
+						}).then((delivered) => {
+							if (delivered?.delivered || delivered?.cleaned) {
+								projectViewDirty = true;
+								return refreshStatus(ctx);
+							}
+						}).catch(() => undefined);
+					}
+				}, delayMs);
+				waveBarrierTimer.unref?.();
+			}
+		} else {
+			clearWaveBarrierTimer();
+		}
 		const deferredOtherWorkstreamCount = plan.deferredOtherWorkstreamMessages.length;
 		if (options.deferWhenBusy && !options.preempt && !ctx.isIdle()) {
 			const hasTarget = !options.messageId || plan.deliverableMessages.some((message) => message.id === options.messageId);
@@ -805,10 +917,14 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 					attachmentEpoch: attachment.epoch ?? null,
 				});
 			}
+			const settled = plan.deliverableMessages.some((m) => Boolean(m.metadata?.watchId));
+			const opportunity = settled && snapshot.frontierEvents?.length
+				? frontierOpportunity(buildFrontier(snapshot, activeRuntime, { watches: await readScopedWatches(activeRuntime).catch(() => []) }))
+				: "";
 			pi.sendMessage(
 				{
 					customType: RUNTIME_MESSAGE_KIND,
-					content: plan.delivery.content,
+					content: opportunity ? plan.delivery.content+"\n"+opportunity : plan.delivery.content,
 					display: true,
 					details: {
 						...plan.delivery.details,
@@ -831,19 +947,22 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			await settleRuntimeMessages(activeRuntime, [...supersededSettlements, ...deliveredSettlements]);
 			for (const item of plan.superseded) supersededMessageIds.add(item.message.id);
 			deliveredCount = plan.deliverableMessages.length;
-		} else if (supersededSettlements.length) {
-			await settleRuntimeMessages(activeRuntime, supersededSettlements);
-			for (const item of plan.superseded) supersededMessageIds.add(item.message.id);
+		} else {
+			if (supersededSettlements.length) {
+				await settleRuntimeMessages(activeRuntime, supersededSettlements);
+				for (const item of plan.superseded) supersededMessageIds.add(item.message.id);
+			}
 		}
 		const status: LeaderDeliveryOutcome["status"] = deliveredCount > 0
 			? "delivered"
-			: (plan.deferredPassiveMessages.length > 0 || deferredOtherWorkstreamCount > 0)
+			: (plan.heldByWaveBarrier || plan.deferredPassiveMessages.length > 0 || deferredOtherWorkstreamCount > 0)
 				? "deferred"
 				: "handled";
 		const targetStatus: LeaderDeliveryOutcome["status"] = options.messageId
 			? plan.deliverableMessages.some((message) => message.id === options.messageId)
 				? "delivered"
-				: (plan.deferredPassiveMessages.some((message) => message.id === options.messageId)
+				: (plan.heldMessageIds.includes(options.messageId)
+					|| plan.deferredPassiveMessages.some((message) => message.id === options.messageId)
 					|| plan.deferredOtherWorkstreamMessages.some((message) => message.id === options.messageId))
 					? "deferred"
 					: "handled"
@@ -939,6 +1058,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	};
 	const stopRuntimeMailboxWatch = () => {
 		cancelPostSettleWake();
+		clearWaveBarrierTimer();
 		runtimeMailboxWatcher.stop();
 	};
 	const startRuntimeMailboxWatch = runtimeMailboxWatcher.start;
@@ -1096,8 +1216,6 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		return card;
 	});
 
-	let ambientRecallCache: { key: string; text: string } | null = null;
-
 	const companionSystemBlock = (cwd: string) => {
 		try {
 			return `${COMPANION_HOST_PROMPT}\n\n${buildCompanionStartupContext(cwd)}`;
@@ -1132,6 +1250,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		stopRuntimeMailboxWatch();
+		lastUnplannedHintVersion = -3;
+		lastDeepFocusHintVersion = -3;
 		activeWorkstreamId = resolveSessionWorkstream(ctx.sessionManager.getBranch());
 		const provisionalPolicy = runtimeSessionInheritancePolicy(
 			ctx.sessionManager.getBranch(),
@@ -1241,7 +1361,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 				// Discover public identities only after this Session owns the Leader role.
 				const twin = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: ctx.cwd });
 				if (twin?.canRecall && !twin.isCompanion && twin.settings.recall.includePortfolioRadar) {
-					void projectDirectory(twin.paths).then(() => { ambientRecallCache = null; }).catch(() => {});
+					void projectDirectory(twin.paths).catch(() => {});
 				}
 				await emitLeaderAttachmentChanged({
 					type: "attached",
@@ -1280,6 +1400,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		stopRuntimeMailboxWatch();
+		stopDockWatches?.();
+		stopDockWatches = undefined;
 		runtimeDockTui = undefined;
 		runtimeDockComponent = undefined;
 		const shutdownRuntime = runtime;
@@ -1311,6 +1433,8 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		latestProjectView = undefined;
 		latestSubagentJobs.clear();
 		toolExecutionInputs.clear();
+		lastUnplannedHintVersion = -3;
+		lastDeepFocusHintVersion = -3;
 		activeWorkstreamId = DEFAULT_WORKSTREAM_ID;
 		setSessionMode("project");
 	});
@@ -1358,14 +1482,13 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		cancelPostSettleWake();
 		activeWorkstreamId = resolveSessionWorkstream(ctx.sessionManager.getBranch());
 		persistedProjectView = isProjectAwareSession() ? latestProjectViewReceipt(ctx.sessionManager.getBranch()) : undefined;
-		ambientRecallCache = null;
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		const isCompanion = isCompanionWorkspace(ctx.cwd);
 		// Pi projects forced prompts after context_with_system. Keep delegation
 		// guidance (or companion role prompt) when the project boundary supplies one.
-		const forced = event.systemPromptOptions.forceSystemPrompt;
+		const forced = event.systemPromptOptions?.forceSystemPrompt;
 		if (typeof forced === "string") {
 			if (isCompanion) {
 				event.systemPromptOptions.forceSystemPrompt = `${forced}\n\n${companionSystemBlock(ctx.cwd)}`;
@@ -1375,9 +1498,23 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		}
 		if (isCompanion) return;
 		if (!isProjectAwareSession()) return;
-		const storedSnapshot = latestProjectViewReceipt(ctx.sessionManager.getBranch());
+		const entries = ctx.sessionManager.getBranch();
+		const storedSnapshot = latestProjectViewReceipt(entries);
+		const lastReply = entries.findLast((e:any) => e.message?.role==="assistant" && Array.isArray(e.message.content) && e.message.content.some((b:any)=>b.type==="text"&&b.text.trim()));
+		rememberDiscussion = lastReply ? `${ctx.sessionManager.getSessionId()}/${lastReply.id}` : "";
 		if (storedSnapshot) {
 			persistedProjectView = storedSnapshot;
+			if(isAnalysisSession())return;
+			const {runtime:scope,snapshot} = await getRuntimeWithSnapshot(ctx);
+			const changes=visibleFrontierEvents(snapshot,scope);
+			const cursor=entries.findLast((e:any)=>Number.isInteger(e.details?.frontierVersion ?? e.message?.details?.frontierVersion)) as any;
+			frontierCursor=cursor?.details?.frontierVersion ?? cursor?.message?.details?.frontierVersion ?? storedSnapshot.frontierVersion ?? 0;
+			if(changes.length>frontierCursor) {
+				const watches = await readScopedWatches(scope).catch(() => []);
+				const delta=frontierDelta(buildFrontier(snapshot,scope,{watches}),frontierCursor);
+				frontierCursor=changes.length;
+				if(delta)return {message:{customType:"research-frontier-update",display:false,content:"Research context only. No new authorization.\n"+delta,details:{frontierVersion:frontierCursor}}};
+			}
 			return;
 		}
 		const { snapshot } = await getRuntimeWithSnapshot(ctx);
@@ -1391,6 +1528,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			await refreshProjectView(ctx, snapshot, anchor);
 		}
 		const { content, ...details } = await ensureProjectSnapshot(ctx);
+		frontierCursor=details.frontierVersion ?? 0;
 		return {
 			message: {
 				customType: PROJECT_VIEW_KIND,
@@ -1404,6 +1542,10 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", async (_event, ctx) => {
 		cancelPostSettleWake();
 		projectWorkThisRun = false;
+		sawExperimentDispatch=false;
+		proposalsThisTurn=false;
+		unplannedDesigns.clear();
+		unlinkedInspections.clear();
 		projectToolsThisRun.clear();
 		if (isAnalysisSession()) return;
 		const activeRuntime = await getRuntime(ctx);
@@ -1542,8 +1684,62 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		return reason ? { block: true, reason, terminate: false } : undefined;
 	});
 
+	// Nested codemode tools may discard their own output. Attach a bounded
+	// delta to the outer result, never launch a follow-up just for bookkeeping.
+	pi.on("tool_result",async (event,ctx)=>{
+		if(isAnalysisSession()||!isProjectAwareSession()||isCompanionWorkspace(ctx.cwd))return;
+		const input = event.input as any;
+		if (event.toolName === "research_frontier" && !event.isError && ["plan", "revise"].includes(input?.action)) proposalsThisTurn = true;
+		if (event.toolName === "subagent" && !event.isError) {
+			if (input?.experiment) sawExperimentDispatch = true;
+			else if (input?.action === "start" && input.mission && isReadOnlySubagent(input)) {
+				unlinkedInspections.add(input.mission.trim().toLowerCase());
+			}
+		}
+		if(event.parentToolCallId || !["codemode","research_frontier","record_experiment","subagent"].includes(event.toolName))return;
+		const {runtime:scope,snapshot}=await getRuntimeWithSnapshot(ctx);
+		const changes=visibleFrontierEvents(snapshot,scope);
+		// Two independent code inspections can precede any formal experiment.
+		// Surface a question once, even on an empty graph. Never infer decisions from jobs.
+		const inspectionHint = !proposalsThisTurn && !sawExperimentDispatch && unlinkedInspections.size >= 2;
+		if (changes.length <= frontierCursor && !inspectionHint) return;
+		if (ctx.hasUI && changes.length > frontierCursor) await refreshDock(ctx, { snapshot }).catch(() => undefined);
+		const watches = await readScopedWatches(scope).catch(() => []);
+		const graph=buildFrontier(snapshot,scope,{watches});
+		const text=event.content.filter(x=>x.type==="text").map(x=>x.text).join("\n");
+		const lines=frontierDelta(graph,frontierCursor).split("\n").filter(line=>line&&!text.includes(line.split(" ")[0]));
+		const newEvents = changes.slice(frontierCursor);
+		for(const e of newEvents)if(e.kind==="probe"&&!e.probe.ref)unplannedDesigns.add(e.probe.probeRef);
+		if (inspectionHint) {
+			lines.push("You opened several read-only investigations. If they reflect distinct research questions, preserve the alternatives and their conditions with research_frontier(plan or revise) before answering. Skip routine checks, existing decisions and requests for discussion without recording. Do not infer findings from dispatch.");
+			proposalsThisTurn = true;
+		} else if(sawExperimentDispatch && !proposalsThisTurn && unplannedDesigns.size>=2){
+			lines.push("Independent experiments were delegated without a shared plan. Check the preceding proposal"+(rememberDiscussion?" ("+rememberDiscussion+")":"")+" for conditional directions that have no job. If useful, preserve them with research_frontier; do not duplicate existing designs.");
+			proposalsThisTurn=true;
+			lastUnplannedHintVersion = graph.version;
+		} else if (graph.version - lastUnplannedHintVersion >= 3) {
+			const provHint = unplannedProvisionalHint(graph);
+			if (provHint) {
+				lines.push(provHint);
+				lastUnplannedHintVersion = graph.version;
+			}
+		}
+		if (graph.version - lastDeepFocusHintVersion >= 3 && newEvents.some((e) => e.kind === "probe" || e.kind === "evidence")) {
+			const lastTarget = [...newEvents].reverse().find((e) => e.kind === "probe" || e.kind === "evidence");
+			const targetRef = lastTarget?.kind === "probe" ? lastTarget.probe?.probeRef : lastTarget?.ref;
+			const focusHint = deepFocusHint(graph, targetRef);
+			if (focusHint) {
+				lines.push(focusHint);
+				lastDeepFocusHintVersion = graph.version;
+			}
+		}
+		frontierCursor=changes.length;
+		return {content:lines.length?[...event.content,{type:"text" as const,text:lines.join("\n")}]:event.content,
+			details:{...(event.details as any),frontierVersion:frontierCursor}};
+	});
+
 	pi.on("tool_execution_start", (event) => {
-		if (event.toolName === "subagent") {
+		if (event.toolName === "subagent" || event.toolName === "research_frontier") {
 			toolExecutionInputs.set(event.toolCallId, (event.args ?? {}) as Record<string, unknown>);
 		}
 	});
@@ -1581,6 +1777,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			const cleanMessages = event.messages.filter((message) =>
 				message.customType !== PROJECT_VIEW_KIND
 				&& message.customType !== PROJECT_VIEW_DELTA_KIND
+					&& message.customType !== "research-frontier-update"
 				&& message.customType !== RUNTIME_MESSAGE_KIND,
 			);
 			return { messages: projectResearchContextMessages(cleanMessages) };
@@ -1644,26 +1841,7 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		if (isCompanionWorkspace(ctx.cwd)) {
 			return { messages: projectResearchContextMessages(messages) };
 		}
-		let snapshotContent = (await ensureProjectSnapshot(ctx)).content;
-		try {
-			const recallKey = `${activeRuntime.projectKey}:${snapshot.revision ?? 0}:${activeWorkstreamId ?? "main"}`;
-			if (!ambientRecallCache || ambientRecallCache.key !== recallKey) {
-				const paths = resolveResearchPiPaths({ harnessRoot: HARNESS_ROOT });
-				const recallText = await buildLeaderAmbientRecall(paths, {
-					cwd: activeRuntime.workspaceRoot || ctx.cwd,
-					projectKey: activeRuntime.projectKey,
-					projectName: basename(activeRuntime.workspaceRoot || ctx.cwd),
-					runtime: activeRuntime,
-					state: latestProjectView?.state,
-				});
-				ambientRecallCache = { key: recallKey, text: recallText || "" };
-			}
-			if (ambientRecallCache.text) {
-				snapshotContent = `${snapshotContent}\n\n${ambientRecallCache.text}`;
-			}
-		} catch {
-			// Ambient recall must never block context assembly.
-		}
+		const snapshotContent = (await ensureProjectSnapshot(ctx)).content;
 		return {
 			messages: materializeProjectViewContext(
 				projectResearchContextMessages(messages),
@@ -1708,8 +1886,10 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 		}
 		if (sessionInheritancePolicy === "analysis") {
 			if (isProjectAwareSession()) {
+				const activeRuntimeForRecall = await getRuntime(ctx);
 				const { view } = await refreshProjectView(ctx);
-				persistedProjectView = projectViewReceipt(view, "analysis");
+				const ambientRecall = await computeInitialAmbientRecall(activeRuntimeForRecall, ctx, view);
+				persistedProjectView = projectViewReceipt(view, "analysis", ambientRecall);
 				pi.appendEntry(PROJECT_VIEW_KIND, persistedProjectView);
 			}
 			if (ctx.hasUI) ctx.ui.notify("Analysis Session compaction remains local and did not replace Project State.", "info");
@@ -1766,9 +1946,9 @@ export default function researchRuntimeExtension(pi: ExtensionAPI) {
 			}
 		}
 		const { view } = await refreshProjectView(ctx);
-		persistedProjectView = projectViewReceipt(view, "leader");
+		const ambientRecall = await computeInitialAmbientRecall(activeRuntime, ctx, view);
+		persistedProjectView = projectViewReceipt(view, "leader", ambientRecall);
 		pi.appendEntry(PROJECT_VIEW_KIND, persistedProjectView);
-		ambientRecallCache = null;
 		try {
 			const policy = resolveTwinProjectPolicy(HARNESS_ROOT, { cwd: activeRuntime.workspaceRoot || ctx.cwd });
 			if (policy?.canCapture) {

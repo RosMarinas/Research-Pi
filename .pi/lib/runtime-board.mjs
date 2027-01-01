@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { buildFrontier } from "./research-frontier.mjs";
 import { runtimeActorRetired, RESEARCH_LEADER_ACTOR_ID, runtimeActorBackend, runtimeActorTarget } from "./research-runtime.mjs";
 import { latestActionsByActor } from "./runtime-projection.mjs";
 
@@ -41,7 +42,7 @@ function actorPriority(actor, state) {
  * Produce a bounded, presentation-neutral Project Runtime snapshot for the TUI.
  * This is a projection only: constructing it never appends Runtime events.
  */
-export function buildRuntimeBoardModel({ runtime, snapshot, view, health, sessionId, inheritancePolicy = "project" }) {
+export function buildRuntimeBoardModel({ runtime, snapshot, view, health, sessionId, inheritancePolicy = "project", watches = view?.watches ?? [] }) {
 	const actionByActor = latestActionsByActor(snapshot.actions);
 	const actors = snapshot.actors.filter((actor) => !runtimeActorRetired(actor)).map((actor) => {
 		const action = actionByActor.get(actor.id) ?? null;
@@ -106,14 +107,60 @@ export function buildRuntimeBoardModel({ runtime, snapshot, view, health, sessio
 	const state = view.state;
 	const transition = view.activeTransition;
 	const transitionSupersedesState = Boolean(view.transitionSupersedesState);
-	const currentQuestion = transitionSupersedesState
-		? inline(transition?.to, 300)
-		: inline(state?.researchQuestion || transition?.to, 300);
+	const currentQuestion = inline(view.frontierQuestion || (transitionSupersedesState ? transition?.to : state?.researchQuestion || transition?.to), 300);
 	const nextStep = inline(
-		transition?.nextDecision
-			|| (view.freshness === "current" ? state?.nextExperiment?.question || state?.nextExperiment?.intervention : ""),
+		view.researchNext ?? (transitionSupersedesState ? transition?.nextDecision : view.freshness === "current" ? state?.nextExperiment?.question || state?.nextExperiment?.intervention : ""),
 		300,
 	);
+	const frontierGraph = buildFrontier(snapshot, runtime, { watches });
+	const activeFrontierNodes = frontierGraph.nodes.filter((n) => n.active);
+	const activeById = new Map(activeFrontierNodes.map((n) => [n.id, n]));
+	const childrenByParent = new Map();
+	for (const node of activeFrontierNodes) {
+		const parentKey = node.parent && activeById.has(node.parent) ? node.parent : null;
+		if (!childrenByParent.has(parentKey)) childrenByParent.set(parentKey, []);
+		childrenByParent.get(parentKey).push(node);
+	}
+	for (const siblings of childrenByParent.values()) {
+		siblings.sort((a, b) => Number(b.status === "review") - Number(a.status === "review") || Number(b.running) - Number(a.running) || b.version - a.version);
+	}
+	const frontierRows = [];
+	const seenFrontier = new Set();
+	const walkFrontier = (node, depth) => {
+		if (!node || seenFrontier.has(node.id)) return;
+		seenFrontier.add(node.id);
+		frontierRows.push({
+			id: node.id,
+			key: node.key ?? null,
+			depth,
+			status: node.status,
+			running: Boolean(node.running),
+			provisional: Boolean(node.provisional),
+			question: inline(node.question, 160),
+			invariant: node.invariant ? inline(node.invariant, 140) : null,
+			pendingCount: node.pending?.length ?? 0,
+			resultCount: node.results?.length ?? 0,
+			watchCount: node.watches?.length ?? 0,
+			jobCount: node.jobs?.filter((j) => j.active).length ?? 0,
+		});
+		for (const child of childrenByParent.get(node.id) ?? []) walkFrontier(child, depth + 1);
+	};
+	for (const root of childrenByParent.get(null) ?? []) walkFrontier(root, 0);
+	for (const node of activeFrontierNodes) if (!seenFrontier.has(node.id)) walkFrontier(node, 0);
+	const frontier = {
+		version: frontierGraph.version,
+		total: activeFrontierNodes.length,
+		reviewCount: activeFrontierNodes.filter((n) => n.status === "review").length,
+		runningCount: activeFrontierNodes.filter((n) => n.running || n.status === "running").length,
+		openCount: activeFrontierNodes.filter((n) => ["open", "waiting", "dispatched", "evidence"].includes(n.status)).length,
+		invariants: (frontierGraph.invariants ?? []).slice(0, 5).map((inv) => ({
+			id: inv.id,
+			key: inv.key ?? null,
+			text: inline(`[${inv.source?.kind ?? "leader"}] ${inv.text}`, 160),
+			disposition: inv.disposition,
+		})),
+		rows: frontierRows,
+	};
 	return {
 		generatedAt: new Date().toISOString(),
 		project: {
@@ -182,7 +229,8 @@ export function buildRuntimeBoardModel({ runtime, snapshot, view, health, sessio
 		actors,
 		openMessages,
 		rotations,
+		frontier,
 	};
 }
 
-export const RUNTIME_BOARD_SECTIONS = Object.freeze(["overview", "actors", "messages", "sessions"]);
+export const RUNTIME_BOARD_SECTIONS = Object.freeze(["overview", "actors", "messages", "sessions", "frontier"]);
